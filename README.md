@@ -47,10 +47,11 @@ Linux: `npm run setup` fetches only the model. Build whisper.cpp yourself and pu
 
 ## Updates
 
-The app updates itself from the `main` branch on GitHub. It checks at launch, every minute, and when you switch back to its window. An update pulls the new code, runs `npm install` if `package.json` changed, and restarts the app. The footer shows the current version, and after a restart a banner lists what changed.
+The app updates itself from the `main` branch on GitHub, but only when you say so. It checks at launch, every minute, and when you switch back to its window. When there's something new, the button in the top-right corner changes to **Update available** (hover it to see what changed).
 
-- **When nothing is on screen,** it installs the update by itself: not transcribing, empty transcript. So a push to `main` shows up within about a minute.
-- **When there's a transcript,** the button in the top-right corner changes to **Update available** (hover it to see what changed) and waits for you. Clicking it asks first, because restarting clears the transcript. It also installs by itself once you press **Clear**. The button is locked while transcribing.
+- **Installing takes two clicks.** Click **Update available**, then confirm. The confirmation lists the changes and warns if restarting would clear a transcript. Nothing installs without it.
+- **What an update does:** pulls the new code, runs `npm install` if `package.json` changed, and restarts the app. The footer shows the current version, and after the restart a banner lists what changed.
+- The button is locked while transcribing.
 - It only fast-forwards. It won't update a copy that has uncommitted changes to tracked files, has commits on `main` that aren't on GitHub, or is on another branch. It says why instead.
 - If `npm install` fails, the update is undone, so the code always matches the installed packages.
 - Git does the download, so it uses your normal git sign-in for the private repo. It never opens a sign-in prompt; if git can't reach GitHub, the button's tooltip says so.

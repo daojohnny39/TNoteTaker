@@ -448,7 +448,6 @@ let mode = 'idle'; // 'idle' | 'mic' | 'file'
 let fileName = '';
 let level = 0;
 let startupFile = null;
-let startupFileLoaded = false;
 
 const transcriber = new Transcriber(transcript);
 const audio = new AudioInput((frame) => {
@@ -477,7 +476,6 @@ function refreshControls() {
   $('clear-btn').disabled = mode !== 'idle' || transcriber.busy;
   if (mode === 'idle') $('source').textContent = transcriber.busy ? 'Finishing…' : '';
   renderUpdate();
-  autoUpdate();
 }
 
 function applyStatus(next) {
@@ -577,7 +575,6 @@ $('clear-btn').addEventListener('click', () => {
   transcript.clear();
   transcriber.reset();
   $('stat-pass').textContent = 'No passes yet';
-  autoUpdate();
 });
 
 window.addEventListener('dragover', (event) => {
@@ -603,7 +600,6 @@ const updateBtn = $('update-btn');
 let update = { state: 'idle' };
 let showUpToDateUntil = 0;
 let updateNoticeShown = false;
-let autoUpdateTried = null; // newest GitHub commit the app already tried to install by itself
 
 function renderUpdate() {
   const { state, version, behind, commits = [], message } = update;
@@ -628,7 +624,7 @@ function renderUpdate() {
           `${behind} new change${behind === 1 ? '' : 's'} on GitHub:`,
           ...commits.map((c) => `• ${c.subject}`),
           '',
-          'Installs by itself once the transcript is cleared.',
+          'Click to install. It asks before restarting.',
         ].join('\n');
   }
 
@@ -649,25 +645,22 @@ function applyUpdateStatus(next) {
     showNotice([`Updated to version ${to}:`, ...subjects.map((s) => `• ${s}`)].join('\n') + more, 'info');
   }
   renderUpdate();
-  autoUpdate();
 }
 
-// Installs an update without asking when nothing would be lost: not
-// transcribing, nothing on screen, no startup file waiting to play. Each new
-// version is tried once; if that fails, the button and its message stay.
-function autoUpdate() {
-  const newest = update.commits?.[0]?.sha;
-  if (update.state !== 'available' || !newest || newest === autoUpdateTried) return;
-  if (mode !== 'idle' || transcriber.busy || transcript.plainText() || !startupFileLoaded || startupFile) return;
-  autoUpdateTried = newest;
-  installUpdate();
-}
-
+// Updates only ever install from the button, and only after this confirmation.
 async function installUpdate() {
   if (mode !== 'idle' || transcriber.busy) return;
-  if (transcript.plainText() && !window.confirm('Updating restarts TNoteTaker and clears the transcript on screen. Copy it first if you still need it.\n\nUpdate now?')) {
-    return;
-  }
+  const { behind, commits = [] } = update;
+  const lines = [
+    `Install ${behind} new change${behind === 1 ? '' : 's'} from GitHub?`,
+    '',
+    ...commits.map((c) => `• ${c.subject}`),
+    ...(behind > commits.length ? [`• and ${behind - commits.length} more`] : []),
+    '',
+    'TNoteTaker will restart.',
+  ];
+  if (transcript.plainText()) lines.push('Restarting clears the transcript on screen. Copy it first if you still need it.');
+  if (!window.confirm(lines.join('\n'))) return;
   showNotice('');
   const result = await window.tnt.installUpdate();
   // On success the app restarts, so only failures come back here.
@@ -711,7 +704,6 @@ window.tnt.onUpdateStatus(applyUpdateStatus);
   } catch (err) {
     showNotice(`Couldn't open the startup file: ${err.message}`);
   }
-  startupFileLoaded = true;
   applyStatus(await window.tnt.getStatus());
   refreshMics();
 })();
