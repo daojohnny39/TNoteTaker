@@ -16,7 +16,27 @@ npm start
 
 Run `npm start` from your own terminal. If Windows blocks the mic, check Settings → Privacy & security → Microphone → "Let desktop apps access your microphone".
 
-macOS and Linux: `npm run setup` fetches only the model. Install `whisper-server` yourself (macOS: `brew install whisper-cpp`) and make sure it's on PATH.
+## Run it (macOS)
+
+```
+brew install whisper-cpp
+git clone https://github.com/daojohnny39/TNoteTaker.git
+cd TNoteTaker
+npm install
+npm run setup
+npm run mac-app
+```
+
+`npm run setup` downloads the model and records where Homebrew put `whisper-server`. `npm run mac-app` installs **TNoteTaker** in Applications, so you can open it from the Dock, Spotlight or Launchpad. `npm start` works too.
+
+- **It runs the code in the clone.** The app is a renamed copy of Electron that loads the code from the folder you ran `npm run mac-app` in. Updates land there, so the app never needs rebuilding for code changes. Don't move or delete that folder.
+- **Electron upgrades rebuild it.** If an update changes the Electron version, the app rebuilds itself on the next launch and starts again.
+- **PATH:** apps opened from the Dock don't get your terminal's PATH. The app keeps the PATH of the terminal you built it from, so git, npm and Homebrew are found. Run `npm run mac-app` again if you move those tools.
+- **Microphone:** macOS asks once, the first time you press **Start microphone**. If you said no, turn it back on in System Settings → Privacy & Security → Microphone.
+- **Speed:** on Apple Silicon whisper.cpp uses the GPU (Metal). A 13 s clip took ~1.1 s per pass on an Apple Silicon MacBook.
+- **Signing:** the app is signed only for this Mac (ad hoc, not notarized), which is fine for a copy you build yourself.
+
+Linux: `npm run setup` fetches only the model. Build whisper.cpp yourself and put `whisper-server` on PATH.
 
 ## Options
 
