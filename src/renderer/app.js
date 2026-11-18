@@ -448,6 +448,7 @@ let mode = 'idle'; // 'idle' | 'mic' | 'file'
 let fileName = '';
 let level = 0;
 let startupFile = null;
+let startupFileLoaded = false;
 
 const transcriber = new Transcriber(transcript);
 const audio = new AudioInput((frame) => {
@@ -459,9 +460,10 @@ const micSelect = $('mic-select');
 const fileInput = $('file-input');
 const fileBtn = $('file-btn');
 
-function showNotice(message) {
+function showNotice(message, kind = 'error') {
   const notice = $('notice');
   notice.textContent = message;
+  notice.dataset.kind = kind;
   notice.hidden = !message;
 }
 
@@ -474,6 +476,8 @@ function refreshControls() {
   fileBtn.setAttribute('aria-disabled', String(!ready));
   $('clear-btn').disabled = mode !== 'idle' || transcriber.busy;
   if (mode === 'idle') $('source').textContent = transcriber.busy ? 'Finishing…' : '';
+  renderUpdate();
+  autoUpdate();
 }
 
 function applyStatus(next) {
@@ -573,6 +577,7 @@ $('clear-btn').addEventListener('click', () => {
   transcript.clear();
   transcriber.reset();
   $('stat-pass').textContent = 'No passes yet';
+  autoUpdate();
 });
 
 window.addEventListener('dragover', (event) => {
@@ -591,6 +596,101 @@ window.addEventListener('drop', async (event) => {
 
 navigator.mediaDevices.addEventListener('devicechange', refreshMics);
 
+// ---------------------------------------------------------------------------
+// Updates from GitHub (src/updater.js does the work in the main process).
+
+const updateBtn = $('update-btn');
+let update = { state: 'idle' };
+let showUpToDateUntil = 0;
+let updateNoticeShown = false;
+let autoUpdateTried = null; // newest GitHub commit the app already tried to install by itself
+
+function renderUpdate() {
+  const { state, version, behind, commits = [], message } = update;
+  const transcribing = mode !== 'idle' || transcriber.busy;
+  let label = 'Check for updates';
+  let title = message || 'Check GitHub for a newer version';
+
+  if (state === 'checking') {
+    label = 'Checking…';
+  } else if (state === 'installing' || state === 'restarting') {
+    label = message;
+  } else if (state === 'unavailable') {
+    label = 'Updates off';
+  } else if (state === 'current') {
+    if (Date.now() < showUpToDateUntil) label = 'Up to date';
+    title = `Up to date (${version}). Click to check again.`;
+  } else if (state === 'available') {
+    label = 'Update available';
+    title = transcribing
+      ? 'Stop transcribing to update.'
+      : [
+          `${behind} new change${behind === 1 ? '' : 's'} on GitHub:`,
+          ...commits.map((c) => `• ${c.subject}`),
+          '',
+          'Installs by itself once the transcript is cleared.',
+        ].join('\n');
+  }
+
+  updateBtn.textContent = label;
+  updateBtn.title = title;
+  updateBtn.classList.toggle('ready', state === 'available');
+  updateBtn.disabled =
+    state === 'checking' || state === 'installing' || state === 'restarting' || (state === 'available' && transcribing);
+  $('stat-version').textContent = version ? `Version ${version}` : '';
+}
+
+function applyUpdateStatus(next) {
+  update = next;
+  if (next.justUpdated && !updateNoticeShown) {
+    updateNoticeShown = true;
+    const { to, count, subjects } = next.justUpdated;
+    const more = count > subjects.length ? `\n• and ${count - subjects.length} more` : '';
+    showNotice([`Updated to version ${to}:`, ...subjects.map((s) => `• ${s}`)].join('\n') + more, 'info');
+  }
+  renderUpdate();
+  autoUpdate();
+}
+
+// Installs an update without asking when nothing would be lost: not
+// transcribing, nothing on screen, no startup file waiting to play. Each new
+// version is tried once; if that fails, the button and its message stay.
+function autoUpdate() {
+  const newest = update.commits?.[0]?.sha;
+  if (update.state !== 'available' || !newest || newest === autoUpdateTried) return;
+  if (mode !== 'idle' || transcriber.busy || transcript.plainText() || !startupFileLoaded || startupFile) return;
+  autoUpdateTried = newest;
+  installUpdate();
+}
+
+async function installUpdate() {
+  if (mode !== 'idle' || transcriber.busy) return;
+  if (transcript.plainText() && !window.confirm('Updating restarts TNoteTaker and clears the transcript on screen. Copy it first if you still need it.\n\nUpdate now?')) {
+    return;
+  }
+  showNotice('');
+  const result = await window.tnt.installUpdate();
+  // On success the app restarts, so only failures come back here.
+  if (!result.ok) showNotice(result.message);
+}
+
+updateBtn.addEventListener('click', async () => {
+  if (update.state === 'available') {
+    installUpdate();
+    return;
+  }
+  const result = await window.tnt.checkForUpdates();
+  if (result.state === 'current') {
+    showUpToDateUntil = Date.now() + 2500;
+    renderUpdate();
+    setTimeout(renderUpdate, 2600);
+  } else if (result.state === 'error' || result.state === 'unavailable') {
+    showNotice(result.message);
+  }
+});
+
+$('notice').addEventListener('click', () => showNotice(''));
+
 // Level meter, file progress and lag, refreshed a few times a second.
 setInterval(() => {
   $('meter-fill').style.width = `${Math.min(100, Math.sqrt(level) * 220)}%`;
@@ -603,12 +703,15 @@ setInterval(() => {
 }, 150);
 
 window.tnt.onStatus(applyStatus);
+window.tnt.onUpdateStatus(applyUpdateStatus);
 (async () => {
+  applyUpdateStatus(await window.tnt.getUpdateStatus());
   try {
     startupFile = await window.tnt.getStartupFile();
   } catch (err) {
     showNotice(`Couldn't open the startup file: ${err.message}`);
   }
+  startupFileLoaded = true;
   applyStatus(await window.tnt.getStatus());
   refreshMics();
 })();

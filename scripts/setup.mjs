@@ -4,7 +4,8 @@
 //   npm run setup -- --cpu     force the CPU build (~9 MB, runs on any x64 Windows PC)
 //   npm run setup -- --cuda    force the NVIDIA GPU build (~685 MB, ~60x faster passes)
 //
-// On macOS and Linux this only fetches the model; whisper-server must be on PATH.
+// On macOS and Linux it fetches the model and records where whisper-server is;
+// install that yourself first (macOS: `brew install whisper-cpp`).
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -42,6 +43,7 @@ async function main() {
   await setupServer(pickBuild());
   await setupModel();
   console.log('\nDone. Start the app with: npm start');
+  if (process.platform === 'darwin') console.log('Or install it as a Mac app with: npm run mac-app');
 }
 
 function pickBuild() {
@@ -62,8 +64,11 @@ function pickBuild() {
 
 async function setupServer(build) {
   if (process.platform !== 'win32' || process.arch !== 'x64') {
-    if (onPath('whisper-server')) {
-      console.log('Using whisper-server from PATH.');
+    const exe = findOnPath('whisper-server');
+    if (exe) {
+      // An absolute path, so the app finds it even when opened from the Dock without this PATH.
+      await writeManifest(exe, 'system');
+      console.log(`Using whisper-server from PATH: ${exe}`);
     } else if (process.platform === 'darwin') {
       console.log('whisper-server not found. Install it with: brew install whisper-cpp');
     } else {
@@ -88,12 +93,14 @@ async function setupServer(build) {
     if (!exe) throw new Error(`whisper-server.exe not found in ${asset}`);
   }
 
-  // The app reads this to find the server binary.
-  await writeFile(
-    path.join(BIN_DIR, 'whisper.json'),
-    JSON.stringify({ server: path.relative(BIN_DIR, exe), build }, null, 2),
-  );
+  await writeManifest(path.relative(BIN_DIR, exe), build);
   console.log(`whisper-server (${build} build): ${path.relative(ROOT, exe)}`);
+}
+
+// The app reads bin/whisper.json to find the server binary.
+async function writeManifest(server, build) {
+  await mkdir(BIN_DIR, { recursive: true });
+  await writeFile(path.join(BIN_DIR, 'whisper.json'), JSON.stringify({ server, build }, null, 2));
 }
 
 async function setupModel() {
@@ -153,10 +160,11 @@ async function findFile(dir, fileName) {
   return null;
 }
 
-function onPath(command) {
-  return (process.env.PATH || '')
-    .split(path.delimiter)
-    .some((dir) => dir && existsSync(path.join(dir, command)));
+function findOnPath(command) {
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    if (dir && existsSync(path.join(dir, command))) return path.join(dir, command);
+  }
+  return null;
 }
 
 main().catch((err) => {

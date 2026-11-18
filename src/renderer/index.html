@@ -12,8 +12,11 @@
 <body>
   <header class="topbar">
     <div class="brand">TNoteTaker <span class="brand-sub">live transcript</span></div>
-    <div class="status" id="status" data-state="starting">
-      <span class="status-dot"></span><span id="status-text">Loading model…</span>
+    <div class="topbar-right">
+      <div class="status" id="status" data-state="starting">
+        <span class="status-dot"></span><span id="status-text">Loading model…</span>
+      </div>
+      <button id="update-btn" class="btn ghost small update">Check for updates</button>
     </div>
   </header>
 
@@ -46,6 +49,8 @@
     <span id="stat-backend"></span>
     <span id="stat-pass">No passes yet</span>
     <span id="stat-lag"></span>
+    <span class="spacer"></span>
+    <span id="stat-version"></span>
   </footer>
 </body>
 </html>

@@ -3,12 +3,13 @@
 // Electron main process: runs whisper-server (whisper.cpp) in the background and
 // forwards audio chunks from the window to it.
 
-const { app, BrowserWindow, ipcMain, nativeTheme, session } = require('electron');
+const { app, BrowserWindow, ipcMain, nativeTheme, session, systemPreferences } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const { createUpdater } = require('./updater');
 
 const ROOT = path.join(__dirname, '..');
 const MODEL_FILE = 'ggml-large-v3-turbo-q5_0.bin';
@@ -18,10 +19,15 @@ const SAMPLE_RATE = 16000;
 const MAX_CHUNK_SECONDS = 60;
 // whisper.cpp runs best on physical cores; most CPUs expose 2 threads per core.
 const THREADS = Math.max(1, Math.min(8, Math.floor(os.availableParallelism() / 2)));
+const UPDATE_CHECK_EVERY = 60_000;
+// Switching back to the window checks again, at most this often.
+const FOCUS_CHECK_GAP = 15_000;
 
 // `npm start -- --file lecture.mp3 [--mute]` transcribes a recording as if it were live.
 const startupFile = argValue('--file');
 const startupMuted = process.argv.includes('--mute');
+// Set by the app itself when it restarts after an update.
+const updatedFrom = argValue('--updated-from');
 
 let win = null;
 let server = null; // { proc, port }
@@ -38,16 +44,47 @@ function argValue(flag) {
   return i !== -1 ? process.argv[i + 1] : undefined;
 }
 
+function send(channel, payload) {
+  if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
+}
+
 function setStatus(patch) {
   status = { ...status, ...patch };
-  if (win && !win.isDestroyed()) win.webContents.send('whisper:status', status);
+  send('whisper:status', status);
+}
+
+const updater = createUpdater({ root: ROOT, updatedFrom, onChange: (update) => send('update:status', update) });
+let lastUpdateCheck = 0;
+
+function checkForUpdates() {
+  lastUpdateCheck = Date.now();
+  return updater.check();
+}
+
+// Restarts with the same command line, minus the flags that only make sense once.
+function restartAfterUpdate(from) {
+  const args = [];
+  const argv = process.argv.slice(1);
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '--file' || argv[i] === '--updated-from') i++;
+    else if (argv[i] !== '--mute') args.push(argv[i]);
+  }
+  app.relaunch({ args: [...args, '--updated-from', from] });
+  app.quit();
+}
+
+async function installUpdate() {
+  const result = await updater.install();
+  if (result.ok) restartAfterUpdate(result.from);
+  return result;
 }
 
 function findServerBinary() {
   const manifest = path.join(ROOT, 'bin', 'whisper.json');
   if (fs.existsSync(manifest)) {
     const { server: relPath, build } = JSON.parse(fs.readFileSync(manifest, 'utf8'));
-    const binPath = path.join(ROOT, 'bin', relPath);
+    // Relative to bin/ for the Windows builds; absolute for a system install (e.g. Homebrew).
+    const binPath = path.resolve(ROOT, 'bin', relPath);
     if (fs.existsSync(binPath)) return { binPath, build };
   }
   // Fall back to PATH, e.g. `brew install whisper-cpp` on macOS.
@@ -62,7 +99,7 @@ function findServerBinary() {
 // whisper.cpp logs which compute backend it loaded; show that in the UI.
 function detectBackend(log) {
   if (/CUDA\d|ggml_cuda_init: found [1-9]/.test(log)) return 'NVIDIA GPU (CUDA)';
-  if (/using Metal|ggml_metal_init/.test(log)) return 'Apple GPU (Metal)';
+  if (/using Metal|ggml_metal_(device_)?init/.test(log)) return 'Apple GPU (Metal)';
   if (/using Vulkan|ggml_vulkan: Found [1-9]/.test(log)) return 'GPU (Vulkan)';
   return `CPU, ${THREADS} threads`;
 }
@@ -209,20 +246,33 @@ function createWindow() {
   });
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event) => event.preventDefault());
+  win.on('focus', () => {
+    if (Date.now() - lastUpdateCheck > FOCUS_CHECK_GAP) checkForUpdates();
+  });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 }
 
 app.whenReady().then(() => {
-  // The only permission the window gets is the microphone.
-  session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => callback(permission === 'media'));
+  // The only permission the window gets is the microphone. macOS also asks the
+  // user once, the first time the app opens the mic.
+  session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
+    if (permission !== 'media') callback(false);
+    else if (process.platform === 'darwin') systemPreferences.askForMediaAccess('microphone').then(callback, () => callback(false));
+    else callback(true);
+  });
   session.defaultSession.setPermissionCheckHandler((_wc, permission) => permission === 'media');
 
   ipcMain.handle('whisper:status', () => status);
   ipcMain.handle('whisper:transcribe', (_event, request) => transcribe(request));
   ipcMain.handle('app:startup-file', () => readStartupFile());
+  ipcMain.handle('update:status', () => updater.status());
+  ipcMain.handle('update:check', () => checkForUpdates());
+  ipcMain.handle('update:install', () => installUpdate());
 
   createWindow();
   startServer().catch((err) => setStatus({ state: 'error', message: err.message }));
+  checkForUpdates();
+  setInterval(checkForUpdates, UPDATE_CHECK_EVERY);
 });
 
 app.on('window-all-closed', () => app.quit());

@@ -7,4 +7,8 @@ contextBridge.exposeInMainWorld('tnt', {
   onStatus: (callback) => ipcRenderer.on('whisper:status', (_event, status) => callback(status)),
   transcribe: (pcm, prompt, final) => ipcRenderer.invoke('whisper:transcribe', { pcm, prompt, final }),
   getStartupFile: () => ipcRenderer.invoke('app:startup-file'),
+  getUpdateStatus: () => ipcRenderer.invoke('update:status'),
+  onUpdateStatus: (callback) => ipcRenderer.on('update:status', (_event, update) => callback(update)),
+  checkForUpdates: () => ipcRenderer.invoke('update:check'),
+  installUpdate: () => ipcRenderer.invoke('update:install'),
 });

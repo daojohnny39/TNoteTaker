@@ -6,7 +6,8 @@
   "main": "src/main.js",
   "scripts": {
     "setup": "node scripts/setup.mjs",
-    "start": "electron ."
+    "start": "electron .",
+    "mac-app": "node scripts/mac-app.mjs"
   },
   "devDependencies": {
     "electron": "^45.3.4"

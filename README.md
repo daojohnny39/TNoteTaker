@@ -25,6 +25,17 @@ macOS and Linux: `npm run setup` fetches only the model. Install `whisper-server
 - **From the command line:** `npm start -- --file lecture.mp3 --mute` transcribes a file at startup. `--mute` skips playback through the speakers.
 - **Language:** English only, set by `LANGUAGE` in `src/main.js`.
 
+## Updates
+
+The app updates itself from the `main` branch on GitHub. It checks at launch, every minute, and when you switch back to its window. An update pulls the new code, runs `npm install` if `package.json` changed, and restarts the app. The footer shows the current version, and after a restart a banner lists what changed.
+
+- **When nothing is on screen,** it installs the update by itself: not transcribing, empty transcript. So a push to `main` shows up within about a minute.
+- **When there's a transcript,** the button in the top-right corner changes to **Update available** (hover it to see what changed) and waits for you. Clicking it asks first, because restarting clears the transcript. It also installs by itself once you press **Clear**. The button is locked while transcribing.
+- It only fast-forwards. It won't update a copy that has uncommitted changes to tracked files, has commits on `main` that aren't on GitHub, or is on another branch. It says why instead.
+- If `npm install` fails, the update is undone, so the code always matches the installed packages.
+- Git does the download, so it uses your normal git sign-in for the private repo. It never opens a sign-in prompt; if git can't reach GitHub, the button's tooltip says so.
+- If an update changes `scripts/setup.mjs` (a new whisper.cpp build or model), run `npm run setup` yourself.
+
 ## How it works
 
 - `src/main.js` starts `whisper-server` on a random localhost port and keeps the model loaded. It forwards audio from the window to the server.
@@ -33,6 +44,7 @@ macOS and Linux: `npm run setup` fetches only the model. Install `whisper-server
   - After 0.7 s of quiet, or 15 s of continuous talk, it makes a final pass, commits the text and drops that audio.
   - The last ~200 characters of committed text go to Whisper as a prompt, which keeps spelling and style consistent.
 - Silence never reaches Whisper, because Whisper tends to invent text when given silence.
+- `src/updater.js` handles updates: `git fetch`, then `git merge --ff-only origin/main`, then `npm install --no-save` when the packages changed.
 
 ## Measured speed (Nov 18, 2026, 72 s test lecture)
 
