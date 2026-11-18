@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; script-src 'self' blob:; style-src 'self'; img-src 'self' data:">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TNoteTaker</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">TNoteTaker <span class="brand-sub">live transcript</span></div>
+    <div class="status" id="status" data-state="starting">
+      <span class="status-dot"></span><span id="status-text">Loading model…</span>
+    </div>
+  </header>
+
+  <section class="controls">
+    <button id="start-btn" class="btn primary" disabled>Start microphone</button>
+    <select id="mic-select" class="select" title="Microphone">
+      <option value="">Default microphone</option>
+    </select>
+    <label class="btn" id="file-btn" aria-disabled="true">
+      Open recording…
+      <input type="file" id="file-input" accept="audio/*,video/*" hidden disabled>
+    </label>
+    <div class="meter" title="Input level"><div class="meter-fill" id="meter-fill"></div></div>
+    <span class="source" id="source"></span>
+    <div class="spacer"></div>
+    <button id="copy-btn" class="btn ghost">Copy</button>
+    <button id="clear-btn" class="btn ghost">Clear</button>
+  </section>
+
+  <p class="notice" id="notice" hidden></p>
+
+  <main class="transcript" id="transcript">
+    <div class="doc" id="doc">
+      <p class="empty" id="empty">Start the microphone and talk, or drop a lecture recording here.</p>
+    </div>
+  </main>
+
+  <footer class="stats">
+    <span id="stat-model">Model —</span>
+    <span id="stat-backend"></span>
+    <span id="stat-pass">No passes yet</span>
+    <span id="stat-lag"></span>
+  </footer>
+</body>
+</html>
