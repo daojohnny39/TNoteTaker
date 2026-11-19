@@ -185,6 +185,22 @@ class Transcriber {
     return this.loopPromise !== null;
   }
 
+  // Audio received since the transcript began, which is also where its timestamps are.
+  get elapsedSeconds() {
+    return (this.droppedFrames + this.frames) / FRAMES_PER_SECOND;
+  }
+
+  // The timeline and prompt context, so an undone Clear picks up where it left off.
+  // Only meaningful while idle, when no audio is buffered.
+  snapshot() {
+    return { droppedFrames: this.droppedFrames, coveredFrames: this.coveredFrames, history: this.history };
+  }
+
+  restore({ droppedFrames, coveredFrames, history }) {
+    this.reset();
+    Object.assign(this, { droppedFrames, coveredFrames, history });
+  }
+
   push(frame) {
     if (this.length + FRAME > this.samples.length) {
       const bigger = new Float32Array(this.samples.length * 2);
@@ -355,11 +371,20 @@ const $ = (id) => document.getElementById(id);
 const scroller = $('transcript');
 const doc = $('doc');
 
+// Within this distance of the bottom, new text keeps the view scrolled to the end.
+const isPinned = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+
 const transcript = {
-  paragraphs: [], // { textEl, text }
+  paragraphs: [], // { textEl, text, time }
   placedStart: null, // utterance start the current paragraph choice was made for
   lastEnd: -Infinity, // end of the last finished utterance, in seconds
+  startedAt: null, // when the first paragraph appeared; names saved files
+  source: '', // recording the transcript came from, if any
   previewEl: document.createElement('span'),
+
+  get hasText() {
+    return this.paragraphs.some((p) => p.text);
+  },
 
   // Pick the paragraph for the utterance that began at `start` (seconds).
   place(start) {
@@ -371,6 +396,10 @@ const transcript = {
   },
 
   newParagraph(start) {
+    if (!this.paragraphs.length) {
+      this.startedAt = new Date();
+      this.source = mode === 'file' ? fileName : '';
+    }
     $('empty').hidden = true;
     const row = document.createElement('div');
     row.className = 'para';
@@ -387,7 +416,7 @@ const transcript = {
   },
 
   withScroll(update) {
-    const pinned = scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+    const pinned = isPinned();
     update();
     if (pinned) scroller.scrollTop = scroller.scrollHeight;
   },
@@ -397,7 +426,24 @@ const transcript = {
       if (text) this.place(start);
       const current = this.paragraphs.at(-1);
       this.previewEl.textContent = text && current?.text ? ` ${text}` : text;
+      if (!text) this.dropEmptyParagraph();
     });
+  },
+
+  // A preview whose final pass heard no words leaves no bare timestamp behind.
+  dropEmptyParagraph() {
+    const current = this.paragraphs.at(-1);
+    if (!current || current.text) return;
+    current.textEl.parentElement.remove();
+    this.paragraphs.pop();
+    this.placedStart = null; // the next utterance picks its paragraph again
+    const previous = this.paragraphs.at(-1);
+    if (previous) {
+      previous.textEl.append(this.previewEl);
+    } else {
+      $('empty').hidden = false;
+      renderEmpty();
+    }
   },
 
   commit(text, start, end) {
@@ -406,10 +452,31 @@ const transcript = {
       const current = this.paragraphs.at(-1);
       const span = document.createElement('span');
       span.textContent = current.text ? ` ${text}` : text;
+      // Fades from preview grey to solid as it's committed.
+      span.className = 'fresh';
+      span.addEventListener('animationend', () => span.removeAttribute('class'), { once: true });
       current.textEl.insertBefore(span, this.previewEl);
       current.text = current.text ? `${current.text} ${text}` : text;
       this.lastEnd = end;
     });
+    renderToolbar();
+  },
+
+  // Everything clear() throws away, so Undo can put it back.
+  snapshot() {
+    const { paragraphs, placedStart, lastEnd, startedAt, source } = this;
+    return { rows: [...doc.querySelectorAll('.para')], paragraphs, placedStart, lastEnd, startedAt, source };
+  },
+
+  restore({ rows, ...state }) {
+    for (const row of doc.querySelectorAll('.para')) row.remove();
+    doc.append(...rows);
+    Object.assign(this, state);
+    // The preview span stays inside the newest paragraph; make sure it's back there.
+    if (this.paragraphs.length) this.paragraphs.at(-1).textEl.append(this.previewEl);
+    $('empty').hidden = this.paragraphs.length > 0;
+    renderToolbar();
+    renderEmpty();
   },
 
   clear() {
@@ -417,17 +484,29 @@ const transcript = {
     this.paragraphs = [];
     this.placedStart = null;
     this.lastEnd = -Infinity;
+    this.startedAt = null;
+    this.source = '';
     this.previewEl.textContent = '';
     $('empty').hidden = false;
+    renderToolbar();
+    renderEmpty();
   },
 
   plainText() {
     return this.paragraphs.filter((p) => p.text).map((p) => `[${p.time}] ${p.text}`).join('\n\n');
   },
 
+  // A file name for Save: the recording's name, or the date and time the lecture began.
+  title() {
+    if (this.source) return `${this.source.replace(/\.[^.]+$/, '')} transcript`;
+    const d = this.startedAt || new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    return `Lecture ${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}.${pad(d.getMinutes())}`;
+  },
+
   passStats(ms, seconds) {
-    const speed = (seconds * 1000) / Math.max(ms, 1);
-    $('stat-pass').textContent = `Last pass ${(ms / 1000).toFixed(2)} s for ${seconds.toFixed(1)} s of audio (${speed.toFixed(1)}× real time)`;
+    lastPass = { ms, seconds };
+    renderStats();
   },
 
   failed(err) {
@@ -443,29 +522,42 @@ const transcript = {
 // ---------------------------------------------------------------------------
 // Controls.
 
-let status = { state: 'starting' };
+let status = { state: 'starting', message: 'Loading model…' };
 let mode = 'idle'; // 'idle' | 'mic' | 'file'
 let startingInput = false; // a mic or recording is opening but mode hasn't changed yet
 let changingCode = false; // an update or branch switch was confirmed; the app restarts after it
 let fileName = '';
 let level = 0;
 let startupFile = null;
+let lastPass = null; // { ms, seconds } of the latest Whisper pass
+let prefs = { theme: 'system', showStats: false, micId: '' };
 
 const transcriber = new Transcriber(transcript);
 const audio = new AudioInput((frame) => {
   level = transcriber.push(frame);
 });
 
-const startBtn = $('start-btn');
+const recordBtn = $('record-btn');
 const micSelect = $('mic-select');
 const fileInput = $('file-input');
 const fileBtn = $('file-btn');
+const copyBtn = $('copy-btn');
+const saveBtn = $('save-btn');
+const clearBtn = $('clear-btn');
+const jumpBtn = $('jump-btn');
 
 function showNotice(message, kind = 'error') {
   const notice = $('notice');
-  notice.textContent = message;
+  $('notice-text').textContent = message;
   notice.dataset.kind = kind;
   notice.hidden = !message;
+}
+
+// Read out short confirmations (Copied, Saved) to screen readers.
+function announce(message) {
+  const el = $('announcer');
+  el.textContent = '';
+  requestAnimationFrame(() => (el.textContent = message));
 }
 
 // While new code installs, nothing may start transcribing: the restart would lose it.
@@ -473,22 +565,107 @@ const codeLocked = () => changingCode || update.state === 'installing' || update
 
 function refreshControls() {
   const canStart = status.state === 'ready' && !codeLocked() && !startingInput;
-  startBtn.disabled = mode === 'idle' && !canStart;
-  startBtn.textContent = mode === 'idle' ? 'Start microphone' : 'Stop';
-  startBtn.classList.toggle('stop', mode !== 'idle');
-  fileInput.disabled = !canStart;
-  fileBtn.setAttribute('aria-disabled', String(!canStart));
-  $('clear-btn').disabled = mode !== 'idle' || transcriber.busy;
-  if (mode === 'idle') $('source').textContent = transcriber.busy ? 'Finishing…' : '';
+  const live = mode !== 'idle';
+  document.body.dataset.mode = mode;
+
+  recordBtn.disabled = !live && !canStart;
+  $('record-label').textContent = live ? 'Stop' : 'Record';
+  recordBtn.title = live ? 'Stop transcribing' : 'Transcribe from the microphone';
+  fileBtn.disabled = !canStart;
+  $('drop-text').textContent = canStart ? 'Drop to transcribe' : "Can't transcribe yet";
+
+  $('dock-live').hidden = mode !== 'mic';
+  $('dock-file').hidden = mode !== 'file';
+  if (mode === 'file') $('file-name').textContent = fileName;
+  if (!live) resetWave();
+
+  renderDockStatus();
+  renderToolbar();
+  renderEmpty();
+  renderStats();
   renderUpdate();
+}
+
+// One line of state next to the record button when it isn't recording.
+function renderDockStatus() {
+  const el = $('dock-status');
+  let text = '';
+  let kind = 'busy';
+  if (mode !== 'idle') text = '';
+  else if (codeLocked()) text = 'Updating, then restarting…';
+  else if (startingInput) text = 'Opening…';
+  else if (transcriber.busy) text = 'Finishing the last sentence…';
+  else if (status.state === 'starting') text = 'Loading the speech model…';
+  else if (status.state === 'error') {
+    text = 'Speech engine unavailable';
+    kind = 'error';
+  }
+  el.hidden = !text;
+  el.dataset.kind = kind;
+  el.title = kind === 'error' ? status.message : '';
+  if (el.textContent === text) return;
+  const label = document.createElement('span');
+  label.textContent = text;
+  if (kind === 'busy' && text) {
+    const spinner = document.createElement('i');
+    spinner.className = 'spinner';
+    el.replaceChildren(spinner, label);
+  } else {
+    el.replaceChildren(label);
+  }
+}
+
+function renderToolbar() {
+  const hasText = transcript.hasText;
+  const busy = mode !== 'idle' || transcriber.busy;
+  copyBtn.disabled = !hasText;
+  saveBtn.disabled = !hasText;
+  clearBtn.disabled = !hasText || busy;
+  clearBtn.title = hasText && busy ? 'Stop transcribing to clear' : 'Clear transcript';
+}
+
+// What the page says before there's any text.
+function renderEmpty() {
+  if (transcript.paragraphs.length) return;
+  let state = status.state;
+  let title = 'Ready when the lecture starts';
+  let text = 'Press Record, or drop a lecture recording into this window.';
+  if (mode !== 'idle') {
+    state = 'listening';
+    title = mode === 'file' ? `Playing ${fileName}` : 'Listening';
+    text = 'Text appears here as soon as someone speaks.';
+  } else if (status.state === 'starting') {
+    title = 'Getting ready';
+    text = 'Loading the speech model. Record unlocks in a moment.';
+  } else if (status.state === 'error') {
+    title = "The speech engine didn't start";
+    text = status.message;
+  }
+  const empty = $('empty');
+  empty.dataset.state = state;
+  $('empty-title').textContent = title;
+  $('empty-text').textContent = text;
+}
+
+function renderStats() {
+  const stats = $('stats');
+  stats.hidden = !prefs.showStats;
+  $('about-model').textContent = status.model || 'Unknown';
+  $('about-backend').textContent =
+    status.backend || (status.state === 'error' ? 'Not running' : 'Starting…');
+  if (!prefs.showStats) return;
+  $('stat-engine').textContent = status.backend ? `${status.model} on ${status.backend}` : status.model || '';
+  if (lastPass) {
+    const { ms, seconds } = lastPass;
+    const speed = (seconds * 1000) / Math.max(ms, 1);
+    $('stat-pass').textContent = `Last pass ${(ms / 1000).toFixed(2)} s for ${seconds.toFixed(1)} s of audio (${speed.toFixed(1)}× real time)`;
+  } else {
+    $('stat-pass').textContent = 'No passes yet';
+  }
 }
 
 function applyStatus(next) {
   status = next;
-  $('status').dataset.state = next.state;
-  $('status-text').textContent = next.state === 'ready' ? 'Ready' : next.message;
-  $('stat-model').textContent = `Model ${next.model}`;
-  $('stat-backend').textContent = next.backend ? `on ${next.backend}` : '';
   if (next.state === 'error' && mode !== 'idle') stopInput();
   refreshControls();
   playStartupFile();
@@ -515,8 +692,8 @@ async function startMic() {
     showNotice(`Couldn't open the microphone: ${err.message}`);
     return;
   }
+  forgetUndo();
   mode = 'mic';
-  $('source').textContent = 'Listening';
   transcriber.start();
   refreshControls();
   refreshMics();
@@ -532,6 +709,7 @@ async function startFile(name, data, muted = false) {
     showNotice(`Couldn't play ${name}: ${err.message || 'unsupported format'}`);
     return;
   }
+  forgetUndo();
   mode = 'file';
   fileName = name;
   transcriber.start();
@@ -550,12 +728,12 @@ async function refreshMics() {
   const devices = (await navigator.mediaDevices.enumerateDevices()).filter(
     (d) => d.kind === 'audioinput' && d.deviceId !== 'default' && d.deviceId !== 'communications',
   );
-  const selected = micSelect.value;
   micSelect.replaceChildren(
     new Option('Default microphone', ''),
     ...devices.map((d, i) => new Option(d.label || `Microphone ${i + 1}`, d.deviceId)),
   );
-  micSelect.value = devices.some((d) => d.deviceId === selected) ? selected : '';
+  // The saved choice comes back when that microphone is plugged in again.
+  micSelect.value = devices.some((d) => d.deviceId === prefs.micId) ? prefs.micId : '';
 }
 
 function playStartupFile() {
@@ -565,9 +743,11 @@ function playStartupFile() {
   startFile(name, data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength), muted);
 }
 
-startBtn.addEventListener('click', () => (mode === 'idle' ? startMic() : stopInput()));
+recordBtn.addEventListener('click', () => (mode === 'idle' ? startMic() : stopInput()));
+fileBtn.addEventListener('click', () => fileInput.click());
 
 micSelect.addEventListener('change', async () => {
+  setPrefs({ micId: micSelect.value });
   if (mode !== 'mic') return;
   audio.stop();
   try {
@@ -584,17 +764,179 @@ fileInput.addEventListener('change', async () => {
   if (file) startFile(file.name, await file.arrayBuffer());
 });
 
-$('copy-btn').addEventListener('click', async () => {
-  await navigator.clipboard.writeText(transcript.plainText());
-  $('copy-btn').textContent = 'Copied';
-  setTimeout(() => ($('copy-btn').textContent = 'Copy'), 1200);
+// ---------------------------------------------------------------------------
+// Transcript actions: copy, save, clear (with undo).
+
+let copyTimer = null;
+copyBtn.addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(transcript.plainText());
+  } catch (err) {
+    showNotice(`Couldn't copy the transcript: ${err.message}`);
+    return;
+  }
+  copyBtn.classList.add('done');
+  copyBtn.title = 'Copied';
+  announce('Transcript copied');
+  clearTimeout(copyTimer);
+  copyTimer = setTimeout(() => {
+    copyBtn.classList.remove('done');
+    copyBtn.title = 'Copy transcript';
+  }, 1500);
 });
 
-$('clear-btn').addEventListener('click', () => {
+saveBtn.addEventListener('click', async () => {
+  let result;
+  try {
+    result = await window.tnt.saveTranscript(transcript.plainText(), transcript.title());
+  } catch (err) {
+    result = { ok: false, message: err.message };
+  }
+  if (result.ok) toast(`Saved ${result.name}`);
+  else if (!result.canceled) showNotice(`Couldn't save the transcript: ${result.message}`);
+});
+
+let undoClear = null; // what Clear removed, while its Undo is still offered
+
+clearBtn.addEventListener('click', (event) => {
+  if (clearBtn.disabled) return;
+  const saved = { transcript: transcript.snapshot(), transcriber: transcriber.snapshot(), lastPass };
   transcript.clear();
   transcriber.reset();
-  $('stat-pass').textContent = 'No passes yet';
+  lastPass = null;
+  renderStats();
+  undoClear = saved;
+  toast('Transcript cleared', {
+    action: 'Undo',
+    duration: 8000,
+    onAction: () => {
+      // Not while a microphone or recording is opening; the toast stays so it can be tried again.
+      if (undoClear !== saved || mode !== 'idle' || transcriber.busy || startingInput) return false;
+      undoClear = null;
+      transcriber.restore(saved.transcriber);
+      transcript.restore(saved.transcript);
+      lastPass = saved.lastPass;
+      renderStats();
+      announce('Transcript restored');
+      return true;
+    },
+    onClose: () => {
+      if (undoClear === saved) undoClear = null;
+    },
+    // Clear is now disabled, so a keyboard user's focus moves to Undo instead of getting lost.
+    focus: event.detail === 0,
+    returnFocus: clearBtn,
+  });
 });
+
+// New text would land in the restored transcript out of order, so once recording
+// has started, Undo is no longer offered.
+function forgetUndo() {
+  if (undoClear) hideToast();
+  undoClear = null;
+}
+
+// ---------------------------------------------------------------------------
+// Toast: a short confirmation above the record button, with an optional action.
+
+const toastEl = $('toast');
+const toastAction = $('toast-action');
+let toastTimer = null;
+let toastLeaveTimer = null;
+let toastHandlers = {};
+let toastDuration = 0;
+let toastReturnFocus = null;
+// The toast doesn't time out while it's hovered, has focus, or Settings covers it.
+const toastHolds = new Set();
+
+const toastShowing = () => !toastEl.hidden && !toastEl.classList.contains('leaving');
+
+function armToast(ms) {
+  clearTimeout(toastTimer);
+  if (toastShowing() && !toastHolds.size) toastTimer = setTimeout(hideToast, ms);
+}
+
+function holdToast(reason, held) {
+  const had = toastHolds.size;
+  if (held) toastHolds.add(reason);
+  else toastHolds.delete(reason);
+  if (held) clearTimeout(toastTimer);
+  else if (had && !toastHolds.size) armToast(Math.min(toastDuration, 2500));
+}
+
+function toast(message, { action = '', onAction = null, onClose = null, duration = 2800, focus = false, returnFocus = null } = {}) {
+  closeToastHandlers();
+  clearTimeout(toastLeaveTimer);
+  $('toast-text').textContent = message;
+  toastAction.textContent = action;
+  toastAction.hidden = !action;
+  toastHandlers = { onAction, onClose };
+  toastDuration = duration;
+  toastReturnFocus = returnFocus;
+  // Restart the entrance animation even if a toast is already showing.
+  toastEl.classList.remove('leaving');
+  toastEl.hidden = true;
+  void toastEl.offsetWidth;
+  toastEl.hidden = false;
+  announce(action ? `${message}. ${action} is available.` : message);
+  if (focus && action) toastAction.focus();
+  armToast(duration);
+}
+
+function closeToastHandlers() {
+  const { onClose } = toastHandlers;
+  toastHandlers = {};
+  if (onClose) onClose();
+}
+
+function hideToast() {
+  clearTimeout(toastTimer);
+  closeToastHandlers();
+  if (!toastShowing()) return;
+  // Hidden elements fire no mouseleave or focusout, so drop those holds here.
+  toastHolds.delete('hover');
+  toastHolds.delete('focus');
+  if (toastEl.contains(document.activeElement)) {
+    const back = toastReturnFocus && !toastReturnFocus.disabled ? toastReturnFocus : recordBtn;
+    back.focus({ preventScroll: true });
+  }
+  toastEl.classList.add('leaving');
+  toastLeaveTimer = setTimeout(() => {
+    toastEl.hidden = true;
+    toastEl.classList.remove('leaving');
+  }, 160);
+}
+
+toastAction.addEventListener('click', () => {
+  const { onAction, onClose } = toastHandlers;
+  if (onAction && onAction() === false) return;
+  toastHandlers = { onClose };
+  hideToast();
+});
+toastEl.addEventListener('mouseenter', () => holdToast('hover', true));
+toastEl.addEventListener('mouseleave', () => holdToast('hover', false));
+toastEl.addEventListener('focusin', () => holdToast('focus', true));
+toastEl.addEventListener('focusout', (event) => {
+  if (!toastEl.contains(event.relatedTarget)) holdToast('focus', false);
+});
+
+// ---------------------------------------------------------------------------
+// Following the live text.
+
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const scrollBehavior = () => (reducedMotion.matches ? 'auto' : 'smooth');
+
+jumpBtn.addEventListener('click', () => {
+  scroller.scrollTo({ top: scroller.scrollHeight, behavior: scrollBehavior() });
+});
+
+function renderJump() {
+  jumpBtn.hidden = isPinned() || (mode === 'idle' && !transcriber.busy);
+}
+scroller.addEventListener('scroll', renderJump, { passive: true });
+
+// ---------------------------------------------------------------------------
+// Drag and drop a recording anywhere on the window.
 
 window.addEventListener('dragover', (event) => {
   event.preventDefault();
@@ -621,7 +963,9 @@ const DEFAULT_BRANCH = 'main';
 const updateBtn = $('update-btn');
 const branchBadge = $('branch-badge');
 let update = { state: 'idle' };
-let showUpToDateUntil = 0;
+let settledUpdate = update; // the latest status that isn't a background 'checking'
+let manualCheck = false; // Check now was clicked and hasn't finished
+let checkedAt = 0; // when Check now last confirmed it's up to date
 let updateNoticeShown = false;
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
@@ -633,53 +977,74 @@ const offersMain = ({ state, gone, branch }) => state === 'missing' && gone && b
 function renderUpdate() {
   const { state, version, branch, behind, commits = [], message } = update;
   const transcribing = isTranscribing();
-  let label = 'Check for updates';
-  let title = message || 'Check GitHub for a newer version';
   const from = branch && branch !== DEFAULT_BRANCH ? `the ${branch} branch` : 'GitHub';
 
-  if (state === 'checking') {
-    label = 'Checking…';
-  } else if (state === 'installing' || state === 'restarting') {
-    label = message;
-  } else if (state === 'unavailable') {
-    label = 'Updates off';
-  } else if (state === 'missing') {
-    label = offersMain(update) ? `Switch to ${DEFAULT_BRANCH}` : 'Updates off';
-    if (offersMain(update)) title = transcribing ? 'Stop transcribing to switch branches.' : `${message}\nClick to switch back to ${DEFAULT_BRANCH}.`;
-  } else if (state === 'current') {
-    if (Date.now() < showUpToDateUntil) label = 'Up to date';
-    title = `Up to date (${version}). Click to check again.`;
+  // The top-bar button shows up only when there's something to do.
+  let pill = null;
+  if (state === 'installing' || state === 'restarting') {
+    pill = { label: message || 'Updating…', title: message, busy: true };
   } else if (state === 'available') {
-    label = 'Update available';
-    title = transcribing
-      ? 'Stop transcribing to update.'
-      : [
-          `${plural(behind, 'new change')} on ${from}:`,
-          ...commits.map((c) => `• ${c.subject}`),
-          '',
-          'Click to install. It asks before restarting.',
-        ].join('\n');
+    pill = {
+      label: 'Update available',
+      title: transcribing
+        ? 'Stop transcribing to update.'
+        : [
+            `${plural(behind, 'new change')} on ${from}:`,
+            ...commits.map((c) => `• ${c.subject}`),
+            '',
+            'Click to install. It asks before restarting.',
+          ].join('\n'),
+    };
+  } else if (offersMain(update)) {
+    pill = {
+      label: `Switch to ${DEFAULT_BRANCH}`,
+      title: transcribing ? 'Stop transcribing to switch branches.' : `${message}\nClick to switch back to ${DEFAULT_BRANCH}.`,
+    };
   }
-
-  updateBtn.textContent = label;
-  updateBtn.title = title;
-  updateBtn.classList.toggle('ready', state === 'available' || offersMain(update));
-  updateBtn.disabled =
-    state === 'checking' ||
-    state === 'installing' ||
-    state === 'restarting' ||
-    ((state === 'available' || offersMain(update)) && transcribing);
-  $('stat-version').textContent = version ? `Version ${version}` : '';
+  updateBtn.hidden = !pill;
+  if (pill) {
+    $('update-label').textContent = pill.label;
+    updateBtn.title = pill.title || '';
+    updateBtn.classList.toggle('busy', Boolean(pill.busy));
+    updateBtn.disabled = Boolean(pill.busy) || transcribing;
+  }
 
   const testing = Boolean(branch) && branch !== DEFAULT_BRANCH;
   branchBadge.hidden = !testing;
   branchBadge.textContent = testing ? branch : '';
   branchBadge.title = testing ? `Updates come from the ${branch} branch, not ${DEFAULT_BRANCH}. Click to change.` : '';
+
+  renderUpdateSettings();
   renderSwitch();
+}
+
+// The Updates section in Settings: version, last check, Check now.
+function renderUpdateSettings() {
+  const { version, branch } = update;
+  $('version-line').textContent = version
+    ? `Version ${version}${branch ? ` on ${branch}` : ''}`
+    : 'Version unknown';
+
+  // Background checks run every minute; only a requested check shows "Checking".
+  const shown = manualCheck && update.state === 'checking' ? update : settledUpdate;
+  const { state, behind, message } = shown;
+  let line = '';
+  if (state === 'checking') line = 'Checking GitHub…';
+  else if (state === 'current') line = Date.now() - checkedAt < 4000 ? 'Up to date. Checked just now.' : 'Up to date.';
+  else if (state === 'available') line = `${plural(behind, 'new change')} ready. Click Update available at the top to install.`;
+  else if (state === 'installing' || state === 'restarting') line = message;
+  else if (state === 'idle') line = 'Not checked yet.';
+  else line = message;
+  $('update-line').textContent = line;
+
+  const checkBtn = $('check-btn');
+  checkBtn.textContent = manualCheck ? 'Checking…' : 'Check now';
+  checkBtn.disabled = manualCheck || ['checking', 'installing', 'restarting'].includes(update.state) || changingCode;
 }
 
 function applyUpdateStatus(next) {
   update = next;
+  if (next.state !== 'checking') settledUpdate = next;
   if (next.justUpdated && !updateNoticeShown) {
     updateNoticeShown = true;
     const { to, branch, switched, count, subjects } = next.justUpdated;
@@ -691,7 +1056,7 @@ function applyUpdateStatus(next) {
 }
 
 const clearsTranscript = () =>
-  transcript.plainText() ? ['Restarting clears the transcript on screen. Copy it first if you still need it.'] : [];
+  transcript.plainText() ? ['Restarting clears the transcript on screen. Save or copy it first if you still need it.'] : [];
 
 // Updates only ever install from the button, and only after this confirmation.
 async function installUpdate() {
@@ -746,56 +1111,74 @@ async function switchBranch(target, reason = '') {
   changeCode(() => window.tnt.switchBranch(target));
 }
 
-updateBtn.addEventListener('click', async () => {
-  if (update.state === 'available') {
-    installUpdate();
-    return;
+updateBtn.addEventListener('click', () => {
+  if (update.state === 'available') installUpdate();
+  else if (offersMain(update)) switchBranch(DEFAULT_BRANCH, `The ${update.branch} branch was deleted from GitHub.`);
+});
+
+$('check-btn').addEventListener('click', async () => {
+  manualCheck = true;
+  renderUpdate();
+  let result;
+  try {
+    result = await window.tnt.checkForUpdates();
+    manualCheck = false;
+    applyUpdateStatus(result);
+  } catch (err) {
+    result = { state: 'error', message: `Couldn't check for updates: ${err.message}` };
+    settledUpdate = { ...update, ...result };
   }
-  if (offersMain(update)) {
-    switchBranch(DEFAULT_BRANCH, `The ${update.branch} branch was deleted from GitHub.`);
-    return;
-  }
-  const result = await window.tnt.checkForUpdates();
+  manualCheck = false;
   if (result.state === 'current') {
-    showUpToDateUntil = Date.now() + 2500;
-    renderUpdate();
-    setTimeout(renderUpdate, 2600);
-  } else if (result.state === 'error' || result.state === 'unavailable' || result.state === 'missing') {
-    showNotice(result.message);
+    checkedAt = Date.now();
+    setTimeout(renderUpdate, 4100);
   }
+  renderUpdate();
 });
 
 // ---------------------------------------------------------------------------
-// Settings: which GitHub branch this copy follows for updates.
+// Settings drawer: appearance, microphone, update branch, engine details.
 
 const settings = $('settings');
 const settingsBtn = $('settings-btn');
+const scrim = $('scrim');
 const branchList = $('branch-list');
 const switchBtn = $('switch-btn');
 let branchInfo = null; // { current, branches, message } from the main process, null while loading
 let pickedBranch = null;
 let branchesRequest = 0;
+let focusBeforeSettings = null;
 
-const settingsOpen = () => !settings.hidden;
+const settingsOpen = () => settings.classList.contains('open');
 
-function openSettings() {
-  if (settingsOpen()) return;
-  settings.hidden = false;
-  // The controls and transcript stay live underneath but can't be reached.
-  $('controls').inert = true;
-  $('transcript').inert = true;
-  settingsBtn.setAttribute('aria-pressed', 'true');
-  settings.focus();
-  loadBranches();
+function openSettings(section) {
+  if (!settingsOpen()) {
+    focusBeforeSettings = document.activeElement;
+    settings.inert = false;
+    settings.classList.add('open');
+    scrim.classList.add('open');
+    // Recording keeps running underneath, but nothing there can be reached.
+    $('app').inert = true;
+    holdToast('settings', true);
+    settingsBtn.setAttribute('aria-expanded', 'true');
+    settings.focus({ preventScroll: true });
+    loadBranches();
+  }
+  if (section) $(section).scrollIntoView({ block: 'start', behavior: scrollBehavior() });
 }
 
 function closeSettings() {
   if (!settingsOpen()) return;
-  settings.hidden = true;
-  $('controls').inert = false;
-  $('transcript').inert = false;
-  settingsBtn.setAttribute('aria-pressed', 'false');
-  settingsBtn.focus();
+  settings.classList.remove('open');
+  scrim.classList.remove('open');
+  settings.inert = true;
+  $('app').inert = false;
+  holdToast('settings', false);
+  settingsBtn.setAttribute('aria-expanded', 'false');
+  // The element that had focus may have been hidden or disabled meanwhile (e.g. a toast).
+  const canReturn = focusBeforeSettings?.isConnected && !focusBeforeSettings.disabled && focusBeforeSettings.checkVisibility();
+  const back = canReturn ? focusBeforeSettings : settingsBtn;
+  back.focus({ preventScroll: true });
 }
 
 async function loadBranches() {
@@ -889,9 +1272,11 @@ function renderSwitch() {
   $('refresh-branches').disabled = !branchInfo || busy;
 }
 
+settingsBtn.title = `Settings (${/Mac/.test(navigator.platform) ? '⌘,' : 'Ctrl+,'})`;
 settingsBtn.addEventListener('click', () => (settingsOpen() ? closeSettings() : openSettings()));
-branchBadge.addEventListener('click', openSettings);
-$('settings-done').addEventListener('click', closeSettings);
+branchBadge.addEventListener('click', () => openSettings('updates-group'));
+$('settings-close').addEventListener('click', closeSettings);
+scrim.addEventListener('click', closeSettings);
 $('refresh-branches').addEventListener('click', loadBranches);
 switchBtn.addEventListener('click', () => {
   if (pickedBranch) switchBranch(pickedBranch);
@@ -906,22 +1291,84 @@ window.addEventListener('keydown', (event) => {
   }
 });
 
-$('notice').addEventListener('click', () => showNotice(''));
+$('notice-close').addEventListener('click', () => showNotice(''));
 
-// Level meter, file progress and lag, refreshed a few times a second.
-setInterval(() => {
-  $('meter-fill').style.width = `${Math.min(100, Math.sqrt(level) * 220)}%`;
-  level *= 0.6;
-  if (mode === 'file') {
-    $('source').textContent = `${fileName} · ${formatTime(audio.filePosition)} / ${formatTime(audio.fileDuration)}`;
+// ---------------------------------------------------------------------------
+// Preferences (stored by the main process, which also applies the theme).
+
+const themeInputs = [...document.querySelectorAll('input[name="theme"]')];
+let themeFadeTimer = null;
+
+function renderPrefs() {
+  for (const input of themeInputs) input.checked = input.value === prefs.theme;
+  $('stats-toggle').checked = prefs.showStats;
+  renderStats();
+}
+
+async function setPrefs(patch) {
+  prefs = { ...prefs, ...patch };
+  renderPrefs();
+  try {
+    prefs = await window.tnt.setPrefs(patch);
+  } catch (err) {
+    showNotice(`Couldn't save that setting: ${err.message}`);
   }
-  const lag = transcriber.lagSeconds();
-  $('stat-lag').textContent = mode !== 'idle' || transcriber.busy ? `Text lag ${lag.toFixed(1)} s` : '';
+  renderPrefs();
+}
+
+for (const input of themeInputs) {
+  input.addEventListener('change', () => {
+    // Cross-fade colors for a moment instead of snapping to the new theme.
+    document.documentElement.classList.add('theme-fade');
+    clearTimeout(themeFadeTimer);
+    themeFadeTimer = setTimeout(() => document.documentElement.classList.remove('theme-fade'), 400);
+    setPrefs({ theme: input.value });
+  });
+}
+$('stats-toggle').addEventListener('change', (event) => setPrefs({ showStats: event.target.checked }));
+
+// ---------------------------------------------------------------------------
+// Live readouts: level bars, timer, file progress and lag, a few times a second.
+
+const WAVE_BARS = 24;
+const waveBars = Array.from({ length: WAVE_BARS }, () => document.createElement('span'));
+$('wave').append(...waveBars);
+const waveLevels = new Array(WAVE_BARS).fill(0);
+
+function resetWave() {
+  waveLevels.fill(0);
+  for (const bar of waveBars) bar.style.transform = '';
+}
+
+setInterval(() => {
+  const shown = Math.min(1, Math.sqrt(level) * 2.2);
+  level *= 0.6;
+  if (mode === 'mic') {
+    waveLevels.push(shown);
+    waveLevels.shift();
+    waveLevels.forEach((v, i) => (waveBars[i].style.transform = `scaleY(${(0.1 + v * 0.9).toFixed(3)})`));
+    $('timer').textContent = formatTime(transcriber.elapsedSeconds);
+  } else if (mode === 'file') {
+    const position = Math.min(audio.filePosition, audio.fileDuration || 0);
+    $('progress-fill').style.transform = `scaleX(${audio.fileDuration ? (position / audio.fileDuration).toFixed(4) : 0})`;
+    $('file-time').textContent = `${formatTime(position)} / ${formatTime(audio.fileDuration)}`;
+  }
+  if (prefs.showStats) {
+    const lag = transcriber.lagSeconds();
+    $('stat-lag').textContent = mode !== 'idle' || transcriber.busy ? `Text lag ${lag.toFixed(1)} s` : '';
+  }
+  renderJump();
 }, 150);
 
 window.tnt.onStatus(applyStatus);
 window.tnt.onUpdateStatus(applyUpdateStatus);
 (async () => {
+  try {
+    prefs = await window.tnt.getPrefs();
+  } catch {
+    // Defaults are fine.
+  }
+  renderPrefs();
   applyUpdateStatus(await window.tnt.getUpdateStatus());
   try {
     startupFile = await window.tnt.getStartupFile();

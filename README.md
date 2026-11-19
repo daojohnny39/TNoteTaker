@@ -16,6 +16,18 @@ npm start
 
 Run `npm start` from your own terminal. If Windows blocks the mic, check Settings → Privacy & security → Microphone → "Let desktop apps access your microphone".
 
+### Setting up a new contributor (Windows)
+
+`scripts/Setup-TNoteTaker.cmd` sets up a Windows PC from nothing. The repo is private, so send them the file directly (Gmail blocks `.cmd` attachments; use Discord, Drive or a USB stick). They double-click it, pick a folder, and sign in to GitHub. It does the rest:
+
+- **Installs what's missing:** Git and Node.js LTS (for their account only, no admin), and the Visual C++ runtime whisper.cpp needs (one Windows prompt to click Yes).
+- **GitHub:** signs in through Git Credential Manager and accepts the invite to the repo. If they haven't been invited yet, it shows their GitHub username and waits while you add them under the repo's Settings → Collaborators.
+- **Git name and email:** sets them if missing, using GitHub's private no-reply address.
+- **Their branch:** clones the repo, creates `<github-username>-changes` from `main`, pushes it, and checks it out, so their app follows that branch.
+- **The app:** runs `npm install` and `npm run setup`, adds TNoteTaker to the Start menu and desktop (it runs the clone's code, like `npm start`), and opens it.
+
+Running it again is safe: it skips finished steps and continues from where it stopped. Don't run it as administrator. If Windows says "Windows protected your PC", click **More info → Run anyway**.
+
 ## Run it (macOS)
 
 ```
@@ -32,25 +44,28 @@ npm run mac-app
 - **It runs the code in the clone.** The app is a renamed copy of Electron that loads the code from the folder you ran `npm run mac-app` in. Updates land there, so the app never needs rebuilding for code changes. Don't move or delete that folder.
 - **Electron upgrades rebuild it.** If an update changes the Electron version, the app rebuilds itself on the next launch and starts again.
 - **PATH:** apps opened from the Dock don't get your terminal's PATH. The app keeps the PATH of the terminal you built it from, so git, npm and Homebrew are found. Run `npm run mac-app` again if you move those tools.
-- **Microphone:** macOS asks once, the first time you press **Start microphone**. If you said no, turn it back on in System Settings → Privacy & Security → Microphone.
+- **Microphone:** macOS asks once, the first time you press **Record**. If you said no, turn it back on in System Settings → Privacy & Security → Microphone.
 - **Speed:** on Apple Silicon whisper.cpp uses the GPU (Metal). A 13 s clip took ~1.1 s per pass on an Apple Silicon MacBook.
 - **Signing:** the app is signed only for this Mac (ad hoc, not notarized), which is fine for a copy you build yourself.
 
 Linux: `npm run setup` fetches only the model. Build whisper.cpp yourself and put `whisper-server` on PATH.
 
-## Options
+## Using it
 
-- **Microphone:** press **Start microphone**. Pick another input from the dropdown.
-- **Recording:** use **Open recording…** or drop an audio or video file on the window. It plays and transcribes in real time, the same as a live lecture.
+- **Microphone:** press **Record** at the bottom of the window, and **Stop** when the lecture ends. Pick another input in Settings → Microphone; the app remembers it.
+- **Recording:** click the file button next to **Record**, or drop an audio or video file on the window. It plays and transcribes in real time, the same as a live lecture.
+- **Following along:** new text keeps the view at the bottom. If you scroll up while it's transcribing, **Back to live** jumps back down.
+- **Keeping the text:** the buttons in the top-right corner copy the transcript, save it as a text file, or clear it. Clearing can be undone for a few seconds, until you record again.
+- **Settings:** the gear in the top-right corner, or Cmd/Ctrl+,. It has the theme (System, Light or Dark), performance stats (pass speed and text lag), the microphone, updates and the speech engine details. Settings are saved in `preferences.json` in the app's user-data folder, not in the clone.
 - **From the command line:** `npm start -- --file lecture.mp3 --mute` transcribes a file at startup. `--mute` skips playback through the speakers.
 - **Language:** English only, set by `LANGUAGE` in `src/main.js`.
 
 ## Updates
 
-The app updates itself from GitHub, but only when you say so. It follows `main` unless you pick a test branch in Settings (below). It checks at launch, every minute, and when you switch back to its window. When there's something new, the button in the top-right corner changes to **Update available** (hover it to see what changed).
+The app updates itself from GitHub, but only when you say so. It follows `main` unless you pick a test branch in Settings (below). It checks at launch, every minute, and when you switch back to its window. When there's something new, an **Update available** button appears in the top-right corner (hover it to see what changed). To check by hand, use **Check now** in Settings → Updates, which also shows the last check's result.
 
 - **Installing takes two clicks.** Click **Update available**, then confirm. The confirmation lists the changes and warns if restarting would clear a transcript. Nothing installs without it.
-- **What an update does:** pulls the new code, runs `npm install` if `package.json` changed, and restarts the app. The footer shows the current version, and after the restart a banner lists what changed.
+- **What an update does:** pulls the new code, runs `npm install` if `package.json` changed, and restarts the app. Settings → Updates shows the current version, and after the restart a banner lists what changed.
 - The button is locked while transcribing.
 - It only fast-forwards. It won't update a copy that has uncommitted changes to tracked files or commits that aren't on GitHub. It says why instead.
 - If `npm install` fails, the update is undone, so the code always matches the installed packages.
@@ -62,10 +77,10 @@ The app updates itself from GitHub, but only when you say so. It follows `main` 
 To try changes before they reach `main`, push them to a branch, then switch a copy of the app to it:
 
 1. Push the branch to GitHub.
-2. In the app, click the gear in the top-right corner (or press Cmd/Ctrl+,) to open **Settings**.
+2. In the app, click the gear in the top-right corner (or press Cmd/Ctrl+,) to open **Settings**, or click the branch badge.
 3. Under **Update branch**, pick the branch and click **Switch to …**, then confirm. The app checks out the branch, runs `npm install` if the packages differ, and restarts.
 
-While a copy follows a test branch, a yellow badge with the branch name sits next to the title, and **Update available** installs new commits from that branch. When you're done, switch back to `main` the same way. If the branch gets deleted on GitHub (for example after merging it), the update button turns into **Switch to main**.
+While a copy follows a test branch, a yellow badge with the branch name sits next to the title, and **Update available** installs new commits from that branch. When you're done, switch back to `main` the same way. If the branch gets deleted on GitHub (for example after merging it), a **Switch to main** button appears in the top-right corner.
 
 - **The app follows the branch the clone is on.** Checking out a branch with git does the same thing as switching in Settings.
 - **Switching is refused** if the copy has uncommitted changes, or if its local copy of that branch has commits that aren't on GitHub.

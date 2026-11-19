@@ -13,4 +13,7 @@ contextBridge.exposeInMainWorld('tnt', {
   installUpdate: () => ipcRenderer.invoke('update:install'),
   getBranches: () => ipcRenderer.invoke('update:branches'),
   switchBranch: (branch) => ipcRenderer.invoke('update:switch', branch),
+  getPrefs: () => ipcRenderer.invoke('prefs:get'),
+  setPrefs: (patch) => ipcRenderer.invoke('prefs:set', patch),
+  saveTranscript: (text, name) => ipcRenderer.invoke('transcript:save', { text, name }),
 });

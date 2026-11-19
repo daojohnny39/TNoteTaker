@@ -3,7 +3,7 @@
 // Electron main process: runs whisper-server (whisper.cpp) in the background and
 // forwards audio chunks from the window to it.
 
-const { app, BrowserWindow, ipcMain, nativeTheme, session, systemPreferences } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, nativeTheme, session, systemPreferences } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const net = require('node:net');
@@ -22,6 +22,10 @@ const THREADS = Math.max(1, Math.min(8, Math.floor(os.availableParallelism() / 2
 const UPDATE_CHECK_EVERY = 60_000;
 // Switching back to the window checks again, at most this often.
 const FOCUS_CHECK_GAP = 15_000;
+// Window background before the page paints; matches --bg in styles.css.
+const WINDOW_BACKGROUND = { light: '#fbfaf7', dark: '#141210' };
+const THEMES = ['system', 'light', 'dark'];
+const MAX_SAVE_CHARS = 50_000_000;
 
 // `npm start -- --file lecture.mp3 [--mute]` transcribes a recording as if it were live.
 const startupFile = argValue('--file');
@@ -32,6 +36,7 @@ const switched = process.argv.includes('--switched');
 
 let win = null;
 let server = null; // { proc, port }
+let prefs = null; // loaded once the app is ready
 let status = {
   state: 'starting',
   message: 'Loading model…',
@@ -84,6 +89,78 @@ async function switchBranch(branch) {
   const result = await updater.switchTo(branch);
   if (result.ok) restartAfterUpdate(result.from, { switchedBranch: true });
   return result;
+}
+
+// Preferences from Settings, kept in the user-data folder (not the git clone).
+const prefsFile = () => path.join(app.getPath('userData'), 'preferences.json');
+
+// Keeps only known keys with valid values.
+function cleanPrefs(input) {
+  const out = {};
+  if (!input || typeof input !== 'object') return out;
+  if (THEMES.includes(input.theme)) out.theme = input.theme;
+  if (typeof input.showStats === 'boolean') out.showStats = input.showStats;
+  if (typeof input.micId === 'string' && input.micId.length <= 512) out.micId = input.micId;
+  return out;
+}
+
+function loadPrefs() {
+  const defaults = { theme: 'system', showStats: false, micId: '' };
+  try {
+    return { ...defaults, ...cleanPrefs(JSON.parse(fs.readFileSync(prefsFile(), 'utf8'))) };
+  } catch {
+    return defaults;
+  }
+}
+
+const windowBackground = () => WINDOW_BACKGROUND[nativeTheme.shouldUseDarkColors ? 'dark' : 'light'];
+
+// The theme goes through nativeTheme, so the page's prefers-color-scheme, the
+// window background and native dialogs all agree.
+function applyTheme() {
+  nativeTheme.themeSource = prefs.theme;
+  if (win && !win.isDestroyed()) win.setBackgroundColor(windowBackground());
+}
+
+function setPrefs(patch) {
+  prefs = { ...prefs, ...cleanPrefs(patch) };
+  applyTheme();
+  try {
+    fs.mkdirSync(path.dirname(prefsFile()), { recursive: true });
+    fs.writeFileSync(prefsFile(), JSON.stringify(prefs, null, 2));
+  } catch (err) {
+    console.error(`Couldn't save preferences: ${err.message}`);
+  }
+  return prefs;
+}
+
+// Asks where to save the transcript, then writes it as UTF-8 text.
+async function saveTranscript({ text, name } = {}) {
+  if (typeof text !== 'string' || !text) return { ok: false, message: 'There is no transcript to save yet.' };
+  if (text.length > MAX_SAVE_CHARS) return { ok: false, message: 'The transcript is too long to save.' };
+  const base = (typeof name === 'string' ? name : '').replace(/[\\/:*?"<>|\x00-\x1f]+/g, '-').trim().slice(0, 120) || 'Transcript';
+  let folder;
+  try {
+    folder = app.getPath('documents');
+  } catch {
+    folder = os.homedir();
+  }
+  const options = {
+    title: 'Save transcript',
+    defaultPath: path.join(folder, `${base}.txt`),
+    filters: [
+      { name: 'Text', extensions: ['txt'] },
+      { name: 'Markdown', extensions: ['md'] },
+    ],
+  };
+  const { canceled, filePath } = await (win && !win.isDestroyed() ? dialog.showSaveDialog(win, options) : dialog.showSaveDialog(options));
+  if (canceled || !filePath) return { ok: false, canceled: true };
+  try {
+    await fs.promises.writeFile(filePath, text.endsWith('\n') ? text : `${text}\n`, 'utf8');
+  } catch (err) {
+    return { ok: false, message: err.message };
+  }
+  return { ok: true, name: path.basename(filePath) };
 }
 
 function findServerBinary() {
@@ -241,7 +318,7 @@ function createWindow() {
     minWidth: 560,
     minHeight: 420,
     title: 'TNoteTaker',
-    backgroundColor: nativeTheme.shouldUseDarkColors ? '#141517' : '#fbfaf8',
+    backgroundColor: windowBackground(),
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
@@ -277,7 +354,12 @@ app.whenReady().then(() => {
   ipcMain.handle('update:install', () => installUpdate());
   ipcMain.handle('update:branches', () => updater.branches());
   ipcMain.handle('update:switch', (_event, branch) => switchBranch(branch));
+  ipcMain.handle('prefs:get', () => prefs);
+  ipcMain.handle('prefs:set', (_event, patch) => setPrefs(patch));
+  ipcMain.handle('transcript:save', (_event, request) => saveTranscript(request));
 
+  prefs = loadPrefs();
+  applyTheme();
   createWindow();
   startServer().catch((err) => setStatus({ state: 'error', message: err.message }));
   checkForUpdates();

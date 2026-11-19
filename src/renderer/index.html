@@ -9,83 +9,190 @@
   <link rel="stylesheet" href="styles.css">
   <script src="app.js" defer></script>
 </head>
-<body>
-  <header class="topbar">
-    <div class="brand">
-      TNoteTaker <span class="brand-sub">live transcript</span>
-      <button id="branch-badge" class="branch-badge" hidden></button>
-    </div>
-    <div class="topbar-right">
-      <div class="status" id="status" data-state="starting">
-        <span class="status-dot"></span><span id="status-text">Loading model…</span>
+<body data-mode="idle">
+  <!-- Icons (Lucide, ISC license), used with <use href="#i-…">. -->
+  <svg xmlns="http://www.w3.org/2000/svg" hidden>
+    <symbol id="i-gear" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+    <symbol id="i-save" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M12 12v6"/><path d="m15 15-3-3-3 3"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+    <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></symbol>
+    <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></symbol>
+  </svg>
+
+  <!-- Everything except Settings; made inert while Settings is open. -->
+  <div class="app" id="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="wordmark">TNoteTaker</span>
+        <button id="branch-badge" class="branch-badge" hidden></button>
       </div>
-      <button id="update-btn" class="btn ghost small update">Check for updates</button>
-      <button id="settings-btn" class="btn ghost small icon" title="Settings" aria-label="Settings" aria-pressed="false">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>
-          <circle cx="12" cy="12" r="3"/>
-        </svg>
+      <div class="toolbar">
+        <button id="copy-btn" class="icon-btn swap" title="Copy transcript" aria-label="Copy transcript" disabled>
+          <svg class="i i-main" aria-hidden="true"><use href="#i-copy"/></svg>
+          <svg class="i i-alt" aria-hidden="true"><use href="#i-check"/></svg>
+        </button>
+        <button id="save-btn" class="icon-btn" title="Save as a text file" aria-label="Save transcript as a text file" disabled>
+          <svg class="i" aria-hidden="true"><use href="#i-save"/></svg>
+        </button>
+        <button id="clear-btn" class="icon-btn" title="Clear transcript" aria-label="Clear transcript" disabled>
+          <svg class="i" aria-hidden="true"><use href="#i-trash"/></svg>
+        </button>
+        <span class="divider" aria-hidden="true"></span>
+        <button id="update-btn" class="update-pill" hidden>
+          <span class="update-mark" aria-hidden="true"></span><span id="update-label"></span>
+        </button>
+        <button id="settings-btn" class="icon-btn" title="Settings (Ctrl+,)" aria-label="Settings"
+                aria-expanded="false" aria-controls="settings">
+          <svg class="i" aria-hidden="true"><use href="#i-gear"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="notice" id="notice" data-kind="error" hidden>
+      <svg class="i notice-icon notice-icon-error" aria-hidden="true"><use href="#i-alert"/></svg>
+      <svg class="i notice-icon notice-icon-info" aria-hidden="true"><use href="#i-info"/></svg>
+      <p class="notice-text" id="notice-text" role="status"></p>
+      <button class="icon-btn small" id="notice-close" title="Dismiss" aria-label="Dismiss">
+        <svg class="i" aria-hidden="true"><use href="#i-x"/></svg>
       </button>
     </div>
-  </header>
-
-  <p class="notice" id="notice" hidden></p>
-
-  <div class="workspace">
-    <section class="controls" id="controls">
-      <button id="start-btn" class="btn primary" disabled>Start microphone</button>
-      <select id="mic-select" class="select" title="Microphone">
-        <option value="">Default microphone</option>
-      </select>
-      <label class="btn" id="file-btn" aria-disabled="true">
-        Open recording…
-        <input type="file" id="file-input" accept="audio/*,video/*" hidden disabled>
-      </label>
-      <div class="meter" title="Input level"><div class="meter-fill" id="meter-fill"></div></div>
-      <span class="source" id="source"></span>
-      <div class="spacer"></div>
-      <button id="copy-btn" class="btn ghost">Copy</button>
-      <button id="clear-btn" class="btn ghost">Clear</button>
-    </section>
 
     <main class="transcript" id="transcript">
-      <div class="doc" id="doc">
-        <p class="empty" id="empty">Start the microphone and talk, or drop a lecture recording here.</p>
-      </div>
+      <article class="doc" id="doc" aria-label="Transcript">
+        <div class="empty" id="empty" data-state="starting">
+          <div class="empty-mark" aria-hidden="true"><svg class="i"><use href="#i-mic"/></svg></div>
+          <h1 class="empty-title" id="empty-title">Getting ready</h1>
+          <p class="empty-text" id="empty-text">Loading the speech model.</p>
+        </div>
+      </article>
     </main>
 
-    <!-- Covers the controls and transcript, which keep running underneath. -->
-    <section class="settings" id="settings" aria-labelledby="settings-title" tabindex="-1" hidden>
-      <div class="settings-inner">
-        <div class="settings-head">
-          <h1 id="settings-title">Settings</h1>
-          <button id="settings-done" class="btn ghost small">Done</button>
+    <div class="bottom">
+      <div class="float-stack">
+        <div class="toast" id="toast" hidden>
+          <span id="toast-text"></span>
+          <button class="toast-action" id="toast-action" hidden></button>
+        </div>
+        <button id="jump-btn" class="jump" hidden>
+          <svg class="i" aria-hidden="true"><use href="#i-down"/></svg>Back to live
+        </button>
+      </div>
+
+      <section class="dock" aria-label="Recording">
+        <button id="record-btn" class="record-btn" disabled>
+          <span class="record-icon" aria-hidden="true"></span><span id="record-label">Record</span>
+        </button>
+
+        <div class="dock-live" id="dock-live" hidden>
+          <span class="live-dot" aria-hidden="true"></span>
+          <span class="timer" id="timer" title="Recorded time in this transcript">00:00</span>
+          <div class="wave" id="wave" aria-hidden="true"></div>
         </div>
 
-        <section class="setting">
-          <h2 id="branch-heading">Update branch</h2>
-          <p class="setting-help">
-            TNoteTaker installs updates from this branch on GitHub. Switch to a test branch to try changes
-            before they reach main, then switch back.
-          </p>
-          <div class="branch-list" id="branch-list" role="radiogroup" aria-labelledby="branch-heading"></div>
-          <p class="setting-note" id="branch-note"></p>
-          <div class="setting-actions">
-            <button id="switch-btn" class="btn primary" disabled>Switch</button>
-            <button id="refresh-branches" class="btn ghost">Refresh</button>
-          </div>
-        </section>
-      </div>
-    </section>
+        <div class="dock-file" id="dock-file" hidden>
+          <span class="file-name" id="file-name"></span>
+          <div class="progress" aria-hidden="true"><div class="progress-fill" id="progress-fill"></div></div>
+          <span class="file-time" id="file-time"></span>
+        </div>
+
+        <p class="dock-status" id="dock-status" hidden></p>
+
+        <span class="dock-divider" aria-hidden="true"></span>
+        <button id="file-btn" class="icon-btn" title="Transcribe a recording" aria-label="Transcribe a recording" disabled>
+          <svg class="i" aria-hidden="true"><use href="#i-file"/></svg>
+        </button>
+        <input type="file" id="file-input" accept="audio/*,video/*" hidden>
+      </section>
+
+      <footer class="stats" id="stats" hidden>
+        <span id="stat-engine"></span>
+        <span id="stat-pass"></span>
+        <span id="stat-lag"></span>
+      </footer>
+    </div>
   </div>
 
-  <footer class="stats">
-    <span id="stat-model">Model —</span>
-    <span id="stat-backend"></span>
-    <span id="stat-pass">No passes yet</span>
-    <span id="stat-lag"></span>
-    <span class="spacer"></span>
-    <span id="stat-version"></span>
-  </footer>
+  <div class="drop-overlay" id="drop-overlay" aria-hidden="true">
+    <div class="drop-box"><svg class="i" aria-hidden="true"><use href="#i-file"/></svg><span id="drop-text">Drop to transcribe</span></div>
+  </div>
+
+  <p class="sr-only" id="announcer" aria-live="polite"></p>
+
+  <div class="scrim" id="scrim"></div>
+  <aside class="settings" id="settings" role="dialog" aria-modal="true" aria-labelledby="settings-title" tabindex="-1" inert>
+    <header class="settings-head">
+      <h2 id="settings-title">Settings</h2>
+      <button id="settings-close" class="icon-btn" title="Close (Esc)" aria-label="Close settings">
+        <svg class="i" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </header>
+
+    <div class="settings-body">
+      <section class="group" aria-labelledby="appearance-heading">
+        <h3 id="appearance-heading">Appearance</h3>
+        <div class="row">
+          <span class="label" id="theme-label">Theme</span>
+          <div class="segmented" role="radiogroup" aria-labelledby="theme-label">
+            <span class="seg-thumb" aria-hidden="true"></span>
+            <label><input type="radio" name="theme" value="system"><span>System</span></label>
+            <label><input type="radio" name="theme" value="light"><span>Light</span></label>
+            <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
+          </div>
+        </div>
+        <label class="row">
+          <span>
+            <span class="label">Performance stats</span>
+            <span class="help">Pass speed and text lag, under the record button.</span>
+          </span>
+          <input type="checkbox" id="stats-toggle" class="switch" role="switch">
+        </label>
+      </section>
+
+      <section class="group" aria-labelledby="mic-heading">
+        <h3 id="mic-heading">Microphone</h3>
+        <select id="mic-select" class="select" aria-labelledby="mic-heading">
+          <option value="">Default microphone</option>
+        </select>
+        <p class="help">Changing it while recording switches over right away.</p>
+      </section>
+
+      <section class="group" id="updates-group" aria-labelledby="updates-heading">
+        <h3 id="updates-heading">Updates</h3>
+        <div class="row">
+          <span>
+            <span class="label" id="version-line">Version unknown</span>
+            <span class="help" id="update-line"></span>
+          </span>
+          <button id="check-btn" class="btn">Check now</button>
+        </div>
+
+        <h4 id="branch-heading">Update branch</h4>
+        <p class="help">
+          Updates install from this GitHub branch. Switch to a test branch to try changes before they reach main,
+          then switch back.
+        </p>
+        <div class="branch-list" id="branch-list" role="radiogroup" aria-labelledby="branch-heading"></div>
+        <p class="help" id="branch-note"></p>
+        <div class="actions">
+          <button id="switch-btn" class="btn primary" disabled>Switch</button>
+          <button id="refresh-branches" class="btn ghost">Refresh</button>
+        </div>
+      </section>
+
+      <section class="group" aria-labelledby="engine-heading">
+        <h3 id="engine-heading">Speech engine</h3>
+        <dl class="facts">
+          <dt>Model</dt><dd id="about-model">Unknown</dd>
+          <dt>Runs on</dt><dd id="about-backend">Starting…</dd>
+        </dl>
+      </section>
+    </div>
+  </aside>
 </body>
 </html>
