@@ -20,7 +20,9 @@ const SAMPLE_RATE = 16000;
 const MAX_CHUNK_SECONDS = 60;
 const VOICE_MODEL_FILE = 'nemo_en_titanet_small.onnx';
 const VOICE_MODEL_LABEL = 'TitaNet small';
-const VOICE_PRINT_TIMEOUT = 10_000;
+// A print takes well under a second. A worker that takes longer is stuck: it's
+// stopped, and every voice is kept from then on, rather than stalling each pass.
+const VOICE_PRINT_TIMEOUT = 5_000;
 // whisper.cpp runs best on physical cores; most CPUs expose 2 threads per core.
 const THREADS = Math.max(1, Math.min(8, Math.floor(os.availableParallelism() / 2)));
 const UPDATE_CHECK_EVERY = 60_000;
@@ -320,6 +322,19 @@ function setVoice(patch) {
   setStatus({ voice: { ...status.voice, ...patch } });
 }
 
+// Stops a voice worker for good: fails what it still owes and reports why.
+function stopVoiceWorker(worker, message) {
+  for (const request of worker.pending.values()) {
+    clearTimeout(request.timer);
+    request.reject(new Error(message));
+  }
+  worker.pending.clear();
+  if (voiceWorker !== worker) return;
+  voiceWorker = null;
+  worker.proc.kill();
+  setVoice({ state: 'error', message });
+}
+
 // Voice prints come from a utility process, so a crash in its native code (ONNX
 // Runtime) can't take the app down. Without it, the window keeps every voice.
 function startVoiceWorker() {
@@ -346,7 +361,7 @@ function startVoiceWorker() {
     if (message?.type === 'ready') {
       setVoice({ state: 'ready', message: 'Ready' });
     } else if (message?.type === 'error') {
-      setVoice({ state: 'error', message: `The voice model didn't load: ${message.message}` });
+      stopVoiceWorker(worker, `The voice model didn't load: ${message.message}`);
     } else if (worker.pending.has(message?.id)) {
       const request = worker.pending.get(message.id);
       worker.pending.delete(message.id);
@@ -356,15 +371,9 @@ function startVoiceWorker() {
     }
   });
   proc.on('exit', (code) => {
-    for (const request of worker.pending.values()) {
-      clearTimeout(request.timer);
-      request.reject(new Error('The voice model stopped.'));
-    }
-    worker.pending.clear();
-    if (voiceWorker !== worker) return;
-    voiceWorker = null;
-    if (log.trim()) console.error(log.slice(-2000));
-    if (status.voice.state !== 'error') setVoice({ state: 'error', message: `The voice model stopped (exit code ${code}).` });
+    if (voiceWorker === worker && log.trim()) console.error(log.slice(-2000));
+    const message = status.voice.state === 'error' ? status.voice.message : `The voice model stopped (exit code ${code}).`;
+    stopVoiceWorker(worker, message);
   });
 }
 
@@ -378,10 +387,7 @@ function voicePrint(pcm) {
   if (!worker || status.voice.state !== 'ready') return null;
   const id = worker.nextId++;
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      worker.pending.delete(id);
-      reject(new Error('The voice model took too long.'));
-    }, VOICE_PRINT_TIMEOUT);
+    const timer = setTimeout(() => stopVoiceWorker(worker, 'The voice model stopped responding.'), VOICE_PRINT_TIMEOUT);
     worker.pending.set(id, { resolve, reject, timer });
     worker.proc.postMessage({ id, pcm });
   });

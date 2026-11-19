@@ -68,7 +68,16 @@ test('a single voice is kept, and named instructor once it has talked enough', (
   assert.equal(filter.view(turns[0]).role, 'unknown');
   play(filter, LECTURE);
   assert.equal(filter.turns.length, 1);
-  assert.deepEqual(filter.view(turns[0]), { id: 1, speaker: 1, label: 'Instructor', role: 'instructor', status: 'kept', reason: '' });
+  assert.deepEqual(filter.view(turns[0]), {
+    id: 1,
+    speaker: 1,
+    label: 'Instructor',
+    role: 'instructor',
+    status: 'kept',
+    reason: '',
+    auto: 'kept',
+    overridden: false,
+  });
 });
 
 test('side talk before the lecture is folded away once the instructor is known', () => {
@@ -213,18 +222,84 @@ test('two voices that turn out to be one person are merged', () => {
   assert.ok(filter.turns.every((t) => filter.view(t).role === 'instructor'));
 });
 
-test('a voice that talks much more takes over as instructor', () => {
+test('a voice that talks much more takes over as instructor, from then on only', () => {
+  const filter = new VoiceFilter();
+  const { turns: first } = play(filter, LECTURE);
+  assert.equal(filter.instructor, 1);
+  const { turns: guest } = play(
+    filter,
+    Array.from({ length: 8 }, () => ['guest', 'Thanks for having me. Let me talk about chloroplasts and sunlight.', 6]),
+  );
+  assert.equal(filter.instructor, 2);
+  // What the first instructor said stays lecture, and so does all the guest said.
+  assert.equal(filter.view(first[0]).role, 'instructor');
+  assert.equal(statusOf(filter, first[0]), 'kept');
+  assert.ok(guest.every((t) => filter.view(t).role === 'instructor'));
+  // Later, the first instructor is just another voice, judged like one.
+  const { turns: later } = play(filter, [
+    ['prof', 'Do you want to grab pizza after this?', 2],
+    ['guest', 'Back to sunlight.', 4],
+  ]);
+  assert.equal(filter.view(later[0]).role, 'other');
+  assert.equal(statusOf(filter, later[0]), 'ignored');
+});
+
+test('a long silence ends a turn, so a good question does not carry later side talk', () => {
   const filter = new VoiceFilter();
   play(filter, LECTURE);
-  assert.equal(filter.instructor, 1);
-  play(filter, Array.from({ length: 8 }, () => ['guest', 'Thanks for having me. Let me talk about photosynthesis.', 6]));
-  assert.equal(filter.instructor, 2);
+  const { turns } = play(filter, [
+    ['ann', 'Does glycolysis need oxygen?', 2],
+    ['ann', "Hey Mom, I can't talk right now. I'll call you back in an hour.", 4, 20],
+    ['prof', 'Moving on to the Krebs cycle.', 4],
+  ]);
+  assert.notEqual(turns[0], turns[1]);
+  assert.equal(statusOf(filter, turns[0]), 'kept');
+  assert.equal(statusOf(filter, turns[1]), 'ignored');
+});
+
+test("the user's call survives the voice becoming the instructor, and can be undone", () => {
+  const filter = new VoiceFilter();
+  play(filter, LECTURE);
+  const { turns } = play(filter, [
+    ['ann', 'Do you want to grab pizza after this?', 2],
+    ['prof', 'Moving on to the Krebs cycle.', 4],
+  ]);
+  filter.override(turns[0].id, 'ignored'); // what the filter decided anyway: nothing to remember
+  assert.equal(turns[0].override, null);
+  filter.override(turns[0].id, 'kept');
+  // Ann goes on to talk far more than anyone and becomes the instructor.
+  play(filter, Array.from({ length: 8 }, () => ['ann', 'Let me explain chloroplasts and sunlight.', 6]));
+  filter.override(turns[0].id, 'ignored');
+  assert.equal(filter.view(turns[0]).role, 'other'); // she took over after this
+  const { turns: hers } = play(filter, [['ann', 'One more thing about sunlight.', 4]]);
+  filter.override(hers[0].id, 'ignored');
+  assert.deepEqual([filter.view(hers[0]).role, statusOf(filter, hers[0]), filter.view(hers[0]).overridden], ['instructor', 'ignored', true]);
+  filter.override(hers[0].id, 'kept');
+  assert.deepEqual([statusOf(filter, hers[0]), filter.view(hers[0]).overridden], ['kept', false]);
+});
+
+test('a merge into the instructor keeps the user\'s call', () => {
+  const filter = new VoiceFilter();
+  play(filter, LECTURE);
+  const prof = voiceBase.get('prof');
+  const other = print('drift2', 0);
+  const half = unit(Array.from(prof, (x, i) => x + other[i] * 1.5));
+  const { turn } = filter.add({ text: 'Pizza later?', start: 50, end: 54, embedding: half, seconds: 4 });
+  filter.add({ text: 'So, the Krebs cycle.', start: 56, end: 60, embedding: print('prof'), seconds: 4 });
+  assert.equal(filter.view(turn).role, 'other');
+  filter.override(turn.id, filter.view(turn).status === 'ignored' ? 'kept' : 'ignored');
+  const chosen = filter.view(turn).status;
+  const between = unit(Array.from(prof, (x, k) => x + half[k] * 1.2));
+  filter.add({ text: 'More about glycolysis.', start: 62, end: 66, embedding: between, seconds: 4 });
+  assert.equal(filter.speakers.length, 1);
+  assert.equal(filter.view(turn).role, 'instructor');
+  assert.equal(filter.view(turn).status, chosen);
 });
 
 test('only turns whose view changed are reported', () => {
   const filter = new VoiceFilter();
   play(filter, LECTURE);
-  const { turn, changed } = filter.add({ text: 'Moving on.', start: 40, end: 43, embedding: print('prof'), seconds: 3 });
+  const { turn, changed } = filter.add({ text: 'Moving on.', start: 28, end: 31, embedding: print('prof'), seconds: 3 });
   assert.equal(turn, filter.turns[0]);
   assert.deepEqual(changed, []);
 });

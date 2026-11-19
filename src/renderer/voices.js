@@ -6,7 +6,8 @@
 // src/voice-worker.js). Utterances whose prints match are the same voice, and
 // back-to-back utterances by one voice form a turn. The voice that has talked
 // the most is the instructor, and everything the instructor says is kept.
-// Another voice's turn is kept when it's about the lecture:
+// A turn also ends after a few seconds of silence, so each stretch of talk is
+// judged on its own. Another voice's turn is kept when it's about the lecture:
 //   - it uses terms the instructor has been using (a question about the material), or
 //   - it's a question and the instructor answers it right away ("Will this be on
 //     the exam?" "Yes, ...").
@@ -29,6 +30,9 @@
   const INSTRUCTOR_LEAD = 1.5; // ...and they need this many times the next voice's speech
   const TAKEOVER_LEAD = 1.25; // a voice that has talked this much more takes over
   const ENDED_INSTRUCTOR_SECONDS = 4; // when a short recording ends, enough to decide
+
+  // Turns.
+  const TURN_GAP = 4; // seconds of silence that end a turn, even if the same voice goes on
 
   // Whether a turn is about the lecture.
   const REPLY_GAP = 5; // seconds: an answer starts within this after the question ends
@@ -171,7 +175,11 @@
       this.speakers = []; // { id, sum, center, seconds }, voices still in use
       this.alias = new Map(); // id of a voice merged away -> id it became
       this.nextSpeaker = 1;
-      this.instructor = null; // speaker id
+      this.instructor = null; // speaker id of the current instructor
+      // Who was the instructor when: { speaker, from } with `from` a turn index. A
+      // new instructor only takes over from there on, so a guest lecturer doesn't
+      // turn what the first instructor said into side talk.
+      this.reigns = [];
       this.turns = []; // { id, speaker, segments: [{ text, start, end }], override }
       this.nextTurn = 1;
       this.ended = false; // input stopped, so the last turn won't get an answer
@@ -191,7 +199,7 @@
       this.updateInstructor();
 
       let turn = last;
-      if (!turn || this.resolve(turn.speaker) !== speaker) {
+      if (!turn || this.resolve(turn.speaker) !== speaker || start - turn.segments.at(-1).end >= TURN_GAP) {
         turn = { id: this.nextTurn++, speaker, segments: [], override: null };
         this.turns.push(turn);
       }
@@ -211,16 +219,20 @@
       return this.changes();
     }
 
-    // The user's call on a turn: 'kept', 'ignored', or null to let the filter decide.
+    // The user's call on a turn: 'kept' or 'ignored'. It wins over the filter,
+    // whoever the turn's voice turns out to be. Choosing what the filter would
+    // decide anyway hands the turn back to the filter.
     override(turnId, status) {
       const turn = this.turns.find((t) => t.id === turnId);
-      if (turn) turn.override = status;
+      if (!turn) return [];
+      turn.override = status === this.shown.get(turnId)?.auto ? null : status;
       return this.changes();
     }
 
     // How a turn should look: who said it, and whether it's kept.
     //   role: 'instructor', 'other' (another voice) or 'unknown' (no instructor yet)
     //   status: 'kept', 'ignored' or 'pending' (waiting to see if it's answered)
+    //   auto: what the filter decided; overridden: the user's call differs from it
     view(turn) {
       return this.shown.get(turn.id);
     }
@@ -294,12 +306,31 @@
       if (!top) return;
       const current = this.speakers.find((s) => s.id === this.resolve(this.instructor));
       if (current) {
-        if (top !== current && top.seconds > current.seconds * TAKEOVER_LEAD) this.instructor = top.id;
-        else this.instructor = current.id;
+        this.instructor = current.id;
+        if (top === current || top.seconds <= current.seconds * TAKEOVER_LEAD) return;
+        // The new instructor takes over after the old one's last words.
+        let last = -1;
+        this.turns.forEach((t, i) => {
+          if (this.resolve(t.speaker) === current.id) last = i;
+        });
+        this.reigns.push({ speaker: top.id, from: Math.max(last + 1, this.reigns.at(-1).from) });
+        this.instructor = top.id;
         return;
       }
+      // The first instructor is the instructor from the start: what other voices
+      // said before is judged against the lecture too.
       const needed = this.ended ? ENDED_INSTRUCTOR_SECONDS : INSTRUCTOR_SECONDS;
-      if (top.seconds >= needed && top.seconds >= (next ? next.seconds : 0) * INSTRUCTOR_LEAD) this.instructor = top.id;
+      if (top.seconds >= needed && top.seconds >= (next ? next.seconds : 0) * INSTRUCTOR_LEAD) {
+        this.instructor = top.id;
+        this.reigns = [{ speaker: top.id, from: 0 }];
+      }
+    }
+
+    // The instructor at the time of turn `index`, or null before there is one.
+    instructorAt(index) {
+      let id = null;
+      for (const reign of this.reigns) if (reign.from <= index) id = reign.speaker;
+      return this.resolve(id);
     }
 
     label(id) {
@@ -310,33 +341,45 @@
 
     // Every turn's view. A turn's decision depends only on turns up to the one
     // after it, so adding new turns never changes old decisions; what can change
-    // them is a voice merge, a new instructor, the setting, or the user.
+    // them is a voice merge, the first instructor being found, the setting, or
+    // the user.
     judgeAll() {
       const views = new Map();
-      const instructor = this.resolve(this.instructor);
-      const lecture = new Map(); // instructor's words so far -> how often
+      const lecture = new Map(); // instructors' words so far -> how often
       const learn = (text) => {
         for (const word of terms(text)) lecture.set(word, (lecture.get(word) || 0) + 1);
       };
 
       this.turns.forEach((turn, i) => {
         const speaker = this.resolve(turn.speaker);
+        const instructor = this.instructorAt(i);
         const text = turn.segments.map((s) => s.text).join(' ');
-        const base = { id: turn.id, speaker, label: this.label(speaker) };
+        let role = 'other';
+        let auto = { status: 'kept', reason: '' };
         if (instructor === null || speaker === null) {
-          views.set(turn.id, { ...base, role: 'unknown', status: 'kept', reason: '' });
+          role = 'unknown';
         } else if (speaker === instructor) {
+          role = 'instructor';
           learn(text);
-          views.set(turn.id, { ...base, label: 'Instructor', role: 'instructor', status: 'kept', reason: '' });
         } else {
-          views.set(turn.id, { ...base, role: 'other', ...this.judge(turn, text, this.turns[i + 1], instructor, lecture) });
+          auto = this.judge(turn, text, this.turns[i + 1], this.instructorAt(i + 1), lecture);
         }
+        const overridden = turn.override !== null && turn.override !== auto.status;
+        views.set(turn.id, {
+          id: turn.id,
+          speaker,
+          label: role === 'instructor' ? 'Instructor' : this.label(speaker),
+          role,
+          status: overridden ? turn.override : auto.status,
+          reason: overridden ? 'yours' : auto.reason,
+          auto: auto.status,
+          overridden,
+        });
       });
       return views;
     }
 
     judge(turn, text, next, instructor, lecture) {
-      if (turn.override) return { status: turn.override, reason: 'yours' };
       if (!this.enabled) return { status: 'kept', reason: 'off' };
       const end = turn.segments.at(-1).end;
       const reply = next && this.resolve(next.speaker) === instructor && next.segments[0].start - end <= REPLY_GAP
@@ -360,8 +403,8 @@
       for (const turn of this.turns) {
         const view = views.get(turn.id);
         const before = this.shown.get(turn.id);
-        if (!before || ['role', 'status', 'label', 'reason'].some((k) => before[k] !== view[k])) {
-          this.shown.set(turn.id, view);
+        this.shown.set(turn.id, view);
+        if (!before || ['role', 'status', 'label', 'reason', 'overridden'].some((k) => before[k] !== view[k])) {
           changed.push(turn);
         }
       }

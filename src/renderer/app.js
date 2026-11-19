@@ -37,7 +37,9 @@ const CHANGE_SIMILARITY = 0.45; // prints less alike than this are different voi
 const MAX_CHANGE_SEARCH = 60; // look this far back for where the new voice came in
 const CHANGE_CANDIDATES = 8; // quiet points tried as the place where it came in
 const VOTE_WINDOW = 10; // 1 s stretches that vote on which voice they sound like...
-const VOTE_STEP = 2; // ...every 0.2 s
+const VOTE_STEP = 2; // ...every 0.2 s or more...
+const MAX_VOTES = 16; // ...but no more than this many
+const CHANGE_BUDGET = 1000; // ms to find the cut before settling for the quietest point
 
 // Runs on the audio thread: collects samples into 100 ms frames.
 const WORKLET_SOURCE = `
@@ -371,17 +373,21 @@ class Transcriber {
   async changePoint(from, to, n, was, now) {
     const candidates = this.quietPoints(from, to, CHANGE_CANDIDATES);
     if (candidates.length < 2) return candidates[0] || this.quietestBetween(from, to);
+    const first = Math.max(0, from - VOTE_WINDOW);
+    const last = Math.min(n, to + VOTE_WINDOW) - VOTE_WINDOW;
+    const step = Math.max(VOTE_STEP, Math.ceil((last - first) / MAX_VOTES));
     const starts = [];
-    for (let s = Math.max(0, from - VOTE_WINDOW); s + VOTE_WINDOW <= Math.min(n, to + VOTE_WINDOW); s += VOTE_STEP) starts.push(s);
-    const votes = (
-      await Promise.all(
-        starts.map(async (start) => {
-          const print = await this.voicePrint(start, start + VOTE_WINDOW);
-          // > 0: sounds like the new voice.
-          return print && { start, lean: Voices.similarity(print.embedding, now) - Voices.similarity(print.embedding, was) };
-        }),
-      )
-    ).filter(Boolean);
+    for (let s = first; s <= last; s += step) starts.push(s);
+    const voting = Promise.all(
+      starts.map(async (start) => {
+        const print = await this.voicePrint(start, start + VOTE_WINDOW);
+        // > 0: sounds like the new voice.
+        return print && { start, lean: Voices.similarity(print.embedding, now) - Voices.similarity(print.embedding, was) };
+      }),
+    );
+    const results = await Promise.race([voting, sleep(CHANGE_BUDGET).then(() => null)]);
+    if (!results) return this.quietestBetween(from, to);
+    const votes = results.filter(Boolean);
     let best = candidates[0];
     let bestCost = Infinity;
     for (const cut of [...candidates].sort((a, b) => a - b)) {
@@ -630,8 +636,10 @@ const transcript = {
     row.dataset.role = role;
     row.dataset.status = status;
     if (status !== 'ignored') row.classList.remove('open');
-    voice.el.hidden = role !== 'other';
-    if (role !== 'other') return;
+    // Other voices, and any turn the user has overruled the filter on, so it can be undone.
+    const tagged = role === 'other' || Boolean(view?.overridden);
+    voice.el.hidden = !tagged;
+    if (!tagged) return;
     voice.name.textContent = view.label;
     voice.note.textContent = VOICE_NOTES[`${status} ${view.reason}`] ?? '';
     voice.show.hidden = status !== 'ignored';
@@ -716,7 +724,7 @@ const transcript = {
   // The user overrides the filter for one paragraph's turn.
   toggleKept(paragraph) {
     const view = this.viewOf(paragraph);
-    if (!view || view.role !== 'other') return;
+    if (!view || (view.role !== 'other' && !view.overridden)) return;
     const status = view.status === 'ignored' ? 'kept' : 'ignored';
     this.renderTurns(voices.override(paragraph.turn.id, status));
     announce(status === 'kept' ? `${view.label} kept` : `${view.label} left out`);

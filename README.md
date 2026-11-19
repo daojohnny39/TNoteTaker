@@ -57,10 +57,10 @@ Linux: `npm run setup` fetches only the models. Build whisper.cpp yourself and p
 - **Microphone:** press **Record** at the bottom of the window, and **Stop** when the lecture ends. Pick another input in Settings → Microphone; the app remembers it.
 - **Recording:** click the file button next to **Record**, or drop an audio or video file on the window. It plays and transcribes in real time, the same as a live lecture.
 - **Following along:** new text keeps the view at the bottom. If you scroll up while it's transcribing, **Back to live** jumps back down.
-- **Other voices:** the voice that talks the most is taken as the instructor (after about 20 s of speech). Until then everything shows as normal text. Other voices get a name tag (Voice 2, Voice 3 and so on) and an indent.
+- **Other voices:** the voice that talks the most is taken as the instructor (after about 20 s of speech). Until then everything shows as normal text. Other voices get a name tag (Voice 2, Voice 3 and so on) and an indent. A voice that later talks much more (a guest lecturer) takes over from then on; what the first instructor said stays.
   - **Kept:** a question or remark that uses the lecture's terms ("Does glycolysis need oxygen?"), or a question the instructor answers right away ("Will this be on the exam?" "Yes, …").
   - **Left out:** anything else, such as students chatting or a phone call. It folds down to its name tag; **Show** opens it. Grey text with "Checking…" is waiting to see if the instructor answers.
-  - **Your call wins:** **Keep** or **Leave out** on any tag overrides the filter. Settings → Voices turns the filter off; voices are still tagged, but nothing is left out.
+  - **Your call wins:** **Keep** or **Leave out** on any tag overrides the filter, even if that voice later turns out to be the instructor. Settings → Voices turns the filter off; voices are still tagged, but nothing is left out.
   - **Copy and save** leave out folded side talk and name the other kept voices (`Voice 4: …`).
   - **Limits:** when two people talk at once, or a similar voice cuts in without a pause, the words go to whoever is louder or talked first.
 - **Keeping the text:** the buttons in the top-right corner copy the transcript, save it as a text file, or clear it. Clearing can be undone for a few seconds, until you record again.
@@ -105,7 +105,7 @@ While a copy follows a test branch, a yellow badge with the branch name sits nex
 - Silence never reaches Whisper, because Whisper tends to invent text when given silence.
 - Voices: `src/voice-worker.js` runs in its own utility process and turns speech into voice prints (speaker embeddings) with NVIDIA's TitaNet small model through [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx). `app.js` takes a print of every finished utterance, and also every 0.5 s while someone talks: when the last 2 s sound unlike the 3 s before them twice in a row, a new voice came in without a pause, and the utterance is cut where the voice changed. `src/renderer/voices.js` groups prints into voices, picks the instructor, and decides what's kept (no DOM, so `npm test` covers it).
   - **Windows quirk:** Windows 11 ships an older `onnxruntime.dll` in System32 that Windows loads instead of the one sherpa-onnx brings, and the mismatch ends the process. The worker loads the right one by full path first, through [koffi](https://koffi.dev).
-  - **Without the voice model** (or if it fails), every voice is kept, as before. Settings → Voices says why.
+  - **Without the voice model** (or if it crashes or stops responding for 5 s), every voice is kept, as before. Settings → Voices says why.
 - `src/updater.js` handles updates and branch switches: `git fetch`, then `git merge --ff-only origin/<branch>` (or `git checkout -B <branch> origin/<branch>` for a switch), then `npm install --no-save` when the packages changed.
 
 ## Measured speed (Nov 18, 2026, 72 s test lecture)
