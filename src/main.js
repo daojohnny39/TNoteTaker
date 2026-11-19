@@ -24,6 +24,9 @@ const UPDATE_CHECK_EVERY = 60_000;
 const FOCUS_CHECK_GAP = 15_000;
 // Window background before the page paints; matches --bg in styles.css.
 const WINDOW_BACKGROUND = { light: '#fbfaf7', dark: '#141210' };
+// Height of the top bar (.topbar in styles.css). On macOS the window has no
+// title bar, and the traffic lights sit in the top bar instead.
+const TOP_BAR_HEIGHT = 52;
 const THEMES = ['system', 'light', 'dark'];
 const MAX_SAVE_CHARS = 50_000_000;
 
@@ -320,6 +323,14 @@ function createWindow() {
     title: 'TNoteTaker',
     backgroundColor: windowBackground(),
     autoHideMenuBar: true,
+    ...(process.platform === 'darwin' && {
+      titleBarStyle: 'hidden',
+      // Centers the traffic lights in the top bar, and gives the page
+      // env(titlebar-area-x): where the lights end.
+      titleBarOverlay: { height: TOP_BAR_HEIGHT },
+      // 20 px in from the left, like the top bar's content on Windows.
+      trafficLightPosition: { x: 20, y: 19 },
+    }),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,

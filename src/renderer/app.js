@@ -1272,7 +1272,10 @@ function renderSwitch() {
   $('refresh-branches').disabled = !branchInfo || busy;
 }
 
-settingsBtn.title = `Settings (${/Mac/.test(navigator.platform) ? '⌘,' : 'Ctrl+,'})`;
+const isMac = /Mac/.test(navigator.platform);
+// The macOS window has no title bar; styles.css makes the top bar drag the window.
+document.documentElement.classList.toggle('mac', isMac);
+settingsBtn.title = `Settings (${isMac ? '⌘,' : 'Ctrl+,'})`;
 settingsBtn.addEventListener('click', () => (settingsOpen() ? closeSettings() : openSettings()));
 branchBadge.addEventListener('click', () => openSettings('updates-group'));
 $('settings-close').addEventListener('click', closeSettings);

@@ -130,8 +130,10 @@ button { font: inherit; color: inherit; }
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  height: 52px;
-  padding: 0 12px 0 20px;
+  height: 52px; /* keep in sync with TOP_BAR_HEIGHT in main.js */
+  /* On macOS, env(titlebar-area-x) is where the traffic lights end. It's 0 in
+     full screen, where macOS hides them, and unset on Windows. */
+  padding: 0 12px 0 max(20px, env(titlebar-area-x, 0px));
 }
 
 .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
@@ -157,6 +159,15 @@ button { font: inherit; color: inherit; }
 
 .toolbar { display: flex; align-items: center; gap: 2px; }
 .divider { width: 1px; height: 18px; margin: 0 8px; background: var(--line); }
+
+/* macOS has no title bar, so the top bar (and the Settings header over it) moves
+   the window. Buttons stay clickable, and so does the scrim, which closes Settings. */
+.mac .topbar,
+.mac .settings-head { -webkit-app-region: drag; user-select: none; }
+.mac .topbar button,
+.mac .settings-head button,
+.mac .scrim.open,
+.mac .settings.open { -webkit-app-region: no-drag; }
 
 /* ---------------------------------------------------------------------------
    Buttons */
