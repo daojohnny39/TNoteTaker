@@ -244,6 +244,43 @@ test('a voice that talks much more takes over as instructor, from then on only',
   assert.equal(statusOf(filter, later[0]), 'ignored');
 });
 
+test('when the voice model stops before an instructor is known, later words are all kept', () => {
+  const filter = new VoiceFilter();
+  play(filter, [
+    ['prof', 'Today we are talking about cellular respiration.', 4],
+    ['prof', 'It happens in the mitochondria.', 4],
+    ['prof', 'There are three stages.', 4],
+    ['ann', 'Did you go to the game?', 3],
+  ]);
+  // The voice model stops: no more prints, so nobody can be told apart.
+  const later = ['First, glycolysis splits glucose.', 'Then the Krebs cycle.', 'Then the electron transport chain.'].map(
+    (text, i) => filter.add({ text, start: 20 + i * 5, end: 24 + i * 5, voiceless: true }).turn,
+  );
+  filter.finish();
+  assert.ok(later.every((t) => statusOf(filter, t) === 'kept' && filter.view(t).role === 'unknown'));
+  assert.equal(statusOf(filter, filter.turns[1]), 'ignored'); // the chatter before it still goes
+});
+
+test("a host's quick interjection doesn't cut a guest lecturer's opening out", () => {
+  const filter = new VoiceFilter();
+  const { time } = play(filter, [
+    ['host', 'Today we are talking about cellular respiration and the mitochondria.', 12],
+    ['host', 'Glycolysis splits glucose into pyruvate in the cytoplasm.', 12, 5],
+  ]);
+  const { turns: opening, time: t2 } = play(
+    filter,
+    [['guest', 'Thanks. I study photosynthesis: chloroplasts turn sunlight into sugar.', 12, 5]],
+    { clock: time },
+  );
+  const { turns: aside, time: t3 } = play(filter, [['host', 'Please continue.', 1.5, 5]], { clock: t2 });
+  play(filter, Array.from({ length: 6 }, (_, i) => ['guest', 'Chlorophyll absorbs red and blue light.', 6, i ? 1 : 5]), { clock: t3 });
+  assert.equal(filter.instructor, filter.resolve(filter.turns.at(-1).speaker));
+  assert.equal(filter.view(opening[0]).role, 'instructor');
+  assert.equal(statusOf(filter, opening[0]), 'kept');
+  assert.equal(filter.view(aside[0]).role, 'instructor'); // the host's words stay the host's
+  assert.equal(filter.view(filter.turns[0]).role, 'instructor');
+});
+
 test('a long silence ends a turn, so a good question does not carry later side talk', () => {
   const filter = new VoiceFilter();
   play(filter, LECTURE);

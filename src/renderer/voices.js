@@ -29,6 +29,7 @@
   const INSTRUCTOR_SECONDS = 20; // speech before anyone is called the instructor...
   const INSTRUCTOR_LEAD = 1.5; // ...and they need this many times the next voice's speech
   const TAKEOVER_LEAD = 1.25; // a voice that has talked this much more takes over
+  const BRIEF_TURN = 8; // seconds; a shorter turn is an interjection ("Please go on.")
   const ENDED_INSTRUCTOR_SECONDS = 4; // when a short recording ends, enough to decide
 
   // Turns.
@@ -176,9 +177,10 @@
       this.alias = new Map(); // id of a voice merged away -> id it became
       this.nextSpeaker = 1;
       this.instructor = null; // speaker id of the current instructor
-      // Who was the instructor when: { speaker, from } with `from` a turn index. A
-      // new instructor only takes over from there on, so a guest lecturer doesn't
-      // turn what the first instructor said into side talk.
+      // Who was the instructor when: { speaker, from, to } with turn indexes. When
+      // a guest lecturer takes over, the first instructor stays the instructor for
+      // everything they said, and the guest is the instructor from where their
+      // lecture began. The two can overlap.
       this.reigns = [];
       this.turns = []; // { id, speaker, segments: [{ text, start, end }], override }
       this.nextTurn = 1;
@@ -186,17 +188,22 @@
       this.shown = new Map(); // turn id -> view last reported, to report only changes
     }
 
-    // Adds a finished utterance. `embedding` is its voice print (or null) and
-    // `seconds` how much speech it has. Returns the turn it joined and every turn
-    // whose view changed (status, label or role).
-    add({ text, start, end, embedding = null, seconds = 0 }) {
+    // Adds a finished utterance. `embedding` is its voice print (null if it was
+    // too short for one) and `seconds` how much speech it has. `voiceless` means
+    // voices couldn't be told apart at all (no voice model, or it stopped): those
+    // words are always kept. Returns the turn the utterance joined and every turn
+    // whose view changed.
+    add({ text, start, end, embedding = null, seconds = 0, voiceless = false }) {
       this.ended = false;
-      let speaker = this.recognize(embedding, seconds);
       const last = this.turns.at(-1);
-      // Too short to recognize: most likely the instructor ("Yes?", "Right."),
-      // or whoever was talking before anyone is known to be.
-      if (speaker === null) speaker = this.resolve(this.instructor) ?? (last ? this.resolve(last.speaker) : null);
-      this.updateInstructor();
+      let speaker = null;
+      if (!voiceless) {
+        speaker = this.recognize(embedding, seconds);
+        // Too short to recognize: most likely the instructor ("Yes?", "Right."),
+        // or whoever was talking before anyone is known to be.
+        if (speaker === null) speaker = this.resolve(this.instructor) ?? (last ? this.resolve(last.speaker) : null);
+        this.updateInstructor();
+      }
 
       let turn = last;
       if (!turn || this.resolve(turn.speaker) !== speaker || start - turn.segments.at(-1).end >= TURN_GAP) {
@@ -308,12 +315,27 @@
       if (current) {
         this.instructor = current.id;
         if (top === current || top.seconds <= current.seconds * TAKEOVER_LEAD) return;
-        // The new instructor takes over after the old one's last words.
-        let last = -1;
+        // The old instructor keeps everything they said. The new one's lecture began
+        // with their first real stretch of talk after the old one's last, so a quick
+        // "Please go on." in between doesn't cut their opening out, and a quick
+        // aside of theirs before it doesn't become lecture.
+        const long = (t) => t.segments.at(-1).end - t.segments[0].start >= BRIEF_TURN;
+        let lastTurn = -1;
+        let lastLong = -1;
         this.turns.forEach((t, i) => {
-          if (this.resolve(t.speaker) === current.id) last = i;
+          if (this.resolve(t.speaker) !== current.id) return;
+          lastTurn = i;
+          if (long(t)) lastLong = i;
         });
-        this.reigns.push({ speaker: top.id, from: Math.max(last + 1, this.reigns.at(-1).from) });
+        const reign = this.reigns.at(-1);
+        reign.to = lastTurn;
+        let from = this.turns.findIndex((t, i) => i > lastLong && this.resolve(t.speaker) === top.id && long(t));
+        if (from === -1) {
+          // None yet: from the turn the words being added go to (theirs if it's the last).
+          const lastIndex = this.turns.length - 1;
+          from = lastIndex >= 0 && this.resolve(this.turns[lastIndex].speaker) === top.id ? lastIndex : this.turns.length;
+        }
+        this.reigns.push({ speaker: top.id, from: Math.max(from, reign.from), to: Infinity });
         this.instructor = top.id;
         return;
       }
@@ -322,15 +344,14 @@
       const needed = this.ended ? ENDED_INSTRUCTOR_SECONDS : INSTRUCTOR_SECONDS;
       if (top.seconds >= needed && top.seconds >= (next ? next.seconds : 0) * INSTRUCTOR_LEAD) {
         this.instructor = top.id;
-        this.reigns = [{ speaker: top.id, from: 0 }];
+        this.reigns = [{ speaker: top.id, from: 0, to: Infinity }];
       }
     }
 
-    // The instructor at the time of turn `index`, or null before there is one.
-    instructorAt(index) {
-      let id = null;
-      for (const reign of this.reigns) if (reign.from <= index) id = reign.speaker;
-      return this.resolve(id);
+    // The instructors at the time of turn `index`: none before the first is known,
+    // two where a guest lecturer's turns overlap the first instructor's.
+    instructorsAt(index) {
+      return this.reigns.filter((r) => r.from <= index && index <= r.to).map((r) => this.resolve(r.speaker));
     }
 
     label(id) {
@@ -352,17 +373,17 @@
 
       this.turns.forEach((turn, i) => {
         const speaker = this.resolve(turn.speaker);
-        const instructor = this.instructorAt(i);
+        const instructors = this.instructorsAt(i);
         const text = turn.segments.map((s) => s.text).join(' ');
         let role = 'other';
         let auto = { status: 'kept', reason: '' };
-        if (instructor === null || speaker === null) {
+        if (!instructors.length || speaker === null) {
           role = 'unknown';
-        } else if (speaker === instructor) {
+        } else if (instructors.includes(speaker)) {
           role = 'instructor';
           learn(text);
         } else {
-          auto = this.judge(turn, text, this.turns[i + 1], this.instructorAt(i + 1), lecture);
+          auto = this.judge(turn, text, this.turns[i + 1], this.instructorsAt(i + 1), lecture);
         }
         const overridden = turn.override !== null && turn.override !== auto.status;
         views.set(turn.id, {
@@ -379,10 +400,13 @@
       return views;
     }
 
-    judge(turn, text, next, instructor, lecture) {
+    judge(turn, text, next, instructors, lecture) {
       if (!this.enabled) return { status: 'kept', reason: 'off' };
       const end = turn.segments.at(-1).end;
-      const reply = next && this.resolve(next.speaker) === instructor && next.segments[0].start - end <= REPLY_GAP
+      // The next words answer it if they're the instructor's, or could be (voices
+      // couldn't be told apart).
+      const replier = next && this.resolve(next.speaker);
+      const reply = next && (replier === null || instructors.includes(replier)) && next.segments[0].start - end <= REPLY_GAP
         ? next.segments[0].text
         : null;
       // The answer is lecture too: "Does it need oxygen?" "No, oxygen only matters at ..."

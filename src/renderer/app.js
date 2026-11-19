@@ -349,7 +349,7 @@ class Transcriber {
       return 0;
     }
     const [head, tail] = await Promise.all([this.voicePrint(headFrom, split), this.voicePrint(split, n)]);
-    if (!head || !tail) return 0;
+    if (!head?.embedding || !tail?.embedding) return 0;
     if (Voices.similarity(head.embedding, tail.embedding) >= CHANGE_SIMILARITY) {
       this.changeSuspected = false;
       this.sameVoiceAt = n;
@@ -382,7 +382,7 @@ class Transcriber {
       starts.map(async (start) => {
         const print = await this.voicePrint(start, start + VOTE_WINDOW);
         // > 0: sounds like the new voice.
-        return print && { start, lean: Voices.similarity(print.embedding, now) - Voices.similarity(print.embedding, was) };
+        return print?.embedding && { start, lean: Voices.similarity(print.embedding, now) - Voices.similarity(print.embedding, was) };
       }),
     );
     const results = await Promise.race([voting, sleep(CHANGE_BUDGET).then(() => null)]);
@@ -422,16 +422,17 @@ class Transcriber {
   }
 
   // A voice print of the speech in frames [from, to), so the transcript can tell
-  // who said it. The audio is copied before the first await. Never throws: without
-  // a print, the words are kept as they always were.
+  // who said it: { embedding, seconds }, with a null embedding when there's too
+  // little speech for one. null when voices can't be told apart at all (no voice
+  // model, or it stopped). The audio is copied before the first await. Never throws.
   async voicePrint(from, to) {
     if (!voicesReady()) return null;
     let first = Math.max(0, from);
     while (first < to && !this.speech[first]) first++;
     const last = this.lastSpeechBefore(to);
-    if (first >= to || last < first) return null;
+    if (first >= to || last < first) return { embedding: null, seconds: 0 };
     const seconds = this.countSpeech(first, last + 1) / FRAMES_PER_SECOND;
-    if (seconds < MIN_PRINT_SPEECH) return null;
+    if (seconds < MIN_PRINT_SPEECH) return { embedding: null, seconds };
     const pcm = toPcm(this.samples.subarray(first * FRAME, (last + 1) * FRAME));
     try {
       const embedding = await window.tnt.voicePrint(pcm);
@@ -696,9 +697,16 @@ const transcript = {
     }
   },
 
-  // `voice` is the voice print ({ embedding, seconds }) or null.
+  // `voice` is the voice print from Transcriber.voicePrint().
   commit(text, start, end, voice) {
-    const { turn, changed } = voices.add({ text, start, end, embedding: voice?.embedding, seconds: voice?.seconds });
+    const { turn, changed } = voices.add({
+      text,
+      start,
+      end,
+      embedding: voice?.embedding ?? null,
+      seconds: voice?.seconds ?? 0,
+      voiceless: !voice,
+    });
     this.withScroll(() => {
       // Statuses first: a turn that was folded away may be open again.
       this.renderTurns(changed);
