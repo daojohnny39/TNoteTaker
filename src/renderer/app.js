@@ -1480,6 +1480,7 @@ function openSettings(section) {
     settingsBtn.setAttribute('aria-expanded', 'true');
     settings.focus({ preventScroll: true });
     loadBranches();
+    refreshAccounts();
   }
   if (section) $(section).scrollIntoView({ block: 'start', behavior: scrollBehavior() });
 }
@@ -1651,6 +1652,136 @@ $('stats-toggle').addEventListener('change', (event) => setPrefs({ showStats: ev
 $('voices-toggle').addEventListener('change', (event) => setPrefs({ filterVoices: event.target.checked }));
 
 // ---------------------------------------------------------------------------
+// AI accounts in Settings: the Claude or ChatGPT plan that will write notes. The
+// main process (ai.js) runs the sign-in and the test; this only shows them.
+
+const ACCOUNT_IDS = ['claude', 'openai'];
+const accountCards = {};
+
+function accountCard(id) {
+  const el = $('account-template').content.firstElementChild.cloneNode(true);
+  const find = (selector) => el.querySelector(selector);
+  const card = {
+    el,
+    name: find('.account-name'),
+    line: find('.account-line'),
+    test: find('.account-test'),
+    main: find('.account-main'),
+    page: find('.account-page'),
+    open: find('.account-open'),
+    form: find('.code-form'),
+    input: find('.code-input'),
+    note: find('.account-note'),
+    account: null,
+  };
+  const inputId = `code-${id}`;
+  card.input.id = inputId;
+  find('.code-label').htmlFor = inputId;
+
+  card.main.addEventListener('click', () => {
+    const { state } = card.account || {};
+    if (state === 'signed-out') accountAction(() => window.tnt.signIn(id));
+    else if (state === 'signing-in') accountAction(() => window.tnt.cancelSignIn(id));
+    else if (state === 'signed-in') accountAction(() => window.tnt.signOut(id));
+    else if (state === 'error') accountAction(() => window.tnt.refreshAi());
+  });
+  card.test.addEventListener('click', () => accountAction(() => window.tnt.testAi(id)));
+  card.open.addEventListener('click', async () => {
+    const result = await accountAction(() => window.tnt.openSignInPage(id));
+    if (result?.ok && id === 'claude') card.input.focus();
+  });
+  card.form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const result = await accountAction(() => window.tnt.submitSignInCode(id, card.input.value));
+    if (result?.ok) card.input.value = '';
+    card.note.textContent = result?.ok ? 'Code sent. Finishing sign-in…' : result?.message || '';
+    card.note.dataset.kind = result?.ok ? '' : 'warn';
+  });
+  return card;
+}
+
+// Runs a request to the main process; state changes come back through onAiStatus.
+async function accountAction(request) {
+  try {
+    return await request();
+  } catch (err) {
+    showNotice(`AI accounts: ${err.message}`);
+    return null;
+  }
+}
+
+function accountLine(account) {
+  const { state, modelName } = account;
+  if (state === 'checking') return 'Checking…';
+  if (state === 'signed-out') return `Not signed in. Notes would use ${modelName}.`;
+  if (state === 'signing-in') return 'Finish signing in on the page that opened in your browser.';
+  if (state === 'signing-out') return 'Signing out…';
+  if (state === 'signed-in') {
+    if (account.via) return `Signed in with ${account.via}`;
+    const who = [account.account, account.plan].filter(Boolean).join(' · ');
+    return who || `Signed in with ${account.name}`;
+  }
+  return '';
+}
+
+// The note under a card: why something failed, or the latest test.
+function accountNote(account) {
+  const { message, test, modelName } = account;
+  if (message) return { text: message, kind: 'warn' };
+  if (test.state === 'running') return { text: `Asking ${modelName}…`, kind: '' };
+  if (test.state === 'ok') return { text: `${modelName} answered in ${(test.ms / 1000).toFixed(1)} s: “${test.text}”`, kind: 'ok' };
+  if (test.state === 'error') return { text: `Test failed: ${test.message}`, kind: 'warn' };
+  return { text: '', kind: '' };
+}
+
+const MAIN_BUTTON = {
+  'signed-out': { label: 'Sign in', primary: true },
+  'signing-in': { label: 'Cancel' },
+  'signed-in': { label: 'Sign out' },
+  error: { label: 'Try again' },
+};
+
+function renderAccount(account) {
+  const card = (accountCards[account.id] ??= accountCard(account.id));
+  if (!card.el.isConnected) $('accounts').append(card.el);
+  const before = card.account;
+  card.account = account;
+  card.el.dataset.state = account.state;
+  card.name.textContent = account.name;
+  card.line.textContent = accountLine(account);
+
+  const main = MAIN_BUTTON[account.state];
+  card.main.hidden = !main;
+  if (main) {
+    card.main.textContent = main.label;
+    card.main.classList.toggle('primary', Boolean(main.primary));
+  }
+  card.test.hidden = account.state !== 'signed-in';
+  card.test.disabled = account.test.state === 'running';
+
+  const signingIn = account.state === 'signing-in';
+  card.page.hidden = !signingIn || !account.canOpenPage;
+  card.form.hidden = !signingIn || !account.needsCode;
+  if (card.form.hidden) card.input.value = '';
+
+  // A code that was just sent keeps its "Finishing sign-in…" until something changes.
+  const note = accountNote(account);
+  const unchanged = before && before.state === account.state && before.message === account.message && before.test.state === account.test.state;
+  if (!(unchanged && signingIn && account.needsCode)) {
+    card.note.textContent = note.text;
+    card.note.dataset.kind = note.kind;
+  }
+}
+
+function applyAccounts(accounts) {
+  for (const id of ACCOUNT_IDS) if (accounts?.[id]) renderAccount(accounts[id]);
+}
+
+function refreshAccounts() {
+  accountAction(() => window.tnt.refreshAi());
+}
+
+// ---------------------------------------------------------------------------
 // Live readouts: level bars, timer, file progress and lag, a few times a second.
 
 const WAVE_BARS = 24;
@@ -1685,6 +1816,7 @@ setInterval(() => {
 
 window.tnt.onStatus(applyStatus);
 window.tnt.onUpdateStatus(applyUpdateStatus);
+window.tnt.onAiStatus(applyAccounts);
 voices = newVoiceFilter();
 (async () => {
   try {
@@ -1694,6 +1826,7 @@ voices = newVoiceFilter();
   }
   renderPrefs();
   applyUpdateStatus(await window.tnt.getUpdateStatus());
+  applyAccounts(await window.tnt.getAiStatus());
   try {
     startupFile = await window.tnt.getStartupFile();
   } catch (err) {

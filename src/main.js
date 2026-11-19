@@ -3,13 +3,15 @@
 // Electron main process: runs whisper-server (whisper.cpp) in the background and
 // forwards audio chunks from the window to it. A second background process
 // (voice-worker.js) makes voice prints, so the window can tell speakers apart.
+// ai.js signs in to the Claude and ChatGPT accounts that will write notes.
 
-const { app, BrowserWindow, dialog, ipcMain, nativeTheme, session, systemPreferences, utilityProcess } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, nativeTheme, session, shell, systemPreferences, utilityProcess } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const { createAi } = require('./ai');
 const { createUpdater } = require('./updater');
 
 const ROOT = path.join(__dirname, '..');
@@ -47,6 +49,7 @@ let win = null;
 let server = null; // { proc, port }
 let voiceWorker = null; // { proc, pending: Map<id, { resolve, reject, timer }>, nextId }
 let prefs = null; // loaded once the app is ready
+let ai = null; // AI accounts, created once the app is ready
 let status = {
   state: 'starting',
   message: 'Loading model…',
@@ -454,10 +457,24 @@ app.whenReady().then(() => {
   ipcMain.handle('prefs:get', () => prefs);
   ipcMain.handle('prefs:set', (_event, patch) => setPrefs(patch));
   ipcMain.handle('transcript:save', (_event, request) => saveTranscript(request));
+  ipcMain.handle('ai:status', () => ai.status());
+  ipcMain.handle('ai:refresh', () => ai.refreshAll());
+  ipcMain.handle('ai:sign-in', (_event, id) => ai.signIn(id));
+  ipcMain.handle('ai:cancel-sign-in', (_event, id) => ai.cancelSignIn(id));
+  ipcMain.handle('ai:open-sign-in-page', (_event, id) => ai.openSignInPage(id));
+  ipcMain.handle('ai:submit-code', (_event, id, code) => ai.submitCode(id, code));
+  ipcMain.handle('ai:sign-out', (_event, id) => ai.signOut(id));
+  ipcMain.handle('ai:test', (_event, id) => ai.test(id));
 
   prefs = loadPrefs();
   applyTheme();
+  ai = createAi({
+    dataDir: path.join(app.getPath('userData'), 'ai'),
+    openExternal: (url) => shell.openExternal(url),
+    onChange: (accounts) => send('ai:status', accounts),
+  });
   createWindow();
+  ai.refreshAll();
   startServer().catch((err) => setStatus({ state: 'error', message: err.message }));
   try {
     startVoiceWorker();
@@ -470,6 +487,7 @@ app.whenReady().then(() => {
 
 app.on('window-all-closed', () => app.quit());
 app.on('will-quit', () => {
+  ai?.stopAll();
   if (server) {
     const { proc } = server;
     server = null;

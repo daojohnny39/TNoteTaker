@@ -1,0 +1,510 @@
+'use strict';
+
+// AI accounts: notes will be written by a small, fast model on the student's own
+// Claude or ChatGPT plan.
+//
+// TNoteTaker doesn't talk to either service itself. It runs the official programs,
+// unmodified, from their npm packages: Claude Code (@anthropic-ai/claude-code) and
+// Codex (@openai/codex). They come with `npm install`, so nobody installs them
+// separately. Signing in goes through each program's own login page in the browser,
+// and each program keeps its own credentials (Claude Code uses the Keychain on a Mac).
+// TNoteTaker never reads or stores them.
+//
+// Each program gets its own folder in the app's data folder, apart from any copy the
+// student installed, so their settings, hooks and instruction files stay out of notes.
+
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const PROVIDERS = {
+  claude: { name: 'Claude', model: 'claude-haiku-5-5', modelName: 'Claude Haiku 5.5', folder: 'claude-code' },
+  openai: { name: 'ChatGPT', model: 'gpt-6-luna', modelName: 'GPT-6 Luna', folder: 'codex' },
+};
+const IDS = Object.keys(PROVIDERS);
+
+const STATUS_TIMEOUT = 30_000;
+const SIGN_IN_TIMEOUT = 10 * 60_000;
+const COMPLETE_TIMEOUT = 120_000;
+const MAX_OUTPUT = 1024 * 1024;
+const MAX_CODE_LENGTH = 2000;
+// Sign-in pages the app may open in the browser; the programs print these.
+const SIGN_IN_HOSTS = ['claude.com', 'claude.ai', 'platform.claude.com', 'auth.openai.com'];
+
+const TEST_SYSTEM = 'You check that a note-taking app can reach you. Follow the instruction exactly.';
+const TEST_PROMPT = 'Reply with exactly this text and nothing else: Ready to take notes.';
+
+// Codex release builds, by platform: package folder and Rust target.
+const CODEX_TARGETS = {
+  'darwin-arm64': 'aarch64-apple-darwin',
+  'darwin-x64': 'x86_64-apple-darwin',
+  'linux-arm64': 'aarch64-unknown-linux-musl',
+  'linux-x64': 'x86_64-unknown-linux-musl',
+  'win32-arm64': 'aarch64-pc-windows-msvc',
+  'win32-x64': 'x86_64-pc-windows-msvc',
+};
+
+const packageDir = (name) => path.dirname(require.resolve(`${name}/package.json`));
+
+// The native binary from @anthropic-ai/claude-code's platform package, or the copy its
+// install script puts at bin/claude.exe (that name on every OS).
+function findClaude() {
+  const platform = `${process.platform}-${process.arch}`;
+  const exe = process.platform === 'win32' ? 'claude.exe' : 'claude';
+  const keys = process.platform === 'linux' ? [platform, `${platform}-musl`] : [platform];
+  for (const key of keys) {
+    try {
+      const bin = path.join(packageDir(`@anthropic-ai/claude-code-${key}`), exe);
+      if (fs.existsSync(bin)) return bin;
+    } catch {
+      // That platform package isn't installed.
+    }
+  }
+  try {
+    const bin = path.join(packageDir('@anthropic-ai/claude-code'), 'bin', 'claude.exe');
+    // Without the install script, bin/claude.exe is a small placeholder.
+    if (fs.statSync(bin).size > 1024 * 1024) return bin;
+  } catch {
+    // Not installed.
+  }
+  return null;
+}
+
+function findCodex() {
+  const platform = `${process.platform}-${process.arch}`;
+  const target = CODEX_TARGETS[platform];
+  if (!target) return null;
+  try {
+    const bin = path.join(packageDir(`@openai/codex-${platform}`), 'vendor', target, 'bin', process.platform === 'win32' ? 'codex.exe' : 'codex');
+    return fs.existsSync(bin) ? bin : null;
+  } catch {
+    return null;
+  }
+}
+
+// --- Reading the programs' output (no Electron here, so tests can cover it) ---
+
+// Claude Code's `auth status --json`.
+function parseClaudeStatus(stdout) {
+  let info;
+  try {
+    info = JSON.parse(stdout);
+  } catch {
+    return null;
+  }
+  if (!info || typeof info !== 'object') return null;
+  if (!info.loggedIn) return { signedIn: false };
+  const plan = typeof info.subscriptionType === 'string' && info.subscriptionType ? info.subscriptionType : '';
+  let via = '';
+  if (info.authMethod && info.authMethod !== 'claude.ai') via = 'an API key or token from your environment';
+  return {
+    signedIn: true,
+    account: typeof info.email === 'string' ? info.email : '',
+    plan: plan ? `${plan[0].toUpperCase()}${plan.slice(1)} plan` : '',
+    via,
+  };
+}
+
+// Codex's `login status` prints a line such as "Logged in using ChatGPT" or "Not logged in".
+function parseCodexStatus(output) {
+  if (/\bnot logged in\b/i.test(output)) return { signedIn: false };
+  const match = /logged in using (.+)/i.exec(output);
+  if (!match) return null;
+  const how = match[1].trim();
+  if (/^chatgpt\b/i.test(how)) return { signedIn: true, account: '', plan: '', via: '' };
+  return { signedIn: true, account: '', plan: '', via: /api key/i.test(how) ? 'an API key' : how };
+}
+
+// The sign-in page a login command prints, if it's one the app may open.
+function findSignInUrl(output) {
+  for (const [candidate] of output.matchAll(/https:\/\/[^\s"'<>]+/g)) {
+    let url;
+    try {
+      url = new URL(candidate);
+    } catch {
+      continue;
+    }
+    if (url.protocol === 'https:' && SIGN_IN_HOSTS.includes(url.hostname)) return url.href;
+  }
+  return null;
+}
+
+// Claude Code's `-p --output-format json` result.
+function parseClaudeResult(stdout) {
+  let result;
+  try {
+    result = JSON.parse(stdout.trim().split(/\r?\n/).at(-1));
+  } catch {
+    throw new Error(lastLine(stdout) || 'Claude Code returned no answer.');
+  }
+  if (result?.type !== 'result') throw new Error('Claude Code returned no answer.');
+  if (result.is_error || result.subtype !== 'success') {
+    throw new Error(typeof result.result === 'string' && result.result ? result.result : `Claude Code stopped (${result.subtype || 'error'}).`);
+  }
+  const models = Object.keys(result.modelUsage || {});
+  return { text: String(result.result ?? '').trim(), model: models[0] || '' };
+}
+
+// Codex's `exec --json` events, one JSON object per line.
+function parseCodexEvents(stdout) {
+  let text = null;
+  let error = '';
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.trim().startsWith('{')) continue;
+    let event;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (event.type === 'item.completed' && event.item?.type === 'agent_message') text = String(event.item.text ?? '');
+    else if (event.type === 'turn.failed') error = event.error?.message || 'Codex stopped.';
+    else if (event.type === 'error' && event.message) error = event.message;
+  }
+  if (error) throw new Error(error);
+  if (text === null) throw new Error('Codex returned no answer.');
+  return { text: text.trim(), model: '' };
+}
+
+// The last meaningful line of a program's output, for error messages.
+function lastLine(output) {
+  const lines = String(output)
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line && !/^WARNING: proceeding, even though/i.test(line));
+  return lines.at(-1) || '';
+}
+
+// TOML basic string for a Codex `-c key=value` override. JSON's escapes are valid TOML.
+const tomlString = (text) => JSON.stringify(text);
+
+// --- Running the programs ---
+
+// One provider's program: where it lives, its folder, and the arguments for each job.
+function programFor(id, dataDir) {
+  const home = path.join(dataDir, PROVIDERS[id].folder);
+  const workDir = path.join(dataDir, 'work');
+  if (id === 'claude') {
+    return {
+      bin: findClaude(),
+      home,
+      workDir,
+      // CLAUDE_CONFIG_DIR keeps this sign-in apart from any Claude Code the student uses.
+      // The app pins the version in package.json, so Claude Code doesn't update itself.
+      env: { CLAUDE_CONFIG_DIR: home, DISABLE_AUTOUPDATER: '1' },
+      status: ['auth', 'status', '--json'],
+      signIn: ['auth', 'login', '--claudeai'],
+      signOut: ['auth', 'logout'],
+      // --safe-mode skips CLAUDE.md files, hooks, plugins and MCP servers; sign-in still works.
+      complete: (system) => [
+        '-p', '--safe-mode', '--model', PROVIDERS.claude.model, '--tools', '', '--no-session-persistence',
+        '--output-format', 'json', '--system-prompt', system,
+      ],
+      parseStatus: (out) => parseClaudeStatus(out.stdout),
+      parseResult: (out) => parseClaudeResult(out.stdout),
+    };
+  }
+  return {
+    bin: findCodex(),
+    home,
+    workDir,
+    env: { CODEX_HOME: home },
+    status: ['login', 'status'],
+    signIn: ['login'],
+    signOut: ['logout'],
+    // The prompt comes on stdin ("-"). Read-only sandbox, no saved session, and none of
+    // the student's config or rules.
+    complete: (system) => [
+      'exec', '--json', '--model', PROVIDERS.openai.model, '--skip-git-repo-check', '--ephemeral',
+      '--ignore-user-config', '--ignore-rules', '--sandbox', 'read-only', '--color', 'never',
+      '-c', 'model_reasoning_effort="low"', '-c', `developer_instructions=${tomlString(system)}`, '-',
+    ],
+    parseStatus: (out) => parseCodexStatus(`${out.stdout}\n${out.stderr}`),
+    parseResult: (out) => parseCodexEvents(out.stdout),
+  };
+}
+
+// Starts a program. `done` resolves with its exit code and output once it exits, or
+// rejects if it couldn't start or ran past the timeout (it's stopped then). Its input
+// gets `input` and then closes, unless `input` is null (sign-in may still need a code).
+function launch(program, args, { input = '', timeout, onOutput } = {}) {
+  fs.mkdirSync(program.home, { recursive: true });
+  fs.mkdirSync(program.workDir, { recursive: true });
+  const proc = spawn(program.bin, args, {
+    cwd: program.workDir,
+    env: { ...process.env, ...program.env },
+    windowsHide: true,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  let timedOut = false;
+  const collect = (which) => (chunk) => {
+    const text = chunk.toString('utf8');
+    if (which === 'out') stdout = (stdout + text).slice(-MAX_OUTPUT);
+    else stderr = (stderr + text).slice(-MAX_OUTPUT);
+    onOutput?.(`${stdout}\n${stderr}`);
+  };
+  proc.stdout.on('data', collect('out'));
+  proc.stderr.on('data', collect('err'));
+  // A program that exits before reading all of its input closes the pipe; that's not an error here.
+  proc.stdin.on('error', () => {});
+  if (input !== null) proc.stdin.end(input, 'utf8');
+
+  const done = new Promise((resolve, reject) => {
+    const timer = timeout
+      ? setTimeout(() => {
+          timedOut = true;
+          proc.kill();
+        }, timeout)
+      : null;
+    proc.on('error', (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    proc.on('close', (code, signal) => {
+      clearTimeout(timer);
+      if (timedOut) reject(Object.assign(new Error('timed out'), { timedOut: true }));
+      else resolve({ code, signal, stdout, stderr });
+    });
+  });
+  return { proc, done };
+}
+
+// account.state is one of:
+//   checking      reading the sign-in status
+//   signed-out    not signed in
+//   signing-in    the login page is open in the browser (account.canOpenPage, account.needsCode)
+//   signed-in     ready (account.account, account.plan, account.via)
+//   signing-out   signing out
+//   missing       the program isn't installed (npm install didn't finish)
+//   error         the status couldn't be read (account.message)
+// account.test is { state: 'idle' | 'running' | 'ok' | 'error', text, ms, model, message }.
+function createAi({ dataDir, openExternal, onChange }) {
+  const accounts = {};
+  const programs = {};
+  const signIns = {}; // id → { proc, url, cancelled }
+  // Bumped by each status check, sign-in and sign-out, so an older check can't
+  // overwrite what a newer one found.
+  const epochs = Object.fromEntries(IDS.map((id) => [id, 0]));
+  const running = new Set(); // every program still running, stopped on quit
+  let stopped = false; // the app is quitting: start nothing new
+
+  for (const id of IDS) {
+    const { name, modelName } = PROVIDERS[id];
+    programs[id] = programFor(id, dataDir);
+    accounts[id] = {
+      id, name, modelName, state: 'checking', account: '', plan: '', via: '', message: '',
+      canOpenPage: false, needsCode: false, test: { state: 'idle' },
+    };
+  }
+
+  const snapshot = () => Object.fromEntries(IDS.map((id) => [id, { ...accounts[id], test: { ...accounts[id].test } }]));
+  const set = (id, patch) => {
+    accounts[id] = { ...accounts[id], ...patch };
+    onChange?.(snapshot());
+  };
+
+  function check(id) {
+    if (!IDS.includes(id)) throw new Error(`Unknown AI account: ${id}`);
+    return programs[id];
+  }
+
+  // Runs a program to the end, keeping track of it so quitting the app stops it.
+  async function runToEnd(id, args, options) {
+    if (stopped) throw new Error('TNoteTaker is quitting.');
+    const run = launch(programs[id], args, options);
+    running.add(run.proc);
+    try {
+      return await run.done;
+    } finally {
+      running.delete(run.proc);
+    }
+  }
+
+  async function refresh(id) {
+    const program = check(id);
+    if (stopped || ['signing-in', 'signing-out'].includes(accounts[id].state)) return snapshot();
+    if (!program.bin) {
+      set(id, { state: 'missing', message: `${PROVIDERS[id].name} support isn't installed. Run npm install.` });
+      return snapshot();
+    }
+    const epoch = ++epochs[id];
+    // A known state stays on screen while it's checked again, so opening Settings doesn't flicker.
+    if (!['signed-in', 'signed-out'].includes(accounts[id].state)) set(id, { state: 'checking', message: '' });
+    let parsed = null;
+    let failure = '';
+    try {
+      const out = await runToEnd(id, program.status, { timeout: STATUS_TIMEOUT });
+      parsed = program.parseStatus(out);
+      if (!parsed) failure = lastLine(`${out.stdout}\n${out.stderr}`);
+    } catch (err) {
+      failure = err.timedOut ? 'Checking the sign-in took too long.' : err.message;
+    }
+    if (epochs[id] !== epoch) return snapshot();
+    if (!parsed) {
+      set(id, { state: 'error', message: `Couldn't check the sign-in: ${failure || 'no answer'}` });
+    } else if (parsed.signedIn) {
+      set(id, { state: 'signed-in', account: parsed.account, plan: parsed.plan, via: parsed.via, message: '' });
+    } else {
+      set(id, { state: 'signed-out', account: '', plan: '', via: '', message: '', test: { state: 'idle' } });
+    }
+    return snapshot();
+  }
+
+  const refreshAll = () => Promise.all(IDS.map((id) => refresh(id))).then(snapshot);
+
+  // Starts the program's own sign-in. It opens the login page in the browser and
+  // finishes on its own once the student approves there.
+  function signIn(id) {
+    const program = check(id);
+    if (stopped || accounts[id].state === 'signing-in' || accounts[id].state === 'signing-out') return snapshot();
+    if (!program.bin) return refresh(id);
+
+    epochs[id]++;
+    const attempt = { proc: null, url: null, cancelled: false };
+    const run = launch(program, program.signIn, {
+      input: null,
+      timeout: SIGN_IN_TIMEOUT,
+      onOutput: (output) => {
+        if (attempt.url) return;
+        attempt.url = findSignInUrl(output);
+        if (attempt.url) set(id, { canOpenPage: true });
+      },
+    });
+    attempt.proc = run.proc;
+    signIns[id] = attempt;
+    running.add(run.proc);
+    set(id, { state: 'signing-in', message: '', canOpenPage: false, needsCode: false, test: { state: 'idle' } });
+
+    run.done
+      .then(
+        (out) => {
+          if (attempt.cancelled) return '';
+          if (out.code === 0) return '';
+          return lastLine(`${out.stdout}\n${out.stderr}`) || `Sign-in stopped (exit code ${out.code}).`;
+        },
+        (err) => (err.timedOut ? 'Sign-in timed out. Try again.' : `Couldn't start sign-in: ${err.message}`),
+      )
+      .then(async (message) => {
+        running.delete(run.proc);
+        if (signIns[id] === attempt) delete signIns[id];
+        set(id, { state: 'checking', canOpenPage: false, needsCode: false });
+        await refresh(id);
+        if (message && accounts[id].state !== 'signed-in') set(id, { message });
+      });
+    return snapshot();
+  }
+
+  function cancelSignIn(id) {
+    check(id);
+    const attempt = signIns[id];
+    if (attempt) {
+      attempt.cancelled = true;
+      attempt.proc.kill();
+    }
+    return snapshot();
+  }
+
+  // Opens the login page again, for when the browser didn't open or was closed.
+  // Claude Code's printed link is its manual one: that page shows a code to paste back.
+  async function openSignInPage(id) {
+    check(id);
+    const attempt = signIns[id];
+    if (!attempt?.url) return { ok: false, message: 'The sign-in page isn’t ready yet.' };
+    await openExternal(attempt.url);
+    if (id === 'claude') set(id, { needsCode: true });
+    return { ok: true };
+  }
+
+  // Passes the code from Claude Code's manual login page to Claude Code, which asked
+  // for it ("Paste code here"). The app doesn't keep it.
+  function submitCode(id, code) {
+    check(id);
+    const attempt = signIns[id];
+    const clean = typeof code === 'string' ? code.trim() : '';
+    if (!attempt || id !== 'claude') return { ok: false, message: 'Nothing is waiting for a code.' };
+    if (!clean || clean.length > MAX_CODE_LENGTH || /\s/.test(clean)) return { ok: false, message: 'That doesn’t look like a sign-in code.' };
+    attempt.proc.stdin.write(`${clean}\n`);
+    return { ok: true };
+  }
+
+  async function signOut(id) {
+    const program = check(id);
+    if (!program.bin || ['signing-in', 'signing-out'].includes(accounts[id].state)) return snapshot();
+    epochs[id]++;
+    set(id, { state: 'signing-out', message: '', test: { state: 'idle' } });
+    let message = '';
+    try {
+      const out = await runToEnd(id, program.signOut, { timeout: STATUS_TIMEOUT });
+      if (out.code !== 0) message = lastLine(`${out.stdout}\n${out.stderr}`) || `Sign-out failed (exit code ${out.code}).`;
+    } catch (err) {
+      message = err.timedOut ? 'Signing out took too long.' : err.message;
+    }
+    set(id, { state: 'checking' });
+    await refresh(id);
+    if (message) set(id, { message: `Couldn't sign out: ${message}` });
+    return snapshot();
+  }
+
+  // Sends one prompt to the account's model and resolves with { text, model, ms }.
+  // Notes will be written through this.
+  async function complete(id, { system, prompt, timeout = COMPLETE_TIMEOUT }) {
+    const program = check(id);
+    if (!program.bin) throw new Error(`${PROVIDERS[id].name} support isn't installed. Run npm install.`);
+    if (['signed-out', 'signing-in', 'signing-out'].includes(accounts[id].state)) throw new Error(`Sign in to ${PROVIDERS[id].name} first.`);
+    if (typeof system !== 'string' || typeof prompt !== 'string' || !prompt) throw new Error('Nothing to send.');
+    const started = Date.now();
+    let out;
+    try {
+      out = await runToEnd(id, program.complete(system), { input: prompt, timeout });
+    } catch (err) {
+      throw new Error(err.timedOut ? `${PROVIDERS[id].modelName} took longer than ${Math.round(timeout / 1000)} s.` : err.message);
+    }
+    let result;
+    try {
+      result = program.parseResult(out);
+    } catch (err) {
+      // A failed run can still print its reason only on stderr.
+      if (out.code !== 0 && lastLine(out.stderr)) throw new Error(lastLine(out.stderr));
+      throw err;
+    }
+    return { ...result, model: result.model || PROVIDERS[id].model, ms: Date.now() - started };
+  }
+
+  // A real request to the model, to show that the sign-in works.
+  async function test(id) {
+    check(id);
+    if (accounts[id].test.state === 'running') return snapshot();
+    set(id, { test: { state: 'running' } });
+    try {
+      const { text, model, ms } = await complete(id, { system: TEST_SYSTEM, prompt: TEST_PROMPT });
+      set(id, { test: { state: 'ok', text, model, ms } });
+    } catch (err) {
+      set(id, { test: { state: 'error', message: err.message } });
+      // A failure can mean the sign-in ended (expired or revoked); show the real status.
+      refresh(id);
+    }
+    return snapshot();
+  }
+
+  function stopAll() {
+    stopped = true;
+    for (const proc of running) proc.kill();
+    running.clear();
+  }
+
+  return { status: snapshot, refresh, refreshAll, signIn, cancelSignIn, openSignInPage, submitCode, signOut, complete, test, stopAll };
+}
+
+module.exports = {
+  PROVIDERS,
+  createAi,
+  findClaude,
+  findCodex,
+  parseClaudeStatus,
+  parseCodexStatus,
+  findSignInUrl,
+  parseClaudeResult,
+  parseCodexEvents,
+};

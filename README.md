@@ -4,7 +4,7 @@ Live lecture transcription on your own machine. Whisper `large-v3-turbo` (quanti
 
 It also tells voices apart. It keeps the instructor and questions about the lecture, and folds away side talk such as students chatting or a phone call.
 
-Notes, diagrams and formats aren't built yet. This only covers the speech-to-text step.
+Notes, diagrams and formats aren't built yet. So far it covers the speech-to-text step, and signing in to the Claude or ChatGPT account that will write the notes.
 
 ## Run it (Windows)
 
@@ -67,6 +67,11 @@ Linux: `npm run setup` fetches only the models. Build whisper.cpp yourself and p
 - **Settings:** the gear in the top-right corner, or Cmd/Ctrl+,. It has the theme (System, Light or Dark), performance stats (pass speed and text lag), the microphone, updates and the speech engine details. Settings are saved in `preferences.json` in the app's user-data folder, not in the clone.
 - **From the command line:** `npm start -- --file lecture.mp3 --mute` transcribes a file at startup. `--mute` skips playback through the speakers.
 - **Language:** English only, set by `LANGUAGE` in `src/main.js`.
+- **AI accounts:** Settings → AI accounts signs in to Claude (notes by Claude Haiku 5.5) or ChatGPT (notes by GPT-6 Luna), on your own plan. **Sign in** opens Claude's or OpenAI's sign-in page in your browser; approve there and the card shows the account. **Test** sends the model one short request and shows its answer and how long it took.
+  - **Nothing to install:** `npm install` brings the official Claude Code and Codex programs (`@anthropic-ai/claude-code`, `@openai/codex`), and the app runs them unmodified. You don't need your own copy, and an existing copy is left alone.
+  - **Separate sign-in:** the app keeps its sign-ins in `ai/` in its user-data folder, apart from any Claude Code or Codex you use. Your own settings, hooks and CLAUDE.md or AGENTS.md files don't reach the notes.
+  - **The page didn't open:** click **Open the sign-in page**. For Claude, that page shows a code at the end: paste it into the box on the card.
+  - **Plan limits:** this counts as app (programmatic) use of your plan. Anthropic bills that from a separate monthly credit, which you may need to claim on claude.ai; OpenAI counts it like Codex use.
 
 ## Updates
 
@@ -106,6 +111,7 @@ While a copy follows a test branch, a yellow badge with the branch name sits nex
 - Voices: `src/voice-worker.js` runs in its own utility process and turns speech into voice prints (speaker embeddings) with NVIDIA's TitaNet small model through [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx). `app.js` takes a print of every finished utterance, and also every 0.5 s while someone talks: when the last 2 s sound unlike the 3 s before them twice in a row, a new voice came in without a pause, and the utterance is cut where the voice changed. `src/renderer/voices.js` groups prints into voices, picks the instructor, and decides what's kept (no DOM, so `npm test` covers it).
   - **Windows quirk:** Windows 11 ships an older `onnxruntime.dll` in System32 that Windows loads instead of the one sherpa-onnx brings, and the mismatch ends the process. The worker loads the right one by full path first, through [koffi](https://koffi.dev).
   - **Without the voice model** (or if it crashes or stops responding for 5 s), every voice is kept, as before. Settings → Voices says why.
+- `src/ai.js` handles the AI accounts. It runs the Claude Code and Codex binaries from `node_modules` with their own data folders (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`): `claude auth login|status|logout` and `codex login|login status|logout` for the account, and one request per prompt (`claude -p --safe-mode --tools ""` with Haiku 5.5, `codex exec` with GPT-6 Luna). The app never reads the credentials; each program keeps its own (Claude Code uses the Keychain on macOS).
 - `src/updater.js` handles updates and branch switches: `git fetch`, then `git merge --ff-only origin/<branch>` (or `git checkout -B <branch> origin/<branch>` for a switch), then `npm install --no-save` when the packages changed.
 
 ## Measured speed (Nov 18, 2026, 72 s test lecture)

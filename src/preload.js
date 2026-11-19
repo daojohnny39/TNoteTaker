@@ -17,4 +17,13 @@ contextBridge.exposeInMainWorld('tnt', {
   getPrefs: () => ipcRenderer.invoke('prefs:get'),
   setPrefs: (patch) => ipcRenderer.invoke('prefs:set', patch),
   saveTranscript: (text, name) => ipcRenderer.invoke('transcript:save', { text, name }),
+  getAiStatus: () => ipcRenderer.invoke('ai:status'),
+  onAiStatus: (callback) => ipcRenderer.on('ai:status', (_event, accounts) => callback(accounts)),
+  refreshAi: () => ipcRenderer.invoke('ai:refresh'),
+  signIn: (id) => ipcRenderer.invoke('ai:sign-in', id),
+  cancelSignIn: (id) => ipcRenderer.invoke('ai:cancel-sign-in', id),
+  openSignInPage: (id) => ipcRenderer.invoke('ai:open-sign-in-page', id),
+  submitSignInCode: (id, code) => ipcRenderer.invoke('ai:submit-code', id, code),
+  signOut: (id) => ipcRenderer.invoke('ai:sign-out', id),
+  testAi: (id) => ipcRenderer.invoke('ai:test', id),
 });
