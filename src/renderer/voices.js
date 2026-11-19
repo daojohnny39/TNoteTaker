@@ -1,0 +1,378 @@
+'use strict';
+
+// Tells voices apart and decides which ones belong in the lecture transcript.
+//
+// Each finished utterance comes with a voice print (a speaker embedding from
+// src/voice-worker.js). Utterances whose prints match are the same voice, and
+// back-to-back utterances by one voice form a turn. The voice that has talked
+// the most is the instructor, and everything the instructor says is kept.
+// Another voice's turn is kept when it's about the lecture:
+//   - it uses terms the instructor has been using (a question about the material), or
+//   - it's a question and the instructor answers it right away ("Will this be on
+//     the exam?" "Yes, ...").
+// Anything else (side conversations, a phone call) is ignored: it stays on
+// screen, folded away, but isn't part of the copied or saved transcript.
+//
+// No DOM here, so it also runs under Node for the tests in test/.
+
+(function (root) {
+  // Voice prints (cosine similarity of L2-normalized embeddings, TitaNet small).
+  const MATCH = 0.6; // similarity to a voice's average print that counts as that voice
+  const SHORT_MATCH = 0.68; // the same, for utterances too short to start a voice of their own
+  const MERGE = 0.72; // two voices whose averages are this alike are one voice
+  const MIN_PRINT_SECONDS = 1.2; // speech needed for a print that can start a new voice
+  const MIN_SHORT_SECONDS = 0.6; // below this a print says nothing
+  const MAX_PRINT_WEIGHT = 10; // seconds; one long utterance doesn't swamp a voice's average
+
+  // Who the instructor is.
+  const INSTRUCTOR_SECONDS = 20; // speech before anyone is called the instructor...
+  const INSTRUCTOR_LEAD = 1.5; // ...and they need this many times the next voice's speech
+  const TAKEOVER_LEAD = 1.25; // a voice that has talked this much more takes over
+  const ENDED_INSTRUCTOR_SECONDS = 4; // when a short recording ends, enough to decide
+
+  // Whether a turn is about the lecture.
+  const REPLY_GAP = 5; // seconds: an answer starts within this after the question ends
+  const RELATED_SCORE = 1; // shared-term score that counts as on topic
+
+  const STOPWORDS = new Set(
+    `a about above after again against all am an and any are aren't as at be because been before being below
+    between both but by can can't cannot could couldn't did didn't do does doesn't doing don't down during each
+    few for from further had hadn't has hasn't have haven't having he he'd he'll he's her here here's hers herself
+    him himself his how how's i i'd i'll i'm i've if in into is isn't it it's its itself let's me more most
+    mustn't my myself no nor not of off on once only or other ought our ours ourselves out over own same shan't
+    she she'd she'll she's should shouldn't so some such than that that's the their theirs them themselves then
+    there there's these they they'd they'll they're they've this those through to too under until up very was
+    wasn't we we'd we'll we're we've were weren't what what's when when's where where's which while who who's
+    whom why why's will with won't would wouldn't you you'd you'll you're you've your yours yourself yourselves
+    um uh hmm oh ah like just yeah yep yes ok okay alright gonna wanna gotta hey hi`.split(/\s+/),
+  );
+
+  // Everyday words and class logistics. Sharing one of these with the instructor
+  // doesn't make a remark about the lecture: "after class", "the main place".
+  // A word in here still counts once the instructor keeps using it (a history
+  // lecture that keeps saying "king").
+  const COMMON_WORDS = `
+    able actually add ago agree ahead almost alone along already also always amazing another answer anybody
+    anyone anything anyway anywhere apart area around ask asked away awesome back bad bag basically bathroom
+    bed best better big bit book bored boring bottom bought boy break bring brother brought bus busy buy call
+    called came car card care careful case catch cause chance change cheap check chill city class classes
+    clean clear close cold come comes coming cool corner couple course crazy cut dad date day days dead deal
+    definitely different dinner doing done door dorm double drink drive drop due early easy eat eating else
+    end enough entire especially even evening ever every everybody everyone everything exactly exam exams
+    example excuse eye face fact fair fall family fast feel feeling felt few fight figure fill final finally
+    find fine finish finished first five floor follow food forget forgot four free friday friend friends front
+    full fun funny game games gave get gets getting girl give given glad go goes going gone good got grab grade
+    grades great group guess guy guys half hand hang happen happened happy hard hate head hear heard hello help
+    high hit hold home homework honestly hope hot hour hours house huge hungry idea instead job keep kept kid
+    kind knew know known lab last late later least leave left less let lets life light line list listen little
+    live long look looked looking lose lost lot lots loud love lunch mad made main make makes making man many
+    maybe mean means meet meeting met mid midterm mind minute minutes miss mom monday money month morning move
+    much music must name need needs never new next nice night nine nobody none nothing notes now number numbers
+    office ok okay old one ones open order others page paper part party pass past pay people person phone pick
+    picture pizza place plan play please point pretty probably problem problems prof professor pull put question
+    questions quick quiz quite rather read reading ready real really reason remember rest ride right room run
+    said saturday saw say saying says school seat second see seem seems seen send sense set seven several shift
+    shop short show sick side since sister sit six sleep slide slides slow small somebody someone something
+    sometimes somewhere soon sorry sort sound sounds speak start started starting stay still stop store story
+    street stuck study stuff stupid sunday super sure take taken takes talk talking tell ten test tests text
+    thank thanks thing things think thinking thought three thursday till time times tired today together told
+    tomorrow tonight took top total totally tried true try trying tuesday turn two type understand use used
+    using usually wait walk want wanted wants watch watching way wear wednesday week weekend weird well went
+    whatever whole wife win word words work working world worry write wrong year years yesterday yet young`;
+
+  // Words too bland to show that an answer picks up the question's words.
+  const BLAND_WORDS = `
+    actually also back bit come get give go going good got great just kind know let like little look lot make
+    mean need now okay one really right say see sure tell thing think time two want way well yeah`;
+
+  // How an answer to a question usually starts.
+  const ANSWER_START = new RegExp(
+    String.raw`^(?:(?:um|uh|oh|well|so|okay|ok|alright)[,.]?\s+)*` +
+      String.raw`(?:yes|yeah|yep|yup|no|nope|nah|sure|right|correct|exactly|absolutely|definitely|of course|` +
+      String.raw`not quite|not really|not exactly|good question|great question|excellent question|` +
+      String.raw`that's an? (?:good|great|fair|excellent) question|it does|it doesn't|it is|it isn't|it can|` +
+      String.raw`it can't|it will|it won't|you do|you don't|you will|you won't|you can|you can't|you should|` +
+      String.raw`we will|we won't|we can|i will|i'll|let me|let's go back)\b`,
+    'i',
+  );
+  const QUESTION_START =
+    /(?:^|[.!?]\s+)(?:sorry,?\s+|excuse me,?\s+|so,?\s+)?(?:who|what|when|where|why|how|which|is|are|was|were|do|does|did|can|could|will|would|should|shall|may|might)\b/i;
+
+  // A crude English stemmer: enough that "stages" matches "stage" and "labeled" matches "label".
+  function stem(word) {
+    let w = word;
+    if (w.length > 4 && w.endsWith('ies')) w = `${w.slice(0, -3)}y`;
+    else if (w.length > 4 && /(?:ss|x|z|ch|sh)es$/.test(w)) w = w.slice(0, -2);
+    else if (w.length > 3 && w.endsWith('s') && !/(?:ss|us|is)$/.test(w)) w = w.slice(0, -1);
+    else if (w.length > 5 && w.endsWith('ing')) w = w.slice(0, -3);
+    else if (w.length > 4 && w.endsWith('ed')) w = w.slice(0, -2);
+    if (w.length > 4 && w.endsWith('e')) w = w.slice(0, -1);
+    return w;
+  }
+
+  const stemSet = (words) => new Set(words.trim().split(/\s+/).map(stem));
+  const COMMON = stemSet(COMMON_WORDS);
+  const BLAND = stemSet(BLAND_WORDS);
+
+  // Content words of a text, stemmed.
+  function terms(text) {
+    const out = [];
+    for (const raw of text.toLowerCase().replace(/[‘’]/g, "'").match(/[a-z][a-z']*/g) || []) {
+      if (STOPWORDS.has(raw)) continue;
+      const word = raw.replace(/'s$/, '').replace(/'/g, '');
+      if (word.length < 3 || STOPWORDS.has(word)) continue;
+      out.push(stem(word));
+    }
+    return out;
+  }
+
+  const isQuestion = (text) => text.includes('?') || QUESTION_START.test(text);
+
+  // How much a turn shares with what the instructor has said.
+  function topicScore(words, lecture) {
+    let score = 0;
+    for (const word of new Set(words)) {
+      const uses = lecture.get(word) || 0;
+      if (!uses) continue;
+      if (!COMMON.has(word)) score += uses >= 2 ? 1 : 0.5;
+      else if (uses >= 4) score += 0.5;
+    }
+    return score;
+  }
+
+  // Whether `reply` (the instructor's next words) answers `question`. An answer's
+  // first word can end up stuck to the question when the instructor starts
+  // talking without a pause and then stops for a moment ("...for the exam? Yes."),
+  // so a few words after the question's last "?" count as the reply's start too.
+  function answers(reply, question) {
+    if (ANSWER_START.test(reply.trim())) return true;
+    const after = question.slice(question.lastIndexOf('?') + 1).trim();
+    if (question.includes('?') && after && after.split(/\s+/).length <= 4 && ANSWER_START.test(after)) return true;
+    const asked = new Set(terms(question).filter((w) => !BLAND.has(w)));
+    return terms(reply).some((w) => asked.has(w));
+  }
+
+  function normalize(vector) {
+    let sum = 0;
+    for (const x of vector) sum += x * x;
+    const scale = 1 / (Math.sqrt(sum) || 1);
+    return Float32Array.from(vector, (x) => x * scale);
+  }
+
+  function dot(a, b) {
+    let sum = 0;
+    for (let i = 0; i < a.length; i++) sum += a[i] * b[i];
+    return sum;
+  }
+
+  class VoiceFilter {
+    constructor({ enabled = true } = {}) {
+      this.enabled = enabled;
+      this.speakers = []; // { id, sum, center, seconds }, voices still in use
+      this.alias = new Map(); // id of a voice merged away -> id it became
+      this.nextSpeaker = 1;
+      this.instructor = null; // speaker id
+      this.turns = []; // { id, speaker, segments: [{ text, start, end }], override }
+      this.nextTurn = 1;
+      this.ended = false; // input stopped, so the last turn won't get an answer
+      this.shown = new Map(); // turn id -> view last reported, to report only changes
+    }
+
+    // Adds a finished utterance. `embedding` is its voice print (or null) and
+    // `seconds` how much speech it has. Returns the turn it joined and every turn
+    // whose view changed (status, label or role).
+    add({ text, start, end, embedding = null, seconds = 0 }) {
+      this.ended = false;
+      let speaker = this.recognize(embedding, seconds);
+      const last = this.turns.at(-1);
+      // Too short to recognize: most likely the instructor ("Yes?", "Right."),
+      // or whoever was talking before anyone is known to be.
+      if (speaker === null) speaker = this.resolve(this.instructor) ?? (last ? this.resolve(last.speaker) : null);
+      this.updateInstructor();
+
+      let turn = last;
+      if (!turn || this.resolve(turn.speaker) !== speaker) {
+        turn = { id: this.nextTurn++, speaker, segments: [], override: null };
+        this.turns.push(turn);
+      }
+      turn.segments.push({ text, start, end });
+      return { turn, changed: this.changes() };
+    }
+
+    // The input stopped: the last turn's question won't be answered anymore.
+    finish() {
+      this.ended = true;
+      this.updateInstructor();
+      return this.changes();
+    }
+
+    setEnabled(enabled) {
+      this.enabled = enabled;
+      return this.changes();
+    }
+
+    // The user's call on a turn: 'kept', 'ignored', or null to let the filter decide.
+    override(turnId, status) {
+      const turn = this.turns.find((t) => t.id === turnId);
+      if (turn) turn.override = status;
+      return this.changes();
+    }
+
+    // How a turn should look: who said it, and whether it's kept.
+    //   role: 'instructor', 'other' (another voice) or 'unknown' (no instructor yet)
+    //   status: 'kept', 'ignored' or 'pending' (waiting to see if it's answered)
+    view(turn) {
+      return this.shown.get(turn.id);
+    }
+
+    // Plain data, for tests and debugging.
+    summary() {
+      const views = this.judgeAll();
+      return this.turns.map((t) => ({ ...views.get(t.id), text: t.segments.map((s) => s.text).join(' ') }));
+    }
+
+    // --- voices -------------------------------------------------------------
+
+    resolve(id) {
+      while (id !== null && this.alias.has(id)) id = this.alias.get(id);
+      return id;
+    }
+
+    // The voice an utterance belongs to, starting a new voice if it's long enough
+    // and sounds like nobody heard so far. null when it can't tell.
+    recognize(embedding, seconds) {
+      if (!embedding || !embedding.length || !(seconds >= MIN_SHORT_SECONDS)) return null;
+      const print = normalize(embedding);
+      let { best, bestScore } = this.closest(print);
+      if (seconds < MIN_PRINT_SECONDS) return best && bestScore >= SHORT_MATCH ? best.id : null;
+      if (!best || bestScore < MATCH) {
+        best = { id: this.nextSpeaker++, sum: new Float32Array(print.length), center: null, seconds: 0 };
+        this.speakers.push(best);
+      }
+      const weight = Math.min(seconds, MAX_PRINT_WEIGHT);
+      for (let i = 0; i < print.length; i++) best.sum[i] += print[i] * weight;
+      best.center = normalize(best.sum);
+      best.seconds += seconds;
+      return this.mergeAlike(best);
+    }
+
+    closest(print) {
+      let best = null;
+      let bestScore = -Infinity;
+      for (const speaker of this.speakers) {
+        const score = dot(print, speaker.center);
+        if (score > bestScore) {
+          best = speaker;
+          bestScore = score;
+        }
+      }
+      return { best, bestScore };
+    }
+
+    // Folds voices that turned out to be one person into the voice heard most.
+    // Returns the id `speaker` ends up with.
+    mergeAlike(speaker) {
+      let current = speaker;
+      for (;;) {
+        const twin = this.speakers.find((s) => s !== current && dot(s.center, current.center) >= MERGE);
+        if (!twin) return current.id;
+        const [keep, gone] = twin.seconds >= current.seconds ? [twin, current] : [current, twin];
+        for (let i = 0; i < keep.sum.length; i++) keep.sum[i] += gone.sum[i];
+        keep.center = normalize(keep.sum);
+        keep.seconds += gone.seconds;
+        this.speakers = this.speakers.filter((s) => s !== gone);
+        this.alias.set(gone.id, keep.id);
+        if (this.instructor === gone.id) this.instructor = keep.id;
+        current = keep;
+      }
+    }
+
+    // The instructor is the voice that has talked the most, by a clear margin.
+    updateInstructor() {
+      const ranked = [...this.speakers].sort((a, b) => b.seconds - a.seconds);
+      const [top, next] = ranked;
+      if (!top) return;
+      const current = this.speakers.find((s) => s.id === this.resolve(this.instructor));
+      if (current) {
+        if (top !== current && top.seconds > current.seconds * TAKEOVER_LEAD) this.instructor = top.id;
+        else this.instructor = current.id;
+        return;
+      }
+      const needed = this.ended ? ENDED_INSTRUCTOR_SECONDS : INSTRUCTOR_SECONDS;
+      if (top.seconds >= needed && top.seconds >= (next ? next.seconds : 0) * INSTRUCTOR_LEAD) this.instructor = top.id;
+    }
+
+    label(id) {
+      return id === null ? null : `Voice ${id}`;
+    }
+
+    // --- decisions ----------------------------------------------------------
+
+    // Every turn's view. A turn's decision depends only on turns up to the one
+    // after it, so adding new turns never changes old decisions; what can change
+    // them is a voice merge, a new instructor, the setting, or the user.
+    judgeAll() {
+      const views = new Map();
+      const instructor = this.resolve(this.instructor);
+      const lecture = new Map(); // instructor's words so far -> how often
+      const learn = (text) => {
+        for (const word of terms(text)) lecture.set(word, (lecture.get(word) || 0) + 1);
+      };
+
+      this.turns.forEach((turn, i) => {
+        const speaker = this.resolve(turn.speaker);
+        const text = turn.segments.map((s) => s.text).join(' ');
+        const base = { id: turn.id, speaker, label: this.label(speaker) };
+        if (instructor === null || speaker === null) {
+          views.set(turn.id, { ...base, role: 'unknown', status: 'kept', reason: '' });
+        } else if (speaker === instructor) {
+          learn(text);
+          views.set(turn.id, { ...base, label: 'Instructor', role: 'instructor', status: 'kept', reason: '' });
+        } else {
+          views.set(turn.id, { ...base, role: 'other', ...this.judge(turn, text, this.turns[i + 1], instructor, lecture) });
+        }
+      });
+      return views;
+    }
+
+    judge(turn, text, next, instructor, lecture) {
+      if (turn.override) return { status: turn.override, reason: 'yours' };
+      if (!this.enabled) return { status: 'kept', reason: 'off' };
+      const end = turn.segments.at(-1).end;
+      const reply = next && this.resolve(next.speaker) === instructor && next.segments[0].start - end <= REPLY_GAP
+        ? next.segments[0].text
+        : null;
+      // The answer is lecture too: "Does it need oxygen?" "No, oxygen only matters at ..."
+      let context = lecture;
+      if (reply !== null) {
+        context = new Map(lecture);
+        for (const word of terms(reply)) context.set(word, (context.get(word) || 0) + 1);
+      }
+      if (topicScore(terms(text), context) >= RELATED_SCORE) return { status: 'kept', reason: 'topic' };
+      if (reply !== null && isQuestion(text) && answers(reply, text)) return { status: 'kept', reason: 'answered' };
+      if (!next && !this.ended) return { status: 'pending', reason: 'waiting' };
+      return { status: 'ignored', reason: 'off-topic' };
+    }
+
+    changes() {
+      const changed = [];
+      const views = this.judgeAll();
+      for (const turn of this.turns) {
+        const view = views.get(turn.id);
+        const before = this.shown.get(turn.id);
+        if (!before || ['role', 'status', 'label', 'reason'].some((k) => before[k] !== view[k])) {
+          this.shown.set(turn.id, view);
+          changed.push(turn);
+        }
+      }
+      return changed;
+    }
+  }
+
+  // Cosine similarity of two voice prints.
+  const similarity = (a, b) => dot(normalize(a), normalize(b));
+
+  const api = { VoiceFilter, similarity, terms, stem, isQuestion, answers, topicScore };
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  else root.Voices = api;
+})(typeof globalThis !== 'undefined' ? globalThis : this);

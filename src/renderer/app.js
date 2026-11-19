@@ -8,6 +8,11 @@
 // When the speaker pauses, or the utterance reaches 15 s, it gets a final pass,
 // the text turns solid, and that audio is dropped. Whisper never sees more than
 // ~15 s at once, so each pass stays fast.
+//
+// The final pass also takes a voice print of the utterance. voices.js uses those
+// to tell speakers apart, keep the instructor and questions about the lecture,
+// and fold away side talk. A voice that takes over without a pause also ends the
+// utterance, so each one holds a single voice.
 
 const SAMPLE_RATE = 16000;
 const FRAME = 1600; // 100 ms
@@ -23,6 +28,16 @@ const CUT_SEARCH = 40; // ...at the quietest point in its last 4 s
 const PROMPT_CHARS = 200; // recent text passed to Whisper as context
 const NEW_PARAGRAPH_GAP = 4; // seconds of silence that start a new paragraph
 const PARAGRAPH_CHARS = 700; // or the first sentence end past this length
+const MIN_PRINT_SPEECH = 0.6; // seconds of speech worth taking a voice print of
+const CHANGE_WINDOW = 20; // a new voice shows as the last 2 s sounding unlike...
+const CHANGE_HEAD = 30; // ...the 3 s before them
+const MIN_CHANGE_HEAD = 15; // frames of speech those 3 s need
+const CHANGE_EVERY = 5; // frames of new audio between checks
+const CHANGE_SIMILARITY = 0.45; // prints less alike than this are different voices
+const MAX_CHANGE_SEARCH = 60; // look this far back for where the new voice came in
+const CHANGE_CANDIDATES = 8; // quiet points tried as the place where it came in
+const VOTE_WINDOW = 10; // 1 s stretches that vote on which voice they sound like...
+const VOTE_STEP = 2; // ...every 0.2 s
 
 // Runs on the audio thread: collects samples into 100 ms frames.
 const WORKLET_SOURCE = `
@@ -58,6 +73,13 @@ function cleanText(text) {
     .replace(/\([^)]*\b(?:music|applause|laugh\w*|silence|noise|inaudible|cough\w*)\b[^)]*\)/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim();
+}
+
+// Float samples → 16-bit PCM, the format the main process expects.
+function toPcm(audio) {
+  const pcm = new Int16Array(audio.length);
+  for (let i = 0; i < audio.length; i++) pcm[i] = Math.max(-1, Math.min(1, audio[i])) * 0x7fff;
+  return pcm;
 }
 
 function formatTime(seconds) {
@@ -175,6 +197,9 @@ class Transcriber {
     this.coveredFrames = 0; // absolute frame up to which text is on screen
     this.preview = null; // { frames, text } from the latest preview pass
     this.history = ''; // finished text, used as the prompt
+    this.changeCheckedAt = 0; // frame the last voice-change check ran at
+    this.sameVoiceAt = 0; // frame of the last check that heard one voice
+    this.changeSuspected = false; // the last check heard a new voice
   }
 
   get frames() {
@@ -271,6 +296,11 @@ class Transcriber {
         await this.finish(this.quietestCut(n));
         continue;
       }
+      const change = await this.voiceChange(n);
+      if (change) {
+        await this.finish(change);
+        continue;
+      }
 
       const sincePreview = n - (this.preview ? this.preview.frames : 0);
       if (n >= MIN_PREVIEW_FRAMES && sincePreview >= PREVIEW_EVERY && this.countSpeech(n - sincePreview, n) > 0) {
@@ -292,23 +322,121 @@ class Transcriber {
     const lastSpeech = this.lastSpeechBefore(cut);
     const p = this.preview;
     // Reuse the latest preview if it heard every word before the cut and none after it.
-    const text = p && p.frames > lastSpeech && this.countSpeech(cut, p.frames) === 0
-      ? p.text
-      : await this.transcribe(cut, true);
+    const reuse = p && p.frames > lastSpeech && this.countSpeech(cut, p.frames) === 0;
+    // Both copy their audio before their first await, so drop() can't pull it away.
+    const [text, voice] = await Promise.all([reuse ? p.text : this.transcribe(cut, true), this.voicePrint(0, cut)]);
     this.drop(cut);
 
     const clean = cleanText(text);
     if (clean) {
       this.history = `${this.history} ${clean}`.slice(-1000);
-      this.transcript.commit(clean, start, end);
+      this.transcript.commit(clean, start, end, voice);
     }
     this.transcript.showPreview('', start);
   }
 
+  // Whether another voice took over without a pause: the last 2 s sound unlike
+  // the 3 s before them. Once two checks in a row agree, returns the frame to cut
+  // at, so what the first voice said is finished on its own. Otherwise 0.
+  async voiceChange(n) {
+    if (!voicesReady() || n - this.changeCheckedAt < CHANGE_EVERY) return 0;
+    this.changeCheckedAt = n;
+    const split = n - CHANGE_WINDOW;
+    const headFrom = Math.max(0, split - CHANGE_HEAD);
+    if (split <= 0 || this.countSpeech(split, n) < CHANGE_WINDOW / 2 || this.countSpeech(headFrom, split) < MIN_CHANGE_HEAD) {
+      return 0;
+    }
+    const [head, tail] = await Promise.all([this.voicePrint(headFrom, split), this.voicePrint(split, n)]);
+    if (!head || !tail) return 0;
+    if (Voices.similarity(head.embedding, tail.embedding) >= CHANGE_SIMILARITY) {
+      this.changeSuspected = false;
+      this.sameVoiceAt = n;
+      return 0;
+    }
+    if (!this.changeSuspected) {
+      this.changeSuspected = true;
+      return 0;
+    }
+    this.changeSuspected = false;
+    // The new voice came in after the last check that heard one voice.
+    const from = Math.max(1, this.sameVoiceAt - CHANGE_WINDOW / 2, n - MAX_CHANGE_SEARCH);
+    return this.changePoint(from, Math.max(from + 2, n - VOTE_WINDOW), n, head.embedding, tail.embedding);
+  }
+
+  // Where between frames `from` and `to` the new voice came in. Short stretches
+  // across that range vote on whether they sound more like the old voice (`was`)
+  // or the new one (`now`), and the cut goes at the quiet point that agrees with
+  // the most votes. Quietness alone isn't enough: pauses between one speaker's
+  // sentences are just as quiet as a hand-over.
+  async changePoint(from, to, n, was, now) {
+    const candidates = this.quietPoints(from, to, CHANGE_CANDIDATES);
+    if (candidates.length < 2) return candidates[0] || this.quietestBetween(from, to);
+    const starts = [];
+    for (let s = Math.max(0, from - VOTE_WINDOW); s + VOTE_WINDOW <= Math.min(n, to + VOTE_WINDOW); s += VOTE_STEP) starts.push(s);
+    const votes = (
+      await Promise.all(
+        starts.map(async (start) => {
+          const print = await this.voicePrint(start, start + VOTE_WINDOW);
+          // > 0: sounds like the new voice.
+          return print && { start, lean: Voices.similarity(print.embedding, now) - Voices.similarity(print.embedding, was) };
+        }),
+      )
+    ).filter(Boolean);
+    let best = candidates[0];
+    let bestCost = Infinity;
+    for (const cut of [...candidates].sort((a, b) => a - b)) {
+      // Stretches before the cut that sound new, and after it that sound old.
+      let cost = 0;
+      for (const { start, lean } of votes) {
+        if (start + VOTE_WINDOW <= cut) cost += Math.max(0, lean);
+        else if (start >= cut) cost += Math.max(0, -lean);
+      }
+      if (cost < bestCost) {
+        bestCost = cost;
+        best = cut;
+      }
+    }
+    return best;
+  }
+
+  // Up to `count` cut positions at the quietest dips between frames `from` and
+  // `to`, at least 0.3 s apart.
+  quietPoints(from, to, count) {
+    const dips = [];
+    for (let i = Math.max(1, from); i < Math.min(to, this.frames - 1); i++) {
+      dips.push({ cut: i + 1, level: this.levels[i - 1] + this.levels[i] + this.levels[i + 1] });
+    }
+    dips.sort((a, b) => a.level - b.level);
+    const picked = [];
+    for (const dip of dips) {
+      if (picked.length === count) break;
+      if (picked.every((cut) => Math.abs(cut - dip.cut) >= 3)) picked.push(dip.cut);
+    }
+    return picked;
+  }
+
+  // A voice print of the speech in frames [from, to), so the transcript can tell
+  // who said it. The audio is copied before the first await. Never throws: without
+  // a print, the words are kept as they always were.
+  async voicePrint(from, to) {
+    if (!voicesReady()) return null;
+    let first = Math.max(0, from);
+    while (first < to && !this.speech[first]) first++;
+    const last = this.lastSpeechBefore(to);
+    if (first >= to || last < first) return null;
+    const seconds = this.countSpeech(first, last + 1) / FRAMES_PER_SECOND;
+    if (seconds < MIN_PRINT_SPEECH) return null;
+    const pcm = toPcm(this.samples.subarray(first * FRAME, (last + 1) * FRAME));
+    try {
+      const embedding = await window.tnt.voicePrint(pcm);
+      return embedding ? { embedding, seconds } : null;
+    } catch {
+      return null;
+    }
+  }
+
   async transcribe(frames, final) {
-    const audio = this.samples.subarray(0, frames * FRAME);
-    const pcm = new Int16Array(audio.length);
-    for (let i = 0; i < audio.length; i++) pcm[i] = Math.max(-1, Math.min(1, audio[i])) * 0x7fff;
+    const pcm = toPcm(this.samples.subarray(0, frames * FRAME));
 
     let prompt = this.history.slice(-PROMPT_CHARS);
     if (prompt.length === PROMPT_CHARS) prompt = prompt.slice(prompt.indexOf(' ') + 1);
@@ -328,6 +456,9 @@ class Transcriber {
     this.speech.splice(0, n);
     this.droppedFrames += n;
     this.preview = null;
+    this.changeCheckedAt = Math.max(0, this.changeCheckedAt - n);
+    this.sameVoiceAt = Math.max(0, this.sameVoiceAt - n);
+    this.changeSuspected = false;
   }
 
   countSpeech(from, to) {
@@ -342,9 +473,14 @@ class Transcriber {
   }
 
   quietestCut(n) {
-    let best = n - 2;
+    return this.quietestBetween(n - CUT_SEARCH, n - 1);
+  }
+
+  // A cut at the quietest point (3-frame average) between frames `from` and `to`.
+  quietestBetween(from, to) {
+    let best = to - 1;
     let bestLevel = Infinity;
-    for (let i = Math.max(1, n - CUT_SEARCH); i < n - 1; i++) {
+    for (let i = Math.max(1, from); i < Math.min(to, this.frames - 1); i++) {
       const level = this.levels[i - 1] + this.levels[i] + this.levels[i + 1];
       if (level < bestLevel) {
         bestLevel = level;
@@ -374,8 +510,23 @@ const doc = $('doc');
 // Within this distance of the bottom, new text keeps the view scrolled to the end.
 const isPinned = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
 
+// Who said a paragraph and whether it's kept, for paragraphs by a voice other
+// than the instructor's.
+const VOICE_NOTES = {
+  'kept topic': 'About the lecture',
+  'kept answered': 'Answered by the instructor',
+  'kept yours': 'Kept by you',
+  'kept off': '',
+  'pending waiting': 'Checking if it’s about the lecture…',
+  'ignored off-topic': 'Side talk, left out',
+  'ignored yours': 'Left out by you',
+};
+
+const newVoiceFilter = () => new Voices.VoiceFilter({ enabled: prefs.filterVoices !== false });
+let voices = null; // created once preferences are known
+
 const transcript = {
-  paragraphs: [], // { textEl, text, time }
+  paragraphs: [], // { row, textEl, voice: { el, name, note, show, action }, text, time, turn }
   placedStart: null, // utterance start the current paragraph choice was made for
   lastEnd: -Infinity, // end of the last finished utterance, in seconds
   startedAt: null, // when the first paragraph appeared; names saved files
@@ -386,16 +537,51 @@ const transcript = {
     return this.paragraphs.some((p) => p.text);
   },
 
-  // Pick the paragraph for the utterance that began at `start` (seconds).
-  place(start) {
-    if (this.placedStart === start) return;
-    this.placedStart = start;
-    const current = this.paragraphs.at(-1);
-    const longEnough = current && current.text.length >= PARAGRAPH_CHARS && /[.?!]["')]?$/.test(current.text);
-    if (!current || start - this.lastEnd >= NEW_PARAGRAPH_GAP || longEnough) this.newParagraph(start);
+  // Text that copy and save include: everything but side talk.
+  get hasKeptText() {
+    return this.paragraphs.some((p) => p.text && !this.isIgnored(p));
   },
 
-  newParagraph(start) {
+  viewOf(paragraph) {
+    return paragraph.turn ? voices.view(paragraph.turn) : null;
+  },
+
+  isIgnored(paragraph) {
+    return this.viewOf(paragraph)?.status === 'ignored';
+  },
+
+  // Pick the paragraph for the utterance that began at `start` (seconds). `turn`
+  // is whose words they are; a preview doesn't know yet and passes undefined.
+  place(start, turn) {
+    const current = this.paragraphs.at(-1);
+    if (turn !== undefined) {
+      // A paragraph that only holds the preview takes the words' turn.
+      if (current && !current.text) {
+        this.placedStart = start;
+        if (current.turn !== turn) {
+          current.turn = turn;
+          this.renderParagraph(current);
+        }
+        return;
+      }
+      // Another voice starts its own paragraph.
+      if (current && current.turn !== turn) {
+        this.placedStart = start;
+        this.newParagraph(start, turn);
+        return;
+      }
+    }
+    if (this.placedStart === start) return;
+    this.placedStart = start;
+    const longEnough = current && current.text.length >= PARAGRAPH_CHARS && /[.?!]["')]?$/.test(current.text);
+    // New words would be invisible inside folded-away side talk.
+    const folded = current && this.isIgnored(current);
+    if (!current || folded || start - this.lastEnd >= NEW_PARAGRAPH_GAP || longEnough) {
+      this.newParagraph(start, turn ?? null);
+    }
+  },
+
+  newParagraph(start, turn) {
     if (!this.paragraphs.length) {
       this.startedAt = new Date();
       this.source = mode === 'file' ? fileName : '';
@@ -406,13 +592,69 @@ const transcript = {
     const time = document.createElement('span');
     time.className = 'para-time';
     time.textContent = formatTime(start);
+    const body = document.createElement('div');
+    body.className = 'para-body';
+
+    // Shown only for voices other than the instructor's.
+    const voice = { el: document.createElement('div') };
+    voice.el.className = 'para-voice';
+    voice.el.hidden = true;
+    for (const [key, tag, className] of [
+      ['name', 'span', 'voice-name'],
+      ['note', 'span', 'voice-note'],
+      ['show', 'button', 'voice-btn voice-show'],
+      ['action', 'button', 'voice-btn voice-action'],
+    ]) {
+      voice[key] = document.createElement(tag);
+      voice[key].className = className;
+      voice.el.append(voice[key]);
+    }
+
     const textEl = document.createElement('p');
     textEl.className = 'para-text';
-    row.append(time, textEl);
+    body.append(voice.el, textEl);
+    row.append(time, body);
     doc.append(row);
     this.previewEl.className = 'partial';
     textEl.append(this.previewEl);
-    this.paragraphs.push({ textEl, text: '', time: time.textContent });
+    const paragraph = { row, textEl, voice, text: '', time: time.textContent, turn };
+    this.paragraphs.push(paragraph);
+    this.renderParagraph(paragraph);
+  },
+
+  renderParagraph(paragraph) {
+    const view = this.viewOf(paragraph);
+    const role = view?.role ?? 'unknown';
+    const status = view?.status ?? 'kept';
+    const { row, voice } = paragraph;
+    row.dataset.role = role;
+    row.dataset.status = status;
+    if (status !== 'ignored') row.classList.remove('open');
+    voice.el.hidden = role !== 'other';
+    if (role !== 'other') return;
+    voice.name.textContent = view.label;
+    voice.note.textContent = VOICE_NOTES[`${status} ${view.reason}`] ?? '';
+    voice.show.hidden = status !== 'ignored';
+    const open = row.classList.contains('open');
+    voice.show.textContent = open ? 'Hide' : 'Show';
+    voice.show.setAttribute('aria-expanded', String(open));
+    voice.show.setAttribute('aria-label', `${open ? 'Hide' : 'Show'} what ${view.label} said`);
+    const keep = status === 'ignored';
+    voice.action.textContent = keep ? 'Keep' : 'Leave out';
+    voice.action.title = keep
+      ? 'Put these words back in the transcript'
+      : 'Leave these words out of the transcript, and out of copied and saved text';
+    voice.action.setAttribute('aria-label', `${keep ? 'Keep' : 'Leave out'} what ${view.label} said`);
+  },
+
+  // Redraws the paragraphs of turns whose speaker or status changed.
+  renderTurns(turns) {
+    if (!turns.length) return;
+    const changed = new Set(turns);
+    this.withScroll(() => {
+      for (const paragraph of this.paragraphs) if (changed.has(paragraph.turn)) this.renderParagraph(paragraph);
+    });
+    renderToolbar();
   },
 
   withScroll(update) {
@@ -434,7 +676,7 @@ const transcript = {
   dropEmptyParagraph() {
     const current = this.paragraphs.at(-1);
     if (!current || current.text) return;
-    current.textEl.parentElement.remove();
+    current.row.remove();
     this.paragraphs.pop();
     this.placedStart = null; // the next utterance picks its paragraph again
     const previous = this.paragraphs.at(-1);
@@ -446,9 +688,13 @@ const transcript = {
     }
   },
 
-  commit(text, start, end) {
+  // `voice` is the voice print ({ embedding, seconds }) or null.
+  commit(text, start, end, voice) {
+    const { turn, changed } = voices.add({ text, start, end, embedding: voice?.embedding, seconds: voice?.seconds });
     this.withScroll(() => {
-      this.place(start);
+      // Statuses first: a turn that was folded away may be open again.
+      this.renderTurns(changed);
+      this.place(start, turn);
       const current = this.paragraphs.at(-1);
       const span = document.createElement('span');
       span.textContent = current.text ? ` ${text}` : text;
@@ -462,16 +708,38 @@ const transcript = {
     renderToolbar();
   },
 
+  // Input stopped: questions nobody answered are decided now.
+  finishVoices() {
+    this.renderTurns(voices.finish());
+  },
+
+  // The user overrides the filter for one paragraph's turn.
+  toggleKept(paragraph) {
+    const view = this.viewOf(paragraph);
+    if (!view || view.role !== 'other') return;
+    const status = view.status === 'ignored' ? 'kept' : 'ignored';
+    this.renderTurns(voices.override(paragraph.turn.id, status));
+    announce(status === 'kept' ? `${view.label} kept` : `${view.label} left out`);
+  },
+
+  toggleOpen(paragraph) {
+    paragraph.row.classList.toggle('open');
+    this.renderParagraph(paragraph);
+  },
+
   // Everything clear() throws away, so Undo can put it back.
   snapshot() {
     const { paragraphs, placedStart, lastEnd, startedAt, source } = this;
-    return { rows: [...doc.querySelectorAll('.para')], paragraphs, placedStart, lastEnd, startedAt, source };
+    return { rows: [...doc.querySelectorAll('.para')], paragraphs, placedStart, lastEnd, startedAt, source, voices };
   },
 
-  restore({ rows, ...state }) {
+  restore({ rows, voices: savedVoices, ...state }) {
     for (const row of doc.querySelectorAll('.para')) row.remove();
     doc.append(...rows);
     Object.assign(this, state);
+    voices = savedVoices;
+    voices.enabled = prefs.filterVoices !== false;
+    this.renderTurns(voices.changes());
     // The preview span stays inside the newest paragraph; make sure it's back there.
     if (this.paragraphs.length) this.paragraphs.at(-1).textEl.append(this.previewEl);
     $('empty').hidden = this.paragraphs.length > 0;
@@ -487,13 +755,21 @@ const transcript = {
     this.startedAt = null;
     this.source = '';
     this.previewEl.textContent = '';
+    voices = newVoiceFilter();
     $('empty').hidden = false;
     renderToolbar();
     renderEmpty();
   },
 
+  // Side talk is left out; other kept voices are named.
   plainText() {
-    return this.paragraphs.filter((p) => p.text).map((p) => `[${p.time}] ${p.text}`).join('\n\n');
+    return this.paragraphs
+      .filter((p) => p.text && !this.isIgnored(p))
+      .map((p) => {
+        const view = this.viewOf(p);
+        return `[${p.time}] ${view?.role === 'other' ? `${view.label}: ` : ''}${p.text}`;
+      })
+      .join('\n\n');
   },
 
   // A file name for Save: the recording's name, or the date and time the lecture began.
@@ -515,9 +791,19 @@ const transcript = {
   },
 
   idle() {
+    this.finishVoices();
     refreshControls();
   },
 };
+
+// The keep / leave out / show buttons on other voices' paragraphs.
+doc.addEventListener('click', (event) => {
+  const button = event.target.closest('.voice-btn');
+  const paragraph = button && transcript.paragraphs.find((p) => p.row.contains(button));
+  if (!paragraph) return;
+  if (button.classList.contains('voice-show')) transcript.toggleOpen(paragraph);
+  else transcript.toggleKept(paragraph);
+});
 
 // ---------------------------------------------------------------------------
 // Controls.
@@ -530,7 +816,7 @@ let fileName = '';
 let level = 0;
 let startupFile = null;
 let lastPass = null; // { ms, seconds } of the latest Whisper pass
-let prefs = { theme: 'system', showStats: false, micId: '' };
+let prefs = { theme: 'system', showStats: false, micId: '', filterVoices: true };
 
 const transcriber = new Transcriber(transcript);
 const audio = new AudioInput((frame) => {
@@ -618,8 +904,8 @@ function renderDockStatus() {
 function renderToolbar() {
   const hasText = transcript.hasText;
   const busy = mode !== 'idle' || transcriber.busy;
-  copyBtn.disabled = !hasText;
-  saveBtn.disabled = !hasText;
+  copyBtn.disabled = !transcript.hasKeptText;
+  saveBtn.disabled = !transcript.hasKeptText;
   clearBtn.disabled = !hasText || busy;
   clearBtn.title = hasText && busy ? 'Stop transcribing to clear' : 'Clear transcript';
 }
@@ -647,7 +933,22 @@ function renderEmpty() {
   $('empty-text').textContent = text;
 }
 
+const voicesReady = () => status.voice?.state === 'ready';
+
+// The Voices section in Settings: whether voice prints are available.
+function renderVoices() {
+  const voice = status.voice;
+  let line = '';
+  if (!voice || voice.state === 'starting') line = 'Loading the voice model…';
+  else if (voice.state === 'ready') line = `Telling voices apart with ${voice.model}.`;
+  else if (voice.state === 'missing') line = 'The voice model isn’t installed, so every voice is kept. Run npm run setup to download it (40 MB).';
+  else line = `${voice.message} Every voice is kept.`;
+  $('voices-status').textContent = line;
+  $('voices-status').dataset.kind = voice?.state === 'ready' || voice?.state === 'starting' ? '' : 'warn';
+}
+
 function renderStats() {
+  renderVoices();
   const stats = $('stats');
   stats.hidden = !prefs.showStats;
   $('about-model').textContent = status.model || 'Unknown';
@@ -1305,6 +1606,8 @@ let themeFadeTimer = null;
 function renderPrefs() {
   for (const input of themeInputs) input.checked = input.value === prefs.theme;
   $('stats-toggle').checked = prefs.showStats;
+  $('voices-toggle').checked = prefs.filterVoices !== false;
+  if (voices.enabled !== (prefs.filterVoices !== false)) transcript.renderTurns(voices.setEnabled(prefs.filterVoices !== false));
   renderStats();
 }
 
@@ -1329,6 +1632,7 @@ for (const input of themeInputs) {
   });
 }
 $('stats-toggle').addEventListener('change', (event) => setPrefs({ showStats: event.target.checked }));
+$('voices-toggle').addEventListener('change', (event) => setPrefs({ filterVoices: event.target.checked }));
 
 // ---------------------------------------------------------------------------
 // Live readouts: level bars, timer, file progress and lag, a few times a second.
@@ -1365,6 +1669,7 @@ setInterval(() => {
 
 window.tnt.onStatus(applyStatus);
 window.tnt.onUpdateStatus(applyUpdateStatus);
+voices = newVoiceFilter();
 (async () => {
   try {
     prefs = await window.tnt.getPrefs();

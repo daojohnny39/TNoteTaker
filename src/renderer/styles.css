@@ -314,6 +314,51 @@ button { font: inherit; color: inherit; }
 .para-text .fresh { animation: settle 600ms var(--ease-out); }
 .partial { color: var(--partial); }
 
+/* Voices other than the instructor's: a name line, and an indent so the lecture
+   reads as the main thread. Side talk folds down to its name line. */
+.para-voice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 10px;
+  min-height: 29px;
+  padding-top: 5px;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+.para-voice[hidden] { display: none; }
+.voice-name {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--sunken);
+  color: var(--text);
+  font-weight: 600;
+}
+.voice-note { color: var(--muted); }
+.voice-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, currentColor 40%, transparent);
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.voice-btn:hover { color: var(--text); text-decoration-color: currentColor; }
+.voice-btn[hidden] { display: none; }
+.para[data-role="other"] .para-text {
+  padding-left: 12px;
+  border-left: 2px solid var(--line-strong);
+}
+.para[data-role="other"][data-status="pending"] .para-text { color: var(--muted); }
+.para[data-status="ignored"] { margin-bottom: 10px; }
+.para[data-status="ignored"] .para-time,
+.para[data-status="ignored"] .voice-name { opacity: 0.75; }
+.para[data-status="ignored"]:not(.open) .para-text { display: none; }
+.para[data-status="ignored"] .para-text { color: var(--muted); font-size: 15px; }
+
 /* A caret at the end of the newest text while transcribing. */
 body:not([data-mode="idle"]) .partial::after {
   content: "";
@@ -617,6 +662,7 @@ label.row { cursor: pointer; }
 .label { display: block; font-weight: 550; }
 .help { display: block; margin: 2px 0 0; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
 p.help:empty { display: none; }
+.voices-status[data-kind="warn"] { color: var(--warn-text); }
 .group > .help { margin-top: 8px; }
 .group h4 + .help { margin: 0 0 12px; }
 

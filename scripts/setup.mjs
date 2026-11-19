@@ -1,4 +1,5 @@
-// Downloads whisper-server (whisper.cpp) into bin/ and the Whisper model into models/.
+// Downloads whisper-server (whisper.cpp) into bin/, and the Whisper model and the
+// voice model (which tells speakers apart) into models/.
 //
 //   npm run setup              picks the NVIDIA GPU build if an NVIDIA card is found, else CPU
 //   npm run setup -- --cpu     force the CPU build (~9 MB, runs on any x64 Windows PC)
@@ -39,9 +40,18 @@ const MODEL = {
   sha256: '394221709cd5ad1f40c46e6031ca61bce88931e6e088c188294c6d5a55ffa7e2',
 };
 
+// NVIDIA's TitaNet small speaker model (CC BY 4.0), converted to ONNX by sherpa-onnx.
+// The release tag's spelling is theirs.
+const VOICE_MODEL = {
+  file: 'nemo_en_titanet_small.onnx',
+  url: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/nemo_en_titanet_small.onnx',
+  sha256: 'ad4a1802485d8b34c722d2a9d04249662f2ece5d28a7a039063ca22f515a789e',
+};
+
 async function main() {
   await setupServer(pickBuild());
-  await setupModel();
+  await setupModel(MODEL);
+  await setupModel(VOICE_MODEL);
   console.log('\nDone. Start the app with: npm start');
   if (process.platform === 'darwin') console.log('Or install it as a Mac app with: npm run mac-app');
 }
@@ -103,15 +113,15 @@ async function writeManifest(server, build) {
   await writeFile(path.join(BIN_DIR, 'whisper.json'), JSON.stringify({ server, build }, null, 2));
 }
 
-async function setupModel() {
-  const dest = path.join(MODELS_DIR, MODEL.file);
+async function setupModel({ file, url, sha256 }) {
+  const dest = path.join(MODELS_DIR, file);
   if (existsSync(dest)) {
-    console.log(`Model already downloaded: models/${MODEL.file}`);
+    console.log(`Model already downloaded: models/${file}`);
     return;
   }
   await mkdir(MODELS_DIR, { recursive: true });
-  await download(MODEL.url, dest, MODEL.sha256);
-  console.log(`Model: models/${MODEL.file}`);
+  await download(url, dest, sha256);
+  console.log(`Model: models/${file}`);
 }
 
 async function download(url, dest, sha256) {

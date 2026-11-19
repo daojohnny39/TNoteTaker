@@ -2,6 +2,8 @@
 
 Live lecture transcription on your own machine. Whisper `large-v3-turbo` (quantized q5_0) runs locally through [whisper.cpp](https://github.com/ggml-org/whisper.cpp), and the transcript appears in an Electron window as you talk. Grey text is a preview that gets corrected; it turns solid once the speaker pauses.
 
+It also tells voices apart. It keeps the instructor and questions about the lecture, and folds away side talk such as students chatting or a phone call.
+
 Notes, diagrams and formats aren't built yet. This only covers the speech-to-text step.
 
 ## Run it (Windows)
@@ -12,7 +14,7 @@ npm run setup
 npm start
 ```
 
-`npm run setup` downloads whisper.cpp v1.9.5 into `bin/` and the model (574 MB) into `models/`, and checks both checksums. It uses the NVIDIA GPU build if it finds an NVIDIA card, otherwise the CPU build. Force one with `npm run setup -- --cpu` or `npm run setup -- --cuda`.
+`npm run setup` downloads whisper.cpp v1.9.5 into `bin/`, and the Whisper model (574 MB) and the voice model (40 MB) into `models/`, and checks their checksums. It uses the NVIDIA GPU build if it finds an NVIDIA card, otherwise the CPU build. Force one with `npm run setup -- --cpu` or `npm run setup -- --cuda`.
 
 Run `npm start` from your own terminal. If Windows blocks the mic, check Settings → Privacy & security → Microphone → "Let desktop apps access your microphone".
 
@@ -39,7 +41,7 @@ npm run setup
 npm run mac-app
 ```
 
-`npm run setup` downloads the model and records where Homebrew put `whisper-server`. `npm run mac-app` installs **TNoteTaker** in Applications, so you can open it from the Dock, Spotlight or Launchpad. `npm start` works too.
+`npm run setup` downloads the models and records where Homebrew put `whisper-server`. `npm run mac-app` installs **TNoteTaker** in Applications, so you can open it from the Dock, Spotlight or Launchpad. `npm start` works too.
 
 - **It runs the code in the clone.** The app is a renamed copy of Electron that loads the code from the folder you ran `npm run mac-app` in. Updates land there, so the app never needs rebuilding for code changes. Don't move or delete that folder.
 - **Electron upgrades rebuild it.** If an update changes the Electron version, the app rebuilds itself on the next launch and starts again.
@@ -48,13 +50,19 @@ npm run mac-app
 - **Speed:** on Apple Silicon whisper.cpp uses the GPU (Metal). A 13 s clip took ~1.1 s per pass on an Apple Silicon MacBook.
 - **Signing:** the app is signed only for this Mac (ad hoc, not notarized), which is fine for a copy you build yourself.
 
-Linux: `npm run setup` fetches only the model. Build whisper.cpp yourself and put `whisper-server` on PATH.
+Linux: `npm run setup` fetches only the models. Build whisper.cpp yourself and put `whisper-server` on PATH.
 
 ## Using it
 
 - **Microphone:** press **Record** at the bottom of the window, and **Stop** when the lecture ends. Pick another input in Settings → Microphone; the app remembers it.
 - **Recording:** click the file button next to **Record**, or drop an audio or video file on the window. It plays and transcribes in real time, the same as a live lecture.
 - **Following along:** new text keeps the view at the bottom. If you scroll up while it's transcribing, **Back to live** jumps back down.
+- **Other voices:** the voice that talks the most is taken as the instructor (after about 20 s of speech). Until then everything shows as normal text. Other voices get a name tag (Voice 2, Voice 3 and so on) and an indent.
+  - **Kept:** a question or remark that uses the lecture's terms ("Does glycolysis need oxygen?"), or a question the instructor answers right away ("Will this be on the exam?" "Yes, …").
+  - **Left out:** anything else, such as students chatting or a phone call. It folds down to its name tag; **Show** opens it. Grey text with "Checking…" is waiting to see if the instructor answers.
+  - **Your call wins:** **Keep** or **Leave out** on any tag overrides the filter. Settings → Voices turns the filter off; voices are still tagged, but nothing is left out.
+  - **Copy and save** leave out folded side talk and name the other kept voices (`Voice 4: …`).
+  - **Limits:** when two people talk at once, or a similar voice cuts in without a pause, the words go to whoever is louder or talked first.
 - **Keeping the text:** the buttons in the top-right corner copy the transcript, save it as a text file, or clear it. Clearing can be undone for a few seconds, until you record again.
 - **Settings:** the gear in the top-right corner, or Cmd/Ctrl+,. It has the theme (System, Light or Dark), performance stats (pass speed and text lag), the microphone, updates and the speech engine details. Settings are saved in `preferences.json` in the app's user-data folder, not in the clone.
 - **From the command line:** `npm start -- --file lecture.mp3 --mute` transcribes a file at startup. `--mute` skips playback through the speakers.
@@ -95,6 +103,9 @@ While a copy follows a test branch, a yellow badge with the branch name sits nex
   - After 0.7 s of quiet, or 15 s of continuous talk, it makes a final pass, commits the text and drops that audio.
   - The last ~200 characters of committed text go to Whisper as a prompt, which keeps spelling and style consistent.
 - Silence never reaches Whisper, because Whisper tends to invent text when given silence.
+- Voices: `src/voice-worker.js` runs in its own utility process and turns speech into voice prints (speaker embeddings) with NVIDIA's TitaNet small model through [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx). `app.js` takes a print of every finished utterance, and also every 0.5 s while someone talks: when the last 2 s sound unlike the 3 s before them twice in a row, a new voice came in without a pause, and the utterance is cut where the voice changed. `src/renderer/voices.js` groups prints into voices, picks the instructor, and decides what's kept (no DOM, so `npm test` covers it).
+  - **Windows quirk:** Windows 11 ships an older `onnxruntime.dll` in System32 that Windows loads instead of the one sherpa-onnx brings, and the mismatch ends the process. The worker loads the right one by full path first, through [koffi](https://koffi.dev).
+  - **Without the voice model** (or if it fails), every voice is kept, as before. Settings → Voices says why.
 - `src/updater.js` handles updates and branch switches: `git fetch`, then `git merge --ff-only origin/<branch>` (or `git checkout -B <branch> origin/<branch>` for a switch), then `npm install --no-save` when the packages changed.
 
 ## Measured speed (Nov 18, 2026, 72 s test lecture)

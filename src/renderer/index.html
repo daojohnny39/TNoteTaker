@@ -7,6 +7,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>TNoteTaker</title>
   <link rel="stylesheet" href="styles.css">
+  <script src="voices.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body data-mode="idle">
@@ -160,6 +161,21 @@
           <option value="">Default microphone</option>
         </select>
         <p class="help">Changing it while recording switches over right away.</p>
+      </section>
+
+      <section class="group" aria-labelledby="voices-heading">
+        <h3 id="voices-heading">Voices</h3>
+        <label class="row">
+          <span>
+            <span class="label">Leave out side talk</span>
+            <span class="help">
+              Keeps the instructor and questions about the lecture. Other voices are folded away and left out of copied
+              and saved text. Each one has a button to change that.
+            </span>
+          </span>
+          <input type="checkbox" id="voices-toggle" class="switch" role="switch">
+        </label>
+        <p class="help voices-status" id="voices-status"></p>
       </section>
 
       <section class="group" id="updates-group" aria-labelledby="updates-heading">

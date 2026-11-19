@@ -1,9 +1,10 @@
 'use strict';
 
 // Electron main process: runs whisper-server (whisper.cpp) in the background and
-// forwards audio chunks from the window to it.
+// forwards audio chunks from the window to it. A second background process
+// (voice-worker.js) makes voice prints, so the window can tell speakers apart.
 
-const { app, BrowserWindow, dialog, ipcMain, nativeTheme, session, systemPreferences } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, nativeTheme, session, systemPreferences, utilityProcess } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const net = require('node:net');
@@ -17,6 +18,9 @@ const MODEL_LABEL = 'large-v3-turbo (q5_0)';
 const LANGUAGE = 'en';
 const SAMPLE_RATE = 16000;
 const MAX_CHUNK_SECONDS = 60;
+const VOICE_MODEL_FILE = 'nemo_en_titanet_small.onnx';
+const VOICE_MODEL_LABEL = 'TitaNet small';
+const VOICE_PRINT_TIMEOUT = 10_000;
 // whisper.cpp runs best on physical cores; most CPUs expose 2 threads per core.
 const THREADS = Math.max(1, Math.min(8, Math.floor(os.availableParallelism() / 2)));
 const UPDATE_CHECK_EVERY = 60_000;
@@ -39,6 +43,7 @@ const switched = process.argv.includes('--switched');
 
 let win = null;
 let server = null; // { proc, port }
+let voiceWorker = null; // { proc, pending: Map<id, { resolve, reject, timer }>, nextId }
 let prefs = null; // loaded once the app is ready
 let status = {
   state: 'starting',
@@ -46,6 +51,8 @@ let status = {
   model: MODEL_LABEL,
   backend: null,
   threads: THREADS,
+  // Voice prints: 'starting', 'ready', 'missing' (model not downloaded) or 'error'.
+  voice: { state: 'starting', model: VOICE_MODEL_LABEL, message: 'Loading the voice model…' },
 };
 
 function argValue(flag) {
@@ -104,11 +111,12 @@ function cleanPrefs(input) {
   if (THEMES.includes(input.theme)) out.theme = input.theme;
   if (typeof input.showStats === 'boolean') out.showStats = input.showStats;
   if (typeof input.micId === 'string' && input.micId.length <= 512) out.micId = input.micId;
+  if (typeof input.filterVoices === 'boolean') out.filterVoices = input.filterVoices;
   return out;
 }
 
 function loadPrefs() {
-  const defaults = { theme: 'system', showStats: false, micId: '' };
+  const defaults = { theme: 'system', showStats: false, micId: '', filterVoices: true };
   try {
     return { ...defaults, ...cleanPrefs(JSON.parse(fs.readFileSync(prefsFile(), 'utf8'))) };
   } catch {
@@ -308,6 +316,77 @@ async function transcribe({ pcm, prompt, final }) {
   return { text: JSON.parse(body).text ?? '', ms: Math.round(performance.now() - started) };
 }
 
+function setVoice(patch) {
+  setStatus({ voice: { ...status.voice, ...patch } });
+}
+
+// Voice prints come from a utility process, so a crash in its native code (ONNX
+// Runtime) can't take the app down. Without it, the window keeps every voice.
+function startVoiceWorker() {
+  const modelPath = path.join(ROOT, 'models', VOICE_MODEL_FILE);
+  if (!fs.existsSync(modelPath)) {
+    setVoice({ state: 'missing', message: `Voice model missing (models/${VOICE_MODEL_FILE}). Run \`npm run setup\`.` });
+    return;
+  }
+  const proc = utilityProcess.fork(path.join(__dirname, 'voice-worker.js'), [modelPath], {
+    serviceName: 'TNoteTaker voices',
+    stdio: 'pipe',
+  });
+  const worker = { proc, pending: new Map(), nextId: 1 };
+  voiceWorker = worker;
+
+  let log = '';
+  const collect = (chunk) => {
+    log = (log + chunk.toString()).slice(-5_000);
+  };
+  proc.stdout?.on('data', collect);
+  proc.stderr?.on('data', collect);
+
+  proc.on('message', (message) => {
+    if (message?.type === 'ready') {
+      setVoice({ state: 'ready', message: 'Ready' });
+    } else if (message?.type === 'error') {
+      setVoice({ state: 'error', message: `The voice model didn't load: ${message.message}` });
+    } else if (worker.pending.has(message?.id)) {
+      const request = worker.pending.get(message.id);
+      worker.pending.delete(message.id);
+      clearTimeout(request.timer);
+      if (message.error) request.reject(new Error(message.error));
+      else request.resolve(message.embedding);
+    }
+  });
+  proc.on('exit', (code) => {
+    for (const request of worker.pending.values()) {
+      clearTimeout(request.timer);
+      request.reject(new Error('The voice model stopped.'));
+    }
+    worker.pending.clear();
+    if (voiceWorker !== worker) return;
+    voiceWorker = null;
+    if (log.trim()) console.error(log.slice(-2000));
+    if (status.voice.state !== 'error') setVoice({ state: 'error', message: `The voice model stopped (exit code ${code}).` });
+  });
+}
+
+// A voice print (speaker embedding) for a stretch of speech, or null while the
+// voice model isn't running.
+function voicePrint(pcm) {
+  if (!(pcm instanceof Int16Array) || pcm.length === 0 || pcm.length > SAMPLE_RATE * MAX_CHUNK_SECONDS) {
+    throw new Error('Invalid audio chunk.');
+  }
+  const worker = voiceWorker;
+  if (!worker || status.voice.state !== 'ready') return null;
+  const id = worker.nextId++;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      worker.pending.delete(id);
+      reject(new Error('The voice model took too long.'));
+    }, VOICE_PRINT_TIMEOUT);
+    worker.pending.set(id, { resolve, reject, timer });
+    worker.proc.postMessage({ id, pcm });
+  });
+}
+
 async function readStartupFile() {
   if (!startupFile) return null;
   const filePath = path.resolve(startupFile);
@@ -359,6 +438,7 @@ app.whenReady().then(() => {
 
   ipcMain.handle('whisper:status', () => status);
   ipcMain.handle('whisper:transcribe', (_event, request) => transcribe(request));
+  ipcMain.handle('voice:print', (_event, pcm) => voicePrint(pcm));
   ipcMain.handle('app:startup-file', () => readStartupFile());
   ipcMain.handle('update:status', () => updater.status());
   ipcMain.handle('update:check', () => checkForUpdates());
@@ -373,6 +453,11 @@ app.whenReady().then(() => {
   applyTheme();
   createWindow();
   startServer().catch((err) => setStatus({ state: 'error', message: err.message }));
+  try {
+    startVoiceWorker();
+  } catch (err) {
+    setVoice({ state: 'error', message: `The voice model didn't start: ${err.message}` });
+  }
   checkForUpdates();
   setInterval(checkForUpdates, UPDATE_CHECK_EVERY);
 });
@@ -382,6 +467,11 @@ app.on('will-quit', () => {
   if (server) {
     const { proc } = server;
     server = null;
+    proc.kill();
+  }
+  if (voiceWorker) {
+    const { proc } = voiceWorker;
+    voiceWorker = null;
     proc.kill();
   }
 });

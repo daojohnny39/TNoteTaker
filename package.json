@@ -7,9 +7,14 @@
   "scripts": {
     "setup": "node scripts/setup.mjs",
     "start": "electron .",
+    "test": "node --test test/*.test.js",
     "mac-app": "node scripts/mac-app.mjs"
   },
   "devDependencies": {
     "electron": "^45.3.4"
+  },
+  "dependencies": {
+    "koffi": "3.3.6",
+    "sherpa-onnx-node": "2.0.1"
   }
 }
