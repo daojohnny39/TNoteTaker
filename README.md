@@ -22,13 +22,14 @@ Run `npm start` from your own terminal. If Windows blocks the mic, check Setting
 
 `scripts/Setup-TNoteTaker.cmd` sets up a Windows PC from nothing. The repo is private, so send them the file directly (Gmail blocks `.cmd` attachments; use Discord, Drive or a USB stick). They double-click it, pick a folder, and sign in to GitHub. It does the rest:
 
-- **Installs what's missing:** Git and Node.js LTS (for their account only, no admin), and the Visual C++ runtime whisper.cpp needs (one Windows prompt to click Yes).
+- **Uses what's already installed:** Git (found on PATH, in the registry, or from Scoop; it needs Git Credential Manager), Node.js 22.12+ (on PATH, the official installer, nvm-windows, Volta or Scoop) and the Visual C++ runtime whisper.cpp needs. It adds a found tool to PATH if the app wouldn't see it.
+- **Installs only what's missing:** Git and Node.js LTS for their account (no admin), and the Visual C++ runtime (one Windows prompt to click Yes). A too-old Node.js is upgraded with whatever installed it instead of installed twice; upgrading an all-users install asks Windows for permission.
 - **GitHub:** signs in through Git Credential Manager and accepts the invite to the repo. If they haven't been invited yet, it shows their GitHub username and waits while you add them under the repo's Settings → Collaborators.
 - **Git name and email:** sets them if missing, using GitHub's private no-reply address.
 - **Their branch:** clones the repo, creates `<github-username>-changes` from `main`, pushes it, and checks it out, so their app follows that branch.
 - **The app:** runs `npm install` and `npm run setup`, adds TNoteTaker to the Start menu and desktop (it runs the clone's code, like `npm start`), and opens it.
 
-Running it again is safe: it skips finished steps and continues from where it stopped. Don't run it as administrator. If Windows says "Windows protected your PC", click **More info → Run anyway**.
+Running it again is safe. It offers the copy it set up before, reuses its downloads (or copies the model and whisper.cpp build into a new folder), keeps installers from a run that stopped part-way, and continues from there. It stops instead of switching branches over uncommitted changes, and only warns (never pushes) when their branch has commits that aren't on GitHub. Don't run it as administrator. If Windows says "Windows protected your PC", click **More info → Run anyway**.
 
 ## Run it (macOS)
 
