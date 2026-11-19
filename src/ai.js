@@ -13,7 +13,7 @@
 // Each program gets its own folder in the app's data folder, apart from any copy the
 // student installed, so their settings, hooks and instruction files stay out of notes.
 
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -56,10 +56,24 @@ const CODEX_TARGETS = {
 
 const packageDir = (name) => path.dirname(require.resolve(`${name}/package.json`));
 
+// True for an Intel (x64) copy of the app running under Rosetta 2 on Apple silicon.
+let rosetta = null;
+function underRosetta() {
+  if (rosetta === null) {
+    rosetta =
+      process.platform === 'darwin' &&
+      process.arch === 'x64' &&
+      spawnSync('sysctl', ['-n', 'sysctl.proc_translated'], { encoding: 'utf8' }).stdout?.trim() === '1';
+  }
+  return rosetta;
+}
+
 // The native binary from @anthropic-ai/claude-code's platform package, or the copy its
-// install script puts at bin/claude.exe (that name on every OS).
+// install script puts at bin/claude.exe (that name on every OS). Under Rosetta it has to
+// be the arm64 build, as Claude Code's install script picks: the x64 build needs AVX,
+// which Rosetta doesn't emulate.
 function findClaude() {
-  const platform = `${process.platform}-${process.arch}`;
+  const platform = underRosetta() ? 'darwin-arm64' : `${process.platform}-${process.arch}`;
   const exe = process.platform === 'win32' ? 'claude.exe' : 'claude';
   const keys = process.platform === 'linux' ? [platform, `${platform}-musl`] : [platform];
   for (const key of keys) {
@@ -78,6 +92,14 @@ function findClaude() {
     // Not installed.
   }
   return null;
+}
+
+// Why a provider's program wasn't found.
+function missingMessage(id) {
+  if (id === 'claude' && underRosetta()) {
+    return 'Claude needs the Apple silicon build of this app, and this copy runs under Rosetta. Install Node.js for Apple silicon, delete node_modules, then run npm install.';
+  }
+  return `${PROVIDERS[id].name} support isn't installed. Run npm install.`;
 }
 
 function findCodex() {
@@ -372,7 +394,7 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) 
     const program = check(id);
     if (stopped || ['signing-in', 'signing-out'].includes(accounts[id].state)) return snapshot();
     if (!program.bin) {
-      set(id, { state: 'missing', message: `${PROVIDERS[id].name} support isn't installed. Run npm install.` });
+      set(id, { state: 'missing', message: missingMessage(id) });
       return snapshot();
     }
     const epoch = ++epochs[id];
@@ -508,7 +530,7 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) 
   // Notes will be written through this.
   async function complete(id, { system, prompt, timeout = COMPLETE_TIMEOUT }) {
     const program = check(id);
-    if (!program.bin) throw new Error(`${PROVIDERS[id].name} support isn't installed. Run npm install.`);
+    if (!program.bin) throw new Error(missingMessage(id));
     if (['signed-out', 'signing-in', 'signing-out'].includes(accounts[id].state)) throw new Error(`Sign in to ${PROVIDERS[id].name} first.`);
     if (typeof system !== 'string' || typeof prompt !== 'string' || !prompt) throw new Error('Nothing to send.');
     if (stopped) throw new Error('TNoteTaker is quitting.');

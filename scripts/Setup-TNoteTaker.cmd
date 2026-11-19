@@ -44,6 +44,7 @@ $StepCount = 9
 $script:StepNumber = 0
 $script:Warnings = @()
 $script:OtherClones = @()
+$script:BranchOnGitHub = $true
 $script:NodeRelease = $null
 $script:NodeSums = $null
 # Kept between runs: the folder the last run used, and downloads from a run that stopped.
@@ -912,6 +913,14 @@ function Set-Branch([string]$clone, [string]$login) {
   }
 
   if (-not (Test-GitRef $clone "refs/remotes/origin/$branch")) {
+    # Push it only while it holds nothing but main (new, or a run stopped before the
+    # push). Commits of their own stay on this PC until they push them.
+    $own = Get-ToolOutput $git @('-C', $clone, 'rev-list', '--count', 'origin/main..HEAD')
+    if ("$own" -ne '0') {
+      $script:BranchOnGitHub = $false
+      Warn "$branch isn't on GitHub, and it has commits that aren't on main. Run git push --set-upstream origin $branch when you're ready to share them. Until then the app can't update."
+      return $branch
+    }
     Invoke-Tool $git @('push', '--set-upstream', 'origin', $branch) 'git push' $clone
     Info "Pushed $branch to GitHub."
     return $branch
@@ -1039,7 +1048,11 @@ function Write-Summary([string]$clone, [string]$branch) {
   Write-Host 'All set.' -ForegroundColor Green
   Write-Host ''
   Write-Host "  Code:    $clone"
-  Write-Host "  Branch:  $branch (on GitHub, and the app follows it)"
+  if ($script:BranchOnGitHub) {
+    Write-Host "  Branch:  $branch (on GitHub, and the app follows it)"
+  } else {
+    Write-Host "  Branch:  $branch (not on GitHub yet; see below)"
+  }
   Write-Host '  Open TNoteTaker from the Start menu or the desktop.'
   Write-Host ''
   Write-Host '  To share a change:'
