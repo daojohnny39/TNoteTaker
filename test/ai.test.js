@@ -1,0 +1,170 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+const {
+  createAi,
+  findClaude,
+  findCodex,
+  findSignInUrl,
+  launch,
+  parseClaudeResult,
+  parseClaudeStatus,
+  parseCodexEvents,
+  parseCodexStatus,
+  programFor,
+} = require('../src/ai');
+
+test('finds the Claude Code and Codex programs that npm installed', () => {
+  for (const bin of [findClaude(), findCodex()]) {
+    assert.ok(bin, 'program not found');
+    assert.ok(fs.statSync(bin).size > 1024 * 1024, `${bin} is too small to be the program`);
+  }
+});
+
+test('reads Claude Code sign-in status', () => {
+  assert.deepEqual(parseClaudeStatus(JSON.stringify({ loggedIn: false, authMethod: 'none' })), { signedIn: false });
+  assert.deepEqual(
+    parseClaudeStatus(JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', email: 'a@b.edu', subscriptionType: 'pro' })),
+    { signedIn: true, account: 'a@b.edu', plan: 'Pro plan', via: '' },
+  );
+  assert.deepEqual(
+    parseClaudeStatus(JSON.stringify({ loggedIn: true, authMethod: 'api_key', apiKeySource: '/login managed key', email: 'a@b.edu' })),
+    { signedIn: true, account: 'a@b.edu', plan: 'Console account', via: '' },
+  );
+  const viaKey = parseClaudeStatus(JSON.stringify({ loggedIn: true, authMethod: 'api_key', apiKeySource: 'ANTHROPIC_API_KEY' }));
+  assert.equal(viaKey.signedIn, true);
+  assert.match(viaKey.via, /API key from your environment/);
+  assert.match(parseClaudeStatus(JSON.stringify({ loggedIn: true, authMethod: 'third_party' })).via, /cloud provider/);
+  assert.equal(parseClaudeStatus('Not JSON'), null);
+  assert.equal(parseClaudeStatus('null'), null);
+});
+
+test('signs in to Claude every way Claude Code offers, and to ChatGPT through Codex', () => {
+  const claude = programFor('claude', os.tmpdir());
+  assert.deepEqual(claude.signInMethods, ['plan', 'console', 'sso']);
+  assert.deepEqual(claude.signInMethods.map((m) => claude.signIn(m).at(-1)), ['--claudeai', '--console', '--sso']);
+  const codex = programFor('openai', os.tmpdir());
+  assert.deepEqual(codex.signIn('plan'), ['login']);
+  // The system prompt reaches Codex as a TOML string, so quotes and new lines survive.
+  const args = codex.complete('Say "hi"\nthen stop \\ now');
+  assert.ok(args.includes('developer_instructions="Say \\"hi\\"\\nthen stop \\\\ now"'), args.join(' '));
+  // An empty --tools gives Haiku no tools at all.
+  const claudeArgs = claude.complete('x');
+  assert.equal(claudeArgs[claudeArgs.indexOf('--tools') + 1], '');
+});
+
+test('reads Codex sign-in status', () => {
+  const warning = 'WARNING: proceeding, even though we could not create PATH aliases: …\n';
+  assert.deepEqual(parseCodexStatus(`${warning}Logged in using ChatGPT\n`), { signedIn: true, account: '', plan: '', via: '' });
+  assert.deepEqual(parseCodexStatus(`${warning}Not logged in\n`), { signedIn: false });
+  assert.equal(parseCodexStatus('Logged in using an API key - sk-proj-***ABCD').via, 'an API key');
+  assert.equal(parseCodexStatus('something else'), null);
+});
+
+test('finds the sign-in page in login output, and only on the expected sites', () => {
+  const claude =
+    'Opening browser to sign in…\nIf the browser didn\'t open, visit: https://claude.com/cai/oauth/authorize?code=true&client_id=x&state=y\nPaste code here if prompted > ';
+  assert.equal(findSignInUrl(claude), 'https://claude.com/cai/oauth/authorize?code=true&client_id=x&state=y');
+  const codex =
+    'Starting local login server on http://localhost:1455.\nIf your browser did not open, navigate to this URL to authenticate:\n\nhttps://auth.openai.com/oauth/authorize?response_type=code&client_id=app_x\n';
+  assert.equal(findSignInUrl(codex), 'https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_x');
+  assert.equal(findSignInUrl('visit https://claude.com.example.net/login or http://claude.ai/x'), null);
+  assert.equal(findSignInUrl('nothing yet'), null);
+});
+
+test('reads a Claude Code answer', () => {
+  const ok = JSON.stringify({
+    type: 'result',
+    subtype: 'success',
+    is_error: false,
+    result: ' Ready to take notes. ',
+    modelUsage: { 'claude-haiku-5-5': { outputTokens: 6 } },
+  });
+  assert.deepEqual(parseClaudeResult(`${ok}\n`), { text: 'Ready to take notes.', model: 'claude-haiku-5-5' });
+  const failed = JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: 'Not logged in · Please run /login' });
+  assert.throws(() => parseClaudeResult(failed), /Not logged in/);
+  assert.throws(() => parseClaudeResult('Error: something broke'), /something broke/);
+});
+
+test('reads a Codex answer from its events', () => {
+  const events = [
+    { type: 'thread.started', thread_id: 't' },
+    { type: 'turn.started' },
+    { type: 'item.completed', item: { id: 'item_0', type: 'agent_message', text: 'Ready to take notes.' } },
+    { type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 5 } },
+  ];
+  const stdout = events.map((e) => JSON.stringify(e)).join('\n');
+  assert.deepEqual(parseCodexEvents(stdout), { text: 'Ready to take notes.', model: '' });
+  const failed = [{ type: 'turn.started' }, { type: 'turn.failed', error: { message: 'The model `x` does not exist' } }];
+  assert.throws(() => parseCodexEvents(failed.map((e) => JSON.stringify(e)).join('\n')), /does not exist/);
+  assert.throws(() => parseCodexEvents(''), /no answer/);
+});
+
+test('a program counts as finished when it exits, even if something it started keeps its output open', async () => {
+  // Sign-in commands open a browser, which can get their output pipes and keep them open
+  // for as long as it runs. The helper here stands in for the browser for 4 s.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tnt-ai-'));
+  const program = { bin: process.execPath, home: path.join(dir, 'home'), workDir: path.join(dir, 'work'), env: {} };
+  const script = path.join(dir, 'opens-helper.js');
+  fs.writeFileSync(
+    script,
+    `const { spawn } = require('node:child_process');
+if (process.platform === 'win32') {
+  // How Windows programs open a browser: \`start\` passes the pipes on.
+  spawn('cmd.exe', ['/d', '/s', '/c', 'start "" /b "' + process.execPath + '" -e "setTimeout(Object, 4000)"'], {
+    stdio: 'inherit',
+    windowsVerbatimArguments: true,
+  });
+} else {
+  spawn(process.execPath, ['-e', 'setTimeout(Object, 4000)'], { stdio: 'inherit', detached: true }).unref();
+}
+console.log('started');
+`,
+  );
+  const started = Date.now();
+  const out = await launch(program, [script]).done;
+  assert.equal(out.code, 0);
+  assert.match(out.stdout, /started/);
+  assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms: waited for the helper instead of the program`);
+});
+
+test('a program that runs too long is stopped', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tnt-ai-'));
+  const program = { bin: process.execPath, home: path.join(dir, 'home'), workDir: path.join(dir, 'work'), env: {} };
+  await assert.rejects(launch(program, ['-e', 'setTimeout(() => {}, 10000)'], { timeout: 300 }).done, (err) => err.timedOut === true);
+});
+
+test('a test that is still running when the account changes is stopped, and its answer is dropped', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tnt-ai-'));
+  // Stand-in for Claude Code: always signed in, and slow to answer.
+  const standIn = {
+    bin: process.execPath,
+    home: path.join(dir, 'home'),
+    workDir: path.join(dir, 'work'),
+    env: {},
+    status: ['-e', 'console.log("in")'],
+    signIn: () => ['-e', 'setTimeout(Object, 60000)'],
+    signInMethods: ['plan'],
+    signOut: ['-e', ''],
+    complete: () => ['-e', 'setTimeout(() => console.log("old account"), 3000)'],
+    parseStatus: (out) => ({ signedIn: out.stdout.includes('in'), account: 'student@school.edu', plan: '', via: '' }),
+    parseResult: (out) => ({ text: out.stdout.trim(), model: '' }),
+  };
+  const ai = createAi({ dataDir: dir, openExternal: async () => {}, programs: { claude: standIn } });
+  await ai.refresh('claude');
+  assert.equal(ai.status().claude.state, 'signed-in');
+
+  const started = Date.now();
+  const testing = ai.test('claude');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(ai.status().claude.test.state, 'running');
+  await ai.signOut('claude');
+  await testing;
+  assert.equal(ai.status().claude.test.state, 'idle', 'the old answer landed on the new sign-in');
+  assert.ok(Date.now() - started < 2500, 'the old request kept running');
+  ai.stopAll();
+});

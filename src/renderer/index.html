@@ -197,6 +197,15 @@
         <p class="help voices-status" id="voices-status"></p>
       </section>
 
+      <section class="group" id="ai-group" aria-labelledby="ai-heading">
+        <h3 id="ai-heading">AI accounts</h3>
+        <p class="help intro">
+          Notes will be written by a fast model on your own Claude or ChatGPT plan. Sign in on Claude's or OpenAI's own
+          page; there's nothing else to install.
+        </p>
+        <div class="accounts" id="accounts"></div>
+      </section>
+
       <section class="group" id="updates-group" aria-labelledby="updates-heading">
         <h3 id="updates-heading">Updates</h3>
         <div class="row">
@@ -229,5 +238,33 @@
       </section>
     </div>
   </aside>
+
+  <!-- One card per AI account in Settings; app.js fills it in. -->
+  <template id="account-template">
+    <div class="account">
+      <div class="account-head">
+        <span class="account-info">
+          <span class="label account-name"></span>
+          <span class="help account-line"></span>
+        </span>
+        <span class="account-actions">
+          <button class="btn account-test" type="button">Test</button>
+          <button class="btn account-main" type="button"></button>
+        </span>
+      </div>
+      <p class="help account-other" hidden></p>
+      <p class="help account-page" hidden>
+        Didn't open? <button class="link-btn account-open" type="button">Open the sign-in page</button>
+      </p>
+      <form class="code-form" hidden>
+        <label class="help code-label">If the page shows a code, paste it here.</label>
+        <span class="code-row">
+          <input class="input code-input" type="text" autocomplete="off" spellcheck="false">
+          <button class="btn" type="submit">Submit</button>
+        </span>
+      </form>
+      <p class="help account-note" role="status"></p>
+    </div>
+  </template>
 </body>
 </html>

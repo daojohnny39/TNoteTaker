@@ -22,4 +22,13 @@ contextBridge.exposeInMainWorld('tnt', {
   writeRecording: (id, pcm) => ipcRenderer.invoke('recording:write', { id, pcm }),
   finishRecordingSave: (id) => ipcRenderer.invoke('recording:finish-save', id),
   abortRecordingSave: (id) => ipcRenderer.invoke('recording:abort-save', id),
+  getAiStatus: () => ipcRenderer.invoke('ai:status'),
+  onAiStatus: (callback) => ipcRenderer.on('ai:status', (_event, accounts) => callback(accounts)),
+  refreshAi: () => ipcRenderer.invoke('ai:refresh'),
+  signIn: (id, method) => ipcRenderer.invoke('ai:sign-in', id, method),
+  cancelSignIn: (id) => ipcRenderer.invoke('ai:cancel-sign-in', id),
+  openSignInPage: (id) => ipcRenderer.invoke('ai:open-sign-in-page', id),
+  submitSignInCode: (id, code) => ipcRenderer.invoke('ai:submit-code', id, code),
+  signOut: (id) => ipcRenderer.invoke('ai:sign-out', id),
+  testAi: (id) => ipcRenderer.invoke('ai:test', id),
 });

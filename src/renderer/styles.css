@@ -882,6 +882,45 @@ p.help:empty { display: none; }
 #branch-note { margin-top: 10px; }
 .actions { display: flex; gap: 8px; margin-top: 14px; }
 
+.group > .help.intro { margin: -4px 0 14px; }
+.accounts { display: grid; gap: 10px; }
+.account { padding: 12px 14px; border: 1px solid var(--line); border-radius: 10px; }
+.account-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.account-info { min-width: 0; }
+.account-line { overflow-wrap: anywhere; }
+.account-actions { display: flex; flex: none; gap: 6px; }
+.account-actions .btn { height: 30px; padding: 0 12px; }
+.account-page,
+.account-other { margin-top: 8px; }
+.account-note { margin-top: 8px; overflow-wrap: anywhere; }
+.account-note[data-kind="warn"] { color: var(--warn-text); }
+.account-note[data-kind="ok"] { color: var(--ok); }
+.link-btn {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+.code-form { margin-top: 10px; }
+.code-row { display: flex; gap: 8px; margin-top: 6px; }
+.input {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  background: var(--bg);
+  color: var(--text);
+  font: 13px var(--mono);
+  transition: border-color 150ms;
+}
+.input:hover { border-color: var(--line-strong); }
+
 .facts { display: grid; grid-template-columns: auto 1fr; gap: 8px 20px; margin: 0; }
 .facts dt { color: var(--muted); }
 .facts dd { margin: 0; overflow-wrap: anywhere; }

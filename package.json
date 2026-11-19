@@ -14,6 +14,8 @@
     "electron": "^45.3.4"
   },
   "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.328",
+    "@openai/codex": "0.170.0",
     "koffi": "3.3.6",
     "sherpa-onnx-node": "2.0.1"
   }
