@@ -17,4 +17,9 @@ contextBridge.exposeInMainWorld('tnt', {
   getPrefs: () => ipcRenderer.invoke('prefs:get'),
   setPrefs: (patch) => ipcRenderer.invoke('prefs:set', patch),
   saveTranscript: (text, name) => ipcRenderer.invoke('transcript:save', { text, name }),
+  // Saving the recording, a block at a time (see main.js).
+  beginRecordingSave: (name, samples) => ipcRenderer.invoke('recording:begin-save', { name, samples }),
+  writeRecording: (id, pcm) => ipcRenderer.invoke('recording:write', { id, pcm }),
+  finishRecordingSave: (id) => ipcRenderer.invoke('recording:finish-save', id),
+  abortRecordingSave: (id) => ipcRenderer.invoke('recording:abort-save', id),
 });

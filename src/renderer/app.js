@@ -13,6 +13,10 @@
 // to tell speakers apart, keep the instructor and questions about the lecture,
 // and fold away side talk. A voice that takes over without a pause also ends the
 // utterance, so each one holds a single voice.
+//
+// Every frame is also kept in a Recording (recording.js) on the same timeline,
+// so a paragraph's timestamp plays its words back, and the toolbar saves the
+// audio as a WAV file.
 
 const SAMPLE_RATE = 16000;
 const FRAME = 1600; // 100 ms
@@ -202,6 +206,9 @@ class Transcriber {
     this.changeCheckedAt = 0; // frame the last voice-change check ran at
     this.sameVoiceAt = 0; // frame of the last check that heard one voice
     this.changeSuspected = false; // the last check heard a new voice
+    // Every frame received since the transcript began. It always holds exactly
+    // droppedFrames + frames frames, so its time is the transcript's time.
+    this.recording = new Recordings.Recording();
   }
 
   get frames() {
@@ -217,18 +224,21 @@ class Transcriber {
     return (this.droppedFrames + this.frames) / FRAMES_PER_SECOND;
   }
 
-  // The timeline and prompt context, so an undone Clear picks up where it left off.
-  // Only meaningful while idle, when no audio is buffered.
+  // The recording and prompt context, so an undone Clear picks up where it left
+  // off. Only meaningful while idle. A frame that arrived after the loop ended
+  // is still buffered then; restore() throws it away, but it's in the recording,
+  // so the timeline counts it as dropped and stays in step with the recording.
   snapshot() {
-    return { droppedFrames: this.droppedFrames, coveredFrames: this.coveredFrames, history: this.history };
+    return { recording: this.recording, coveredFrames: this.coveredFrames, history: this.history };
   }
 
-  restore({ droppedFrames, coveredFrames, history }) {
+  restore({ recording, coveredFrames, history }) {
     this.reset();
-    Object.assign(this, { droppedFrames, coveredFrames, history });
+    Object.assign(this, { recording, coveredFrames, history, droppedFrames: recording.length / FRAME });
   }
 
   push(frame) {
+    this.recording.append(frame);
     if (this.length + FRAME > this.samples.length) {
       const bigger = new Float32Array(this.samples.length * 2);
       bigger.set(this.samples.subarray(0, this.length));
@@ -508,6 +518,129 @@ class Transcriber {
 }
 
 // ---------------------------------------------------------------------------
+// Playback of the recording. The audio goes out in 10 s buffers, scheduled back
+// to back and kept 30 s ahead of the playhead, so a long lecture never needs one
+// huge buffer. Positions are in samples.
+
+const PLAY_CHUNK = SAMPLE_RATE * 10;
+const PLAY_AHEAD = SAMPLE_RATE * 30;
+const PLAY_LEAD = 0.03; // seconds from scheduling to the first sample
+
+class Player {
+  constructor(onEnd) {
+    this.onEnd = onEnd;
+    this.ctx = null;
+    this.recording = null; // what it last played; null until then
+    this.playing = false; // playing, or about to once the audio device is up
+    this.started = false; // audio is scheduled and startedAt is set
+    this.from = 0; // where playback started, or the paused position
+    this.end = 0; // the recording's length when playback started
+    this.next = 0; // first sample not scheduled yet
+    this.startedAt = 0; // context time at which sample `from` plays
+    this.sources = new Set();
+    this.request = 0; // bumped on every stop, so a play() still starting gives up
+  }
+
+  // The playhead: what's coming out of the speakers now.
+  get position() {
+    if (!this.playing || !this.started) return this.from;
+    const latency = this.ctx.outputLatency || this.ctx.baseLatency || 0;
+    const elapsed = Math.max(0, this.ctx.currentTime - this.startedAt - latency);
+    return Math.min(this.end, this.from + Math.round(elapsed * SAMPLE_RATE));
+  }
+
+  // Plays `recording` from sample `at`. Without `at`, it goes on from where it
+  // was paused, or starts over once it reached the end. An `at` at the very end
+  // (the slider pulled all the way right) just stops there.
+  async play(recording, at) {
+    this.halt();
+    if (!recording.length) return;
+    if (at === undefined) at = recording === this.recording && this.from < recording.length ? this.from : 0;
+    this.recording = recording;
+    this.end = recording.length;
+    this.from = Math.max(0, Math.min(this.end, Math.round(at)));
+    if (this.from === this.end) return;
+    this.playing = true;
+    const request = this.request;
+    this.ctx ??= new AudioContext({ sampleRate: SAMPLE_RATE });
+    try {
+      await this.ctx.resume();
+    } catch (err) {
+      if (request === this.request) this.playing = false;
+      throw err;
+    }
+    if (request !== this.request) return; // paused or moved meanwhile
+    this.started = true;
+    this.startedAt = this.ctx.currentTime + PLAY_LEAD;
+    this.next = this.from;
+    this.fill();
+  }
+
+  // Schedules buffers until PLAY_AHEAD past the playhead is covered. Each
+  // buffer that finishes schedules the next ones.
+  fill() {
+    if (!this.started) return;
+    const limit = Math.min(this.end, this.position + PLAY_AHEAD);
+    while (this.next < limit) {
+      const to = Math.min(this.end, this.next + PLAY_CHUNK);
+      const buffer = this.ctx.createBuffer(1, to - this.next, SAMPLE_RATE);
+      buffer.copyToChannel(this.recording.read(this.next, to), 0);
+      const source = this.ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(this.ctx.destination);
+      source.onended = () => {
+        this.sources.delete(source);
+        if (!this.sources.size && this.next >= this.end) this.finished();
+        else this.fill();
+      };
+      source.start(this.startedAt + (this.next - this.from) / SAMPLE_RATE);
+      this.sources.add(source);
+      this.next = to;
+    }
+  }
+
+  // Moves the playhead; keeps playing if it was.
+  async seek(recording, at) {
+    if (this.playing) return this.play(recording, at);
+    this.halt();
+    this.recording = recording;
+    this.from = Math.max(0, Math.min(recording.length, Math.round(at)));
+  }
+
+  pause() {
+    this.halt();
+    // Lets the audio device go while nothing plays.
+    this.ctx?.suspend().catch(() => {});
+  }
+
+  // After Clear: back to the start of whatever plays next.
+  reset() {
+    this.pause();
+    this.recording = null;
+    this.from = 0;
+  }
+
+  // Stops the audio, remembering where it got to.
+  halt() {
+    this.request++;
+    this.from = this.position;
+    this.playing = false;
+    this.started = false;
+    for (const source of this.sources) {
+      source.onended = null;
+      source.stop();
+    }
+    this.sources.clear();
+  }
+
+  finished() {
+    this.pause();
+    this.from = this.end;
+    this.onEnd();
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Transcript view.
 
 const $ = (id) => document.getElementById(id);
@@ -533,7 +666,9 @@ const newVoiceFilter = () => new Voices.VoiceFilter({ enabled: prefs.filterVoice
 let voices = null; // created once preferences are known
 
 const transcript = {
-  paragraphs: [], // { row, textEl, voice: { el, name, note, show, action }, text, time, turn }
+  // { row, timeEl, textEl, voice: { el, name, note, show, action }, text, time, start, parts, turn }
+  // `start` is in seconds; `parts` are its utterances, { el, start, end }.
+  paragraphs: [],
   placedStart: null, // utterance start the current paragraph choice was made for
   lastEnd: -Infinity, // end of the last finished utterance, in seconds
   startedAt: null, // when the first paragraph appeared; names saved files
@@ -596,9 +731,13 @@ const transcript = {
     $('empty').hidden = true;
     const row = document.createElement('div');
     row.className = 'para';
-    const time = document.createElement('span');
+    // Plays the recording from here.
+    const time = document.createElement('button');
+    time.type = 'button';
     time.className = 'para-time';
     time.textContent = formatTime(start);
+    time.title = `Play from ${time.textContent}`;
+    time.setAttribute('aria-label', time.title);
     const body = document.createElement('div');
     body.className = 'para-body';
 
@@ -624,7 +763,7 @@ const transcript = {
     doc.append(row);
     this.previewEl.className = 'partial';
     textEl.append(this.previewEl);
-    const paragraph = { row, textEl, voice, text: '', time: time.textContent, turn };
+    const paragraph = { row, timeEl: time, textEl, voice, text: '', time: time.textContent, start, parts: [], turn };
     this.paragraphs.push(paragraph);
     this.renderParagraph(paragraph);
   },
@@ -713,11 +852,14 @@ const transcript = {
       this.place(start, turn);
       const current = this.paragraphs.at(-1);
       const span = document.createElement('span');
-      span.textContent = current.text ? ` ${text}` : text;
+      span.textContent = text;
       // Fades from preview grey to solid as it's committed.
       span.className = 'fresh';
-      span.addEventListener('animationend', () => span.removeAttribute('class'), { once: true });
+      span.addEventListener('animationend', () => span.classList.remove('fresh'), { once: true });
+      // The space stays outside the span, so playback highlights only the words.
+      if (current.text) current.textEl.insertBefore(document.createTextNode(' '), this.previewEl);
       current.textEl.insertBefore(span, this.previewEl);
+      current.parts.push({ el: span, start, end });
       current.text = current.text ? `${current.text} ${text}` : text;
       this.lastEnd = end;
     });
@@ -788,9 +930,10 @@ const transcript = {
       .join('\n\n');
   },
 
-  // A file name for Save: the recording's name, or the date and time the lecture began.
-  title() {
-    if (this.source) return `${this.source.replace(/\.[^.]+$/, '')} transcript`;
+  // A file name for saving the transcript or the recording ('transcript' or
+  // 'recording'): the source file's name, or the date and time the lecture began.
+  title(kind = 'transcript') {
+    if (this.source) return `${this.source.replace(/\.[^.]+$/, '')} ${kind}`;
     const d = this.startedAt || new Date();
     const pad = (n) => String(n).padStart(2, '0');
     return `Lecture ${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}.${pad(d.getMinutes())}`;
@@ -812,12 +955,14 @@ const transcript = {
   },
 };
 
-// The keep / leave out / show buttons on other voices' paragraphs.
+// A paragraph's timestamp (play from here), and the keep / leave out / show
+// buttons on other voices' paragraphs.
 doc.addEventListener('click', (event) => {
-  const button = event.target.closest('.voice-btn');
+  const button = event.target.closest('.para-time, .voice-btn');
   const paragraph = button && transcript.paragraphs.find((p) => p.row.contains(button));
   if (!paragraph) return;
-  if (button.classList.contains('voice-show')) transcript.toggleOpen(paragraph);
+  if (button.classList.contains('para-time')) playParagraph(paragraph);
+  else if (button.classList.contains('voice-show')) transcript.toggleOpen(paragraph);
   else transcript.toggleKept(paragraph);
 });
 
@@ -838,6 +983,7 @@ const transcriber = new Transcriber(transcript);
 const audio = new AudioInput((frame) => {
   level = transcriber.push(frame);
 });
+const player = new Player(() => renderPlayer());
 
 const recordBtn = $('record-btn');
 const micSelect = $('mic-select');
@@ -845,8 +991,11 @@ const fileInput = $('file-input');
 const fileBtn = $('file-btn');
 const copyBtn = $('copy-btn');
 const saveBtn = $('save-btn');
+const saveAudioBtn = $('save-audio-btn');
 const clearBtn = $('clear-btn');
 const jumpBtn = $('jump-btn');
+const playBtn = $('play-btn');
+const seekInput = $('play-seek');
 
 function showNotice(message, kind = 'error') {
   const notice = $('notice');
@@ -882,6 +1031,7 @@ function refreshControls() {
   if (!live) resetWave();
 
   renderDockStatus();
+  renderPlayer();
   renderToolbar();
   renderEmpty();
   renderStats();
@@ -917,13 +1067,19 @@ function renderDockStatus() {
   }
 }
 
+let toolbarHasAudio = false; // whether renderToolbar() last saw any recorded audio
+let savingRecording = false;
+
 function renderToolbar() {
-  const hasText = transcript.hasText;
+  const hasAudio = transcriber.recording.length > 0;
+  const hasAny = transcript.hasText || hasAudio;
   const busy = mode !== 'idle' || transcriber.busy;
   copyBtn.disabled = !transcript.hasKeptText;
   saveBtn.disabled = !transcript.hasKeptText;
-  clearBtn.disabled = !hasText || busy;
-  clearBtn.title = hasText && busy ? 'Stop transcribing to clear' : 'Clear transcript';
+  saveAudioBtn.disabled = !hasAudio || savingRecording;
+  clearBtn.disabled = !hasAny || busy;
+  clearBtn.title = hasAny && busy ? 'Stop transcribing to clear' : 'Clear transcript and recording';
+  toolbarHasAudio = hasAudio;
 }
 
 // What the page says before there's any text.
@@ -1002,6 +1158,8 @@ async function opening(open) {
 
 async function startMic() {
   if (codeLocked() || startingInput) return;
+  // The microphone would hear the speakers and transcribe them.
+  player.pause();
   showNotice('');
   try {
     await opening(() => audio.startMic(micSelect.value));
@@ -1019,6 +1177,7 @@ async function startMic() {
 async function startFile(name, data, muted = false) {
   if (codeLocked() || startingInput) return;
   if (mode !== 'idle') stopInput();
+  player.pause();
   showNotice('');
   try {
     await opening(() => audio.startFile(data, { muted, onEnded: stopInput }));
@@ -1113,17 +1272,51 @@ saveBtn.addEventListener('click', async () => {
   else if (!result.canceled) showNotice(`Couldn't save the transcript: ${result.message}`);
 });
 
+// The recording can be hundreds of MB, so it goes to the main process a block at
+// a time. It saves what was recorded up to the click, even while recording goes on.
+async function saveRecording() {
+  const recording = transcriber.recording;
+  const samples = recording.length;
+  const begun = await window.tnt.beginRecordingSave(transcript.title('recording'), samples);
+  if (!begun.ok) return begun;
+  try {
+    for (const piece of recording.pieces(samples)) await window.tnt.writeRecording(begun.id, piece);
+  } catch (err) {
+    window.tnt.abortRecordingSave(begun.id).catch(() => {});
+    throw err;
+  }
+  return window.tnt.finishRecordingSave(begun.id);
+}
+
+saveAudioBtn.addEventListener('click', async () => {
+  if (savingRecording || !transcriber.recording.length) return;
+  savingRecording = true;
+  renderToolbar();
+  let result;
+  try {
+    result = await saveRecording();
+  } catch (err) {
+    result = { ok: false, message: err.message };
+  }
+  savingRecording = false;
+  renderToolbar();
+  if (result.ok) toast(`Saved ${result.name}`);
+  else if (!result.canceled) showNotice(`Couldn't save the recording: ${result.message}`);
+});
+
 let undoClear = null; // what Clear removed, while its Undo is still offered
 
 clearBtn.addEventListener('click', (event) => {
   if (clearBtn.disabled) return;
   const saved = { transcript: transcript.snapshot(), transcriber: transcriber.snapshot(), lastPass };
+  player.reset();
   transcript.clear();
   transcriber.reset();
   lastPass = null;
   renderStats();
+  renderPlayer();
   undoClear = saved;
-  toast('Transcript cleared', {
+  toast('Transcript and recording cleared', {
     action: 'Undo',
     duration: 8000,
     onAction: () => {
@@ -1134,7 +1327,8 @@ clearBtn.addEventListener('click', (event) => {
       transcript.restore(saved.transcript);
       lastPass = saved.lastPass;
       renderStats();
-      announce('Transcript restored');
+      renderPlayer();
+      announce('Transcript and recording restored');
       return true;
     },
     onClose: () => {
@@ -1152,6 +1346,117 @@ function forgetUndo() {
   if (undoClear) hideToast();
   undoClear = null;
 }
+
+// ---------------------------------------------------------------------------
+// Playback controls: the player in the dock, and each paragraph's timestamp.
+// Only while not transcribing, since the microphone would hear the speakers.
+
+const canPlay = () => mode === 'idle' && !startingInput && !codeLocked() && transcriber.recording.length > 0;
+let seeking = false; // the position slider is being dragged
+let playingParagraph = null;
+let playingPart = null;
+
+// Plays from `seconds`, or on from where it paused.
+function startPlayback(seconds) {
+  if (!canPlay()) return;
+  const at = seconds === undefined ? undefined : Math.round(seconds * SAMPLE_RATE);
+  player.play(transcriber.recording, at).catch((err) => {
+    showNotice(`Couldn't play the recording: ${err.message}`);
+    renderPlayer();
+  });
+  renderPlayer();
+}
+
+function playParagraph(paragraph) {
+  if (mode !== 'idle' || startingInput) toast('Stop transcribing to play the recording.');
+  else startPlayback(paragraph.start);
+}
+
+function renderPlayer() {
+  const recording = transcriber.recording;
+  const show = canPlay();
+  $('dock-play').hidden = !show;
+  const current = show && player.recording === recording;
+  const playing = current && player.playing;
+  const duration = recording.seconds;
+  const seconds = current ? Math.min(player.position / SAMPLE_RATE, duration) : 0;
+  highlightPlayback(current ? seconds : null);
+  if (!show) return;
+
+  playBtn.classList.toggle('playing', playing);
+  const label = playing ? 'Pause' : 'Play the recording';
+  if (playBtn.title !== label) {
+    playBtn.title = label;
+    playBtn.setAttribute('aria-label', label);
+  }
+  seekInput.max = String(duration);
+  if (!seeking) seekInput.value = String(seconds);
+  seekInput.style.setProperty('--fill', `${duration ? ((Number(seekInput.value) / duration) * 100).toFixed(2) : 0}%`);
+  seekInput.setAttribute('aria-valuetext', `${formatTime(seconds)} of ${formatTime(duration)}`);
+  const time = `${formatTime(seconds)} / ${formatTime(duration)}`;
+  if ($('play-time').textContent !== time) $('play-time').textContent = time;
+}
+
+// Marks the paragraph, and the utterance in it, at `seconds` in the recording
+// (none for null). When the paragraph changes and the old one was on screen, the
+// view follows along.
+function highlightPlayback(seconds) {
+  let paragraph = null;
+  let part = null;
+  if (seconds !== null) {
+    // A hair of slack, so a paragraph's own start counts as inside it.
+    const at = seconds + 1e-6;
+    paragraph = transcript.paragraphs.findLast((p) => p.text && p.start <= at) ?? null;
+    part = paragraph?.parts.find((p) => p.start <= at && at < p.end) ?? null;
+  }
+  if (part !== playingPart) {
+    playingPart?.el.classList.remove('now');
+    part?.el.classList.add('now');
+    playingPart = part;
+  }
+  if (paragraph === playingParagraph) return;
+  const follow = !playingParagraph || inView(playingParagraph.row);
+  if (playingParagraph) {
+    playingParagraph.row.classList.remove('playing');
+    playingParagraph.timeEl.removeAttribute('aria-current');
+  }
+  playingParagraph = paragraph;
+  if (!paragraph) return;
+  paragraph.row.classList.add('playing');
+  paragraph.timeEl.setAttribute('aria-current', 'true');
+  if (follow && !topInView(paragraph.row)) paragraph.row.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
+}
+
+function inView(el) {
+  const box = el.getBoundingClientRect();
+  const view = scroller.getBoundingClientRect();
+  return box.bottom > view.top && box.top < view.bottom;
+}
+
+// Whether the top of `el` is on screen, clear of the faded edges.
+function topInView(el) {
+  const top = el.getBoundingClientRect().top;
+  const view = scroller.getBoundingClientRect();
+  return top >= view.top + 14 && top <= view.bottom - 60;
+}
+
+playBtn.addEventListener('click', () => {
+  if (player.playing) player.pause();
+  else startPlayback();
+  renderPlayer();
+});
+
+seekInput.addEventListener('pointerdown', () => (seeking = true));
+window.addEventListener('pointerup', () => (seeking = false));
+window.addEventListener('pointercancel', () => (seeking = false));
+seekInput.addEventListener('input', () => {
+  if (!canPlay()) return;
+  player.seek(transcriber.recording, Number(seekInput.value) * SAMPLE_RATE).catch((err) => {
+    showNotice(`Couldn't play the recording: ${err.message}`);
+    renderPlayer();
+  });
+  renderPlayer();
+});
 
 // ---------------------------------------------------------------------------
 // Toast: a short confirmation above the record button, with an optional action.
@@ -1373,7 +1678,9 @@ function applyUpdateStatus(next) {
 }
 
 const clearsTranscript = () =>
-  transcript.plainText() ? ['Restarting clears the transcript on screen. Save or copy it first if you still need it.'] : [];
+  transcript.plainText() || transcriber.recording.length
+    ? ['Restarting clears the transcript and its recording. Save them first if you still need them.']
+    : [];
 
 // Updates only ever install from the button, and only after this confirmation.
 async function installUpdate() {
@@ -1398,6 +1705,7 @@ async function installUpdate() {
 async function changeCode(install) {
   if (isTranscribing()) return;
   changingCode = true;
+  player.pause();
   showNotice('');
   refreshControls();
   let result;
@@ -1651,7 +1959,7 @@ $('stats-toggle').addEventListener('change', (event) => setPrefs({ showStats: ev
 $('voices-toggle').addEventListener('change', (event) => setPrefs({ filterVoices: event.target.checked }));
 
 // ---------------------------------------------------------------------------
-// Live readouts: level bars, timer, file progress and lag, a few times a second.
+// Live readouts: level bars, timer, file progress, lag and playback, a few times a second.
 
 const WAVE_BARS = 24;
 const waveBars = Array.from({ length: WAVE_BARS }, () => document.createElement('span'));
@@ -1680,6 +1988,9 @@ setInterval(() => {
     const lag = transcriber.lagSeconds();
     $('stat-lag').textContent = mode !== 'idle' || transcriber.busy ? `Text lag ${lag.toFixed(1)} s` : '';
   }
+  // Save recording turns on with the first audio, which no other event marks.
+  if ((transcriber.recording.length > 0) !== toolbarHasAudio) renderToolbar();
+  renderPlayer();
   renderJump();
 }, 150);
 

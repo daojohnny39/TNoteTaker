@@ -11,6 +11,7 @@ const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { createUpdater } = require('./updater');
+const { encodeWav, WavWriter } = require('./wav');
 
 const ROOT = path.join(__dirname, '..');
 const MODEL_FILE = 'ggml-large-v3-turbo-q5_0.bin';
@@ -147,33 +148,101 @@ function setPrefs(patch) {
   return prefs;
 }
 
-// Asks where to save the transcript, then writes it as UTF-8 text.
-async function saveTranscript({ text, name } = {}) {
-  if (typeof text !== 'string' || !text) return { ok: false, message: 'There is no transcript to save yet.' };
-  if (text.length > MAX_SAVE_CHARS) return { ok: false, message: 'The transcript is too long to save.' };
-  const base = (typeof name === 'string' ? name : '').replace(/[\\/:*?"<>|\x00-\x1f]+/g, '-').trim().slice(0, 120) || 'Transcript';
+// Asks where to save a file, starting in Documents. Returns the path, or null if
+// the user cancelled.
+async function askSavePath({ title, name, fallback, filters }) {
+  const base = (typeof name === 'string' ? name : '').replace(/[\\/:*?"<>|\x00-\x1f]+/g, '-').trim().slice(0, 120) || fallback;
   let folder;
   try {
     folder = app.getPath('documents');
   } catch {
     folder = os.homedir();
   }
-  const options = {
+  const options = { title, defaultPath: path.join(folder, `${base}.${filters[0].extensions[0]}`), filters };
+  const { canceled, filePath } = await (win && !win.isDestroyed() ? dialog.showSaveDialog(win, options) : dialog.showSaveDialog(options));
+  return canceled || !filePath ? null : filePath;
+}
+
+// Asks where to save the transcript, then writes it as UTF-8 text.
+async function saveTranscript({ text, name } = {}) {
+  if (typeof text !== 'string' || !text) return { ok: false, message: 'There is no transcript to save yet.' };
+  if (text.length > MAX_SAVE_CHARS) return { ok: false, message: 'The transcript is too long to save.' };
+  const filePath = await askSavePath({
     title: 'Save transcript',
-    defaultPath: path.join(folder, `${base}.txt`),
+    name,
+    fallback: 'Transcript',
     filters: [
       { name: 'Text', extensions: ['txt'] },
       { name: 'Markdown', extensions: ['md'] },
     ],
-  };
-  const { canceled, filePath } = await (win && !win.isDestroyed() ? dialog.showSaveDialog(win, options) : dialog.showSaveDialog(options));
-  if (canceled || !filePath) return { ok: false, canceled: true };
+  });
+  if (!filePath) return { ok: false, canceled: true };
   try {
     await fs.promises.writeFile(filePath, text.endsWith('\n') ? text : `${text}\n`, 'utf8');
   } catch (err) {
     return { ok: false, message: err.message };
   }
   return { ok: true, name: path.basename(filePath) };
+}
+
+// Saving the recording. It can run to hundreds of MB, more than one message
+// should carry, so the window sends it a block at a time: begin (asks where, and
+// says how many samples), write each block, then finish (or abort).
+const recordingSaves = new Map(); // id → WavWriter
+let nextRecordingSave = 1;
+
+async function beginRecordingSave({ name, samples } = {}) {
+  if (!Number.isSafeInteger(samples) || samples <= 0) return { ok: false, message: 'There is no recording to save yet.' };
+  const filePath = await askSavePath({
+    title: 'Save recording',
+    name,
+    fallback: 'Recording',
+    filters: [{ name: 'WAV audio', extensions: ['wav'] }],
+  });
+  if (!filePath) return { ok: false, canceled: true };
+  let writer;
+  try {
+    writer = await WavWriter.create(filePath, samples);
+  } catch (err) {
+    return { ok: false, message: err.message };
+  }
+  const id = nextRecordingSave++;
+  recordingSaves.set(id, writer);
+  return { ok: true, id };
+}
+
+function recordingSave(id) {
+  const writer = recordingSaves.get(id);
+  if (!writer) throw new Error('That save already ended.');
+  return writer;
+}
+
+async function writeRecording({ id, pcm } = {}) {
+  const writer = recordingSave(id);
+  try {
+    await writer.write(pcm);
+  } catch (err) {
+    recordingSaves.delete(id);
+    await writer.abort();
+    throw err;
+  }
+}
+
+async function finishRecordingSave(id) {
+  const writer = recordingSave(id);
+  recordingSaves.delete(id);
+  try {
+    await writer.finish();
+  } catch (err) {
+    return { ok: false, message: err.message };
+  }
+  return { ok: true, name: path.basename(writer.filePath) };
+}
+
+async function abortRecordingSave(id) {
+  const writer = recordingSaves.get(id);
+  recordingSaves.delete(id);
+  if (writer) await writer.abort();
 }
 
 function findServerBinary() {
@@ -272,26 +341,6 @@ async function startServer() {
   if (server?.proc === proc) {
     setStatus({ state: 'error', message: 'whisper-server took too long to load the model.' });
   }
-}
-
-// 16 kHz mono 16-bit PCM → WAV file bytes.
-function encodeWav(pcm) {
-  const data = Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength);
-  const header = Buffer.alloc(44);
-  header.write('RIFF', 0);
-  header.writeUInt32LE(36 + data.length, 4);
-  header.write('WAVE', 8);
-  header.write('fmt ', 12);
-  header.writeUInt32LE(16, 16); // fmt chunk size
-  header.writeUInt16LE(1, 20); // PCM
-  header.writeUInt16LE(1, 22); // mono
-  header.writeUInt32LE(SAMPLE_RATE, 24);
-  header.writeUInt32LE(SAMPLE_RATE * 2, 28); // byte rate
-  header.writeUInt16LE(2, 32); // block align
-  header.writeUInt16LE(16, 34); // bits per sample
-  header.write('data', 36);
-  header.writeUInt32LE(data.length, 40);
-  return Buffer.concat([header, data]);
 }
 
 async function transcribe({ pcm, prompt, final }) {
@@ -454,6 +503,10 @@ app.whenReady().then(() => {
   ipcMain.handle('prefs:get', () => prefs);
   ipcMain.handle('prefs:set', (_event, patch) => setPrefs(patch));
   ipcMain.handle('transcript:save', (_event, request) => saveTranscript(request));
+  ipcMain.handle('recording:begin-save', (_event, request) => beginRecordingSave(request));
+  ipcMain.handle('recording:write', (_event, request) => writeRecording(request));
+  ipcMain.handle('recording:finish-save', (_event, id) => finishRecordingSave(id));
+  ipcMain.handle('recording:abort-save', (_event, id) => abortRecordingSave(id));
 
   prefs = loadPrefs();
   applyTheme();
@@ -480,4 +533,7 @@ app.on('will-quit', () => {
     voiceWorker = null;
     proc.kill();
   }
+  // A recording save still in progress leaves no half-written file behind.
+  for (const writer of recordingSaves.values()) writer.abortNow();
+  recordingSaves.clear();
 });
