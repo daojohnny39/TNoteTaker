@@ -229,7 +229,7 @@ button { font: inherit; color: inherit; }
   gap: 8px;
   height: 30px;
   margin-right: 4px;
-  padding: 0 13px 0 11px;
+  padding: 0 13px;
   border: 0;
   border-radius: 999px;
   background: var(--ink);
@@ -244,14 +244,15 @@ button { font: inherit; color: inherit; }
 .update-pill:hover:not(:disabled) { background: color-mix(in oklab, var(--ink) 86%, var(--bg)); }
 .update-pill:active:not(:disabled) { transform: scale(0.95); }
 .update-pill:disabled { opacity: 0.5; cursor: default; }
-.update-mark { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); }
-.update-pill.busy { background: var(--sunken); color: var(--text); opacity: 1; }
+/* The mark shows only while busy, as a spinner. */
+.update-mark { display: none; border-radius: 50%; }
+.update-pill.busy { padding-left: 11px; background: var(--sunken); color: var(--text); opacity: 1; }
 .update-pill.busy .update-mark {
+  display: block;
   width: 12px;
   height: 12px;
   border: 1.5px solid currentColor;
   border-right-color: transparent;
-  background: none;
   animation: spin 700ms linear infinite;
 }
 
