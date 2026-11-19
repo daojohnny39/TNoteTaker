@@ -30,8 +30,10 @@ const KEEP_BEFORE_SPEECH = 5; // keep 0.5 s of quiet before speech starts
 const MAX_UTTERANCE = 150; // force a cut after 15 s of continuous talk...
 const CUT_SEARCH = 40; // ...at the quietest point in its last 4 s
 const PROMPT_CHARS = 200; // recent text passed to Whisper as context
+const HISTORY_CHARS = 1000; // finished text kept for that context
 const NEW_PARAGRAPH_GAP = 4; // seconds of silence that start a new paragraph
 const PARAGRAPH_CHARS = 700; // or the first sentence end past this length
+const SETTLE_MS = 700; // committed text can be edited once solid; this backs up its 600 ms fade's animationend
 const MIN_PRINT_SPEECH = 0.6; // seconds of speech worth taking a voice print of
 const CHANGE_WINDOW = 20; // a new voice shows as the last 2 s sounding unlike...
 const CHANGE_HEAD = 30; // ...the 3 s before them
@@ -202,7 +204,7 @@ class Transcriber {
     this.droppedFrames = 0; // frames already finished and removed
     this.coveredFrames = 0; // absolute frame up to which text is on screen
     this.preview = null; // { frames, text } from the latest preview pass
-    this.history = ''; // finished text, used as the prompt
+    this.history = ''; // finished text, used as the prompt; the transcript swaps in edits
     this.changeCheckedAt = 0; // frame the last voice-change check ran at
     this.sameVoiceAt = 0; // frame of the last check that heard one voice
     this.changeSuspected = false; // the last check heard a new voice
@@ -341,7 +343,7 @@ class Transcriber {
 
     const clean = cleanText(text);
     if (clean) {
-      this.history = `${this.history} ${clean}`.slice(-1000);
+      this.history = `${this.history} ${clean}`.slice(-HISTORY_CHARS);
       this.transcript.commit(clean, start, end, voice);
     }
     this.transcript.showPreview('', start);
@@ -650,6 +652,9 @@ const doc = $('doc');
 // Within this distance of the bottom, new text keeps the view scrolled to the end.
 const isPinned = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
 
+// Whether the user is editing a paragraph. Nothing scrolls it away meanwhile.
+const isEditing = () => Boolean(document.activeElement?.classList.contains('para-words'));
+
 // Who said a paragraph and whether it's kept, for paragraphs by a voice other
 // than the instructor's.
 const VOICE_NOTES = {
@@ -665,9 +670,16 @@ const VOICE_NOTES = {
 const newVoiceFilter = () => new Voices.VoiceFilter({ enabled: prefs.filterVoices !== false });
 let voices = null; // created once preferences are known
 
+// A paragraph's text element holds, in order: its words, which the user can
+// edit; utterances just committed and still fading from grey to solid
+// (`settling`); and, in the newest paragraph only, the grey preview. Only the
+// words are editable, so grey text can't be edited and edits can't reach it.
 const transcript = {
-  // { row, timeEl, textEl, voice: { el, name, note, show, action }, text, time, start, parts, turn }
-  // `start` is in seconds; `parts` are its utterances, { el, start, end }.
+  // { row, timeEl, textEl, words, settling, voice: { el, name, note, show, action },
+  //   text, heard, edited, time, start, parts, turn }
+  // `text` is the words and settling text, edits included; `heard` is whether any
+  // words were committed; `edited` whether the user changed them. `start` is in
+  // seconds; `parts` are its utterances, { el, start, end }.
   paragraphs: [],
   placedStart: null, // utterance start the current paragraph choice was made for
   lastEnd: -Infinity, // end of the last finished utterance, in seconds
@@ -698,7 +710,7 @@ const transcript = {
     const current = this.paragraphs.at(-1);
     if (turn !== undefined) {
       // A paragraph that only holds the preview takes the words' turn.
-      if (current && !current.text) {
+      if (current && !current.heard) {
         this.placedStart = start;
         if (current.turn !== turn) {
           current.turn = turn;
@@ -713,12 +725,15 @@ const transcript = {
         return;
       }
     }
-    if (this.placedStart === start) return;
+    // A paragraph the user edited takes no more words. Ctrl+Z puts deleted words
+    // back by position, and words added after the edit would throw that off.
+    const edited = Boolean(current?.edited);
+    if (this.placedStart === start && !edited) return;
     this.placedStart = start;
     const longEnough = current && current.text.length >= PARAGRAPH_CHARS && /[.?!]["')]?$/.test(current.text);
     // New words would be invisible inside folded-away side talk.
     const folded = current && this.isIgnored(current);
-    if (!current || folded || start - this.lastEnd >= NEW_PARAGRAPH_GAP || longEnough) {
+    if (!current || folded || edited || start - this.lastEnd >= NEW_PARAGRAPH_GAP || longEnough) {
       this.newParagraph(start, turn ?? null);
     }
   },
@@ -758,12 +773,31 @@ const transcript = {
 
     const textEl = document.createElement('p');
     textEl.className = 'para-text';
+    // Editable from the first solid words on; see settle().
+    const words = document.createElement('span');
+    words.className = 'para-words';
+    words.spellcheck = false;
+    textEl.append(words);
     body.append(voice.el, textEl);
     row.append(time, body);
     doc.append(row);
     this.previewEl.className = 'partial';
     textEl.append(this.previewEl);
-    const paragraph = { row, timeEl: time, textEl, voice, text: '', time: time.textContent, start, parts: [], turn };
+    const paragraph = {
+      row,
+      timeEl: time,
+      textEl,
+      words,
+      settling: [],
+      voice,
+      text: '',
+      heard: false,
+      edited: false,
+      time: time.textContent,
+      start,
+      parts: [],
+      turn,
+    };
     this.paragraphs.push(paragraph);
     this.renderParagraph(paragraph);
   },
@@ -776,6 +810,8 @@ const transcript = {
     row.dataset.role = role;
     row.dataset.status = status;
     if (status !== 'ignored') row.classList.remove('open');
+    // Folding away side talk the user is editing would pull it out from under the cursor.
+    else if (row.contains(document.activeElement)) row.classList.add('open');
     // Other voices, and any turn the user has overruled the filter on, so it can be undone.
     const tagged = role === 'other' || Boolean(view?.overridden);
     voice.el.hidden = !tagged;
@@ -806,7 +842,7 @@ const transcript = {
   },
 
   withScroll(update) {
-    const pinned = isPinned();
+    const pinned = isPinned() && !isEditing();
     update();
     if (pinned) scroller.scrollTop = scroller.scrollHeight;
   },
@@ -823,7 +859,7 @@ const transcript = {
   // A preview whose final pass heard no words leaves no bare timestamp behind.
   dropEmptyParagraph() {
     const current = this.paragraphs.at(-1);
-    if (!current || current.text) return;
+    if (!current || current.heard) return;
     current.row.remove();
     this.paragraphs.pop();
     this.placedStart = null; // the next utterance picks its paragraph again
@@ -853,17 +889,77 @@ const transcript = {
       const current = this.paragraphs.at(-1);
       const span = document.createElement('span');
       span.textContent = text;
-      // Fades from preview grey to solid as it's committed.
+      // Fades from preview grey to solid, then joins the editable words.
       span.className = 'fresh';
-      span.addEventListener('animationend', () => span.classList.remove('fresh'), { once: true });
+      const settle = () => this.settle(current, span);
+      span.addEventListener('animationend', settle, { once: true });
+      setTimeout(settle, SETTLE_MS); // no animationend while folded away
       // The space stays outside the span, so playback highlights only the words.
-      if (current.text) current.textEl.insertBefore(document.createTextNode(' '), this.previewEl);
+      const space = current.text ? document.createTextNode(' ') : null;
+      if (space) current.textEl.insertBefore(space, this.previewEl);
       current.textEl.insertBefore(span, this.previewEl);
+      current.settling.push({ span, space });
       current.parts.push({ el: span, start, end });
-      current.text = current.text ? `${current.text} ${text}` : text;
+      current.heard = true;
+      this.syncText(current);
       this.lastEnd = end;
     });
     renderToolbar();
+  },
+
+  // Moves an utterance that has turned solid into the paragraph's editable words,
+  // along with any committed before it, so the words stay in order.
+  settle(paragraph, span) {
+    const i = paragraph.settling.findIndex((s) => s.span === span);
+    if (i === -1) return;
+    const { words } = paragraph;
+    for (const done of paragraph.settling.splice(0, i + 1)) {
+      done.space?.remove();
+      // A space only after other words; the user may have deleted them, or typed one.
+      if (/\S$/.test(words.textContent)) words.append(' ');
+      done.span.classList.remove('fresh');
+      // At the end, so a cursor already in the words stays where it is.
+      words.append(done.span);
+    }
+    if (!words.isContentEditable) {
+      words.contentEditable = 'plaintext-only';
+      words.setAttribute('role', 'textbox');
+      words.setAttribute('aria-label', `Transcript at ${paragraph.time}`);
+    }
+  },
+
+  // Recomputes a paragraph's text after its words change.
+  syncText(paragraph) {
+    const parts = [paragraph.words.textContent, ...paragraph.settling.map((s) => s.span.textContent)];
+    paragraph.text = parts.join(' ').replace(/\s+/g, ' ').trim();
+    // All its words were deleted. It stays in the page, hidden (styles.css), so
+    // Ctrl+Z can bring them back where they were.
+    paragraph.row.classList.toggle('emptied', paragraph.heard && !paragraph.text);
+  },
+
+  // The user changed a paragraph's words. Only the browser's own editing touches
+  // them from here on, so its undo history stays valid.
+  edited(paragraph) {
+    paragraph.edited = true;
+    this.syncText(paragraph);
+    // Corrections become part of Whisper's prompt, so a fixed name or term is spelled right from then on.
+    transcriber.history = this.recentText(HISTORY_CHARS);
+    renderToolbar();
+  },
+
+  // The last `chars` characters of the transcript, edits included.
+  recentText(chars) {
+    let text = '';
+    for (let i = this.paragraphs.length - 1; i >= 0 && text.length < chars; i--) {
+      const more = this.paragraphs[i].text;
+      if (more) text = text ? `${more} ${text}` : more;
+    }
+    return text.slice(-chars);
+  },
+
+  paragraphOf(node) {
+    const words = node?.closest?.('.para-words');
+    return (words && this.paragraphs.find((p) => p.words === words)) || null;
   },
 
   // Input stopped: questions nobody answered are decided now.
@@ -897,6 +993,8 @@ const transcript = {
     Object.assign(this, state);
     voices = savedVoices;
     voices.enabled = prefs.filterVoices !== false;
+    // Ctrl+Z may have changed words while they were off the page, unseen by the input listener.
+    for (const paragraph of this.paragraphs) this.syncText(paragraph);
     this.renderTurns(voices.changes());
     // The preview span stays inside the newest paragraph; make sure it's back there.
     if (this.paragraphs.length) this.paragraphs.at(-1).textEl.append(this.previewEl);
@@ -964,6 +1062,62 @@ doc.addEventListener('click', (event) => {
   if (button.classList.contains('para-time')) playParagraph(paragraph);
   else if (button.classList.contains('voice-show')) transcript.toggleOpen(paragraph);
   else transcript.toggleKept(paragraph);
+});
+
+// Editing. Solid text is edited in place, during the lecture or after it.
+
+// Text still fading in turns solid as soon as the user changes its paragraph,
+// before the change lands: nothing may be added after an edit (see place()).
+function settleBeforeEdit(paragraph) {
+  if (paragraph?.settling.length) transcript.settle(paragraph, paragraph.settling.at(-1).span);
+}
+doc.addEventListener('beforeinput', (event) => {
+  // During a composition, compositionstart already did it.
+  if (!event.isComposing) settleBeforeEdit(transcript.paragraphOf(event.target));
+});
+doc.addEventListener('compositionstart', (event) => settleBeforeEdit(transcript.paragraphOf(event.target)));
+
+doc.addEventListener('input', (event) => {
+  const paragraph = transcript.paragraphOf(event.target);
+  if (paragraph) transcript.edited(paragraph);
+});
+
+// A paragraph is one block of text, so Enter finishes editing, like Esc.
+doc.addEventListener('keydown', (event) => {
+  const paragraph = transcript.paragraphOf(event.target);
+  if (!paragraph || event.isComposing || (event.key !== 'Enter' && event.key !== 'Escape')) return;
+  event.preventDefault();
+  paragraph.words.blur();
+});
+
+// Pasted text comes in as plain words, without line breaks.
+doc.addEventListener('paste', (event) => {
+  const paragraph = transcript.paragraphOf(event.target);
+  if (!paragraph) return;
+  event.preventDefault();
+  const text = event.clipboardData.getData('text/plain').replace(/\s+/g, ' ');
+  if (!text) return;
+  settleBeforeEdit(paragraph); // execCommand fires no beforeinput
+  // execCommand keeps the paste on the undo stack.
+  document.execCommand('insertText', false, text);
+});
+
+// The window takes every drop as a recording to transcribe, so dragged words would go nowhere.
+doc.addEventListener('dragstart', (event) => event.preventDefault());
+
+// A click beside the words (past the end of a line) puts the cursor there too.
+doc.addEventListener('click', (event) => {
+  const paragraph = event.target.classList.contains('para-text') && transcript.paragraphs.find((p) => p.textEl === event.target);
+  const words = paragraph?.words;
+  if (!words?.isContentEditable || !getSelection().isCollapsed) return;
+  const point = document.caretPositionFromPoint?.(event.clientX, event.clientY);
+  words.focus();
+  if (point && words.contains(point.offsetNode)) {
+    getSelection().collapse(point.offsetNode, point.offset);
+  } else {
+    getSelection().selectAllChildren(words);
+    getSelection().collapseToEnd();
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -1399,15 +1553,18 @@ function renderPlayer() {
 
 // Marks the paragraph, and the utterance in it, at `seconds` in the recording
 // (none for null). When the paragraph changes and the old one was on screen, the
-// view follows along.
+// view follows along, unless the user is editing.
 function highlightPlayback(seconds) {
   let paragraph = null;
   let part = null;
   if (seconds !== null) {
     // A hair of slack, so a paragraph's own start counts as inside it.
     const at = seconds + 1e-6;
-    paragraph = transcript.paragraphs.findLast((p) => p.text && p.start <= at) ?? null;
-    part = paragraph?.parts.find((p) => p.start <= at && at < p.end) ?? null;
+    paragraph = transcript.paragraphs.findLast((p) => p.heard && p.start <= at) ?? null;
+    // Its words were deleted: nothing to mark.
+    if (paragraph && !paragraph.text) paragraph = null;
+    // An edit can delete an utterance's span; then only the paragraph is marked.
+    part = paragraph?.parts.find((p) => p.start <= at && at < p.end && p.el.isConnected) ?? null;
   }
   if (part !== playingPart) {
     playingPart?.el.classList.remove('now');
@@ -1415,7 +1572,7 @@ function highlightPlayback(seconds) {
     playingPart = part;
   }
   if (paragraph === playingParagraph) return;
-  const follow = !playingParagraph || inView(playingParagraph.row);
+  const follow = !isEditing() && (!playingParagraph || inView(playingParagraph.row));
   if (playingParagraph) {
     playingParagraph.row.classList.remove('playing');
     playingParagraph.timeEl.removeAttribute('aria-current');

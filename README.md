@@ -64,6 +64,12 @@ Linux: `npm run setup` fetches only the models. Build whisper.cpp yourself and p
   - **Copy and save** leave out folded side talk and name the other kept voices (`Voice 4: …`).
   - **Limits:** when two people talk at once, or a similar voice cuts in without a pause, the words go to whoever is louder or talked first.
 - **Listening back:** the app keeps the audio behind the transcript. Click a paragraph's timestamp to play the recording from there. The player next to **Record** pauses, resumes and seeks. The paragraph being played, and the sentence under the playhead, are highlighted, and the view follows along unless you've scrolled away. Playback is off while transcribing, since the microphone would hear the speakers.
+- **Fixing the text:** click any solid text to edit it, while the lecture is going or after it ends. Grey text can't be edited yet: the preview, and new words for the moment they take to fade to solid.
+  - **Enter** or **Esc** finishes. Ctrl/Cmd+Z undoes, even after you've moved on: it takes back the latest edit in any paragraph. Tab reaches each paragraph's text after its timestamp.
+  - Editing the paragraph that's still being written ends it: what's said next starts a new paragraph.
+  - While you edit, new text and playback don't scroll the view; **Back to live** jumps down when you're done.
+  - Deleting all of a paragraph's words hides it (Ctrl/Cmd+Z brings it back). Pasted text loses its line breaks.
+  - Copy and save include your edits. Corrections also go into Whisper's context, so a name or term you fix tends to come out right from then on.
 - **Keeping the text and audio:** the buttons in the top-right corner copy the transcript, save it as a text file, save the recording as a WAV file, or clear both. Clearing can be undone for a few seconds, until you record again.
   - The recording is the audio Whisper heard: 16 kHz mono, about 115 MB an hour. It's held in memory only, so closing the app, clearing, or installing an update throws it away. Save it first if you want it.
   - For a transcribed file, the saved recording is that 16 kHz copy, not the original file.

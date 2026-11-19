@@ -324,9 +324,40 @@ button { font: inherit; color: inherit; }
 /* No playback while transcribing; clicking says why. */
 body:not([data-mode="idle"]) .para-time { cursor: default; }
 body:not([data-mode="idle"]) .para-time:hover { background: none; color: var(--faint); }
-.para-text { margin: 0; font-size: 17px; line-height: 1.7; text-wrap: pretty; }
-.para-text .fresh { animation: settle 600ms var(--ease-out); }
+.para-text {
+  margin: 0;
+  border-radius: 6px;
+  font-size: 17px;
+  line-height: 1.7;
+  text-wrap: pretty;
+  transition: background-color 150ms, box-shadow 150ms;
+}
+.para-text .fresh { animation: settle 600ms var(--ease-out); } /* SETTLE_MS in app.js backs this up */
 .partial { color: var(--partial); }
+
+/* Solid text is edited in place. The paragraph being edited gets a tint that
+   spills past its edges, so nothing moves when editing starts. */
+.para-words:focus-visible { outline: none; }
+/* A paragraph whose words were all deleted: the cursor stays visible in it, and
+   once the cursor leaves it collapses, unless it still has grey text. Ctrl+Z only
+   restores text that's laid out, so it collapses instead of display: none. */
+.para.emptied .para-words { display: inline-block; min-width: 1px; }
+.para.emptied:not(:has(.para-words:focus, .fresh, .partial:not(:empty))) {
+  height: 0;
+  margin: 0;
+  overflow: hidden;
+  visibility: hidden;
+}
+@media (hover: hover) {
+  .para-text:has(> .para-words[contenteditable]:hover) {
+    background: color-mix(in oklab, var(--sunken) 55%, transparent);
+    box-shadow: 0 0 0 5px color-mix(in oklab, var(--sunken) 55%, transparent);
+  }
+}
+.para-text:has(> .para-words:focus) {
+  background: var(--sunken);
+  box-shadow: 0 0 0 5px var(--sunken);
+}
 
 /* Voices other than the instructor's: a name line, and an indent so the lecture
    reads as the main thread. Side talk folds down to its name line. */
