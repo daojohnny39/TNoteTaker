@@ -1658,7 +1658,7 @@ $('voices-toggle').addEventListener('change', (event) => setPrefs({ filterVoices
 const ACCOUNT_IDS = ['claude', 'openai'];
 const accountCards = {};
 
-function accountCard(id) {
+function accountCard({ id, otherSignIns }) {
   const el = $('account-template').content.firstElementChild.cloneNode(true);
   const find = (selector) => el.querySelector(selector);
   const card = {
@@ -1672,8 +1672,21 @@ function accountCard(id) {
     form: find('.code-form'),
     input: find('.code-input'),
     note: find('.account-note'),
+    other: find('.account-other'),
     account: null,
   };
+  // "Or sign in with …": the program's other sign-in methods (Claude's Console and SSO).
+  if (otherSignIns.length) {
+    const links = otherSignIns.map(({ method, label }) => {
+      const link = document.createElement('button');
+      link.type = 'button';
+      link.className = 'link-btn';
+      link.textContent = label;
+      link.addEventListener('click', () => accountAction(() => window.tnt.signIn(id, method)));
+      return link;
+    });
+    card.other.append('Or sign in with ', ...links.flatMap((link, i) => (i ? [i === links.length - 1 ? ' or ' : ', ', link] : [link])), '.');
+  }
   const inputId = `code-${id}`;
   card.input.id = inputId;
   find('.code-label').htmlFor = inputId;
@@ -1742,7 +1755,7 @@ const MAIN_BUTTON = {
 };
 
 function renderAccount(account) {
-  const card = (accountCards[account.id] ??= accountCard(account.id));
+  const card = (accountCards[account.id] ??= accountCard(account));
   if (!card.el.isConnected) $('accounts').append(card.el);
   const before = card.account;
   card.account = account;
@@ -1756,6 +1769,7 @@ function renderAccount(account) {
     card.main.textContent = main.label;
     card.main.classList.toggle('primary', Boolean(main.primary));
   }
+  card.other.hidden = account.state !== 'signed-out' || !account.otherSignIns.length;
   card.test.hidden = account.state !== 'signed-in';
   card.test.disabled = account.test.state === 'running';
 

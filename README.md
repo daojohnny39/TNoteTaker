@@ -70,6 +70,7 @@ Linux: `npm run setup` fetches only the models. Build whisper.cpp yourself and p
 - **AI accounts:** Settings → AI accounts signs in to Claude (notes by Claude Haiku 5.5) or ChatGPT (notes by GPT-6 Luna), on your own plan. **Sign in** opens Claude's or OpenAI's sign-in page in your browser; approve there and the card shows the account. **Test** sends the model one short request and shows its answer and how long it took.
   - **Nothing to install:** `npm install` brings the official Claude Code and Codex programs (`@anthropic-ai/claude-code`, `@openai/codex`), and the app runs them unmodified. You don't need your own copy, and an existing copy is left alone.
   - **Separate sign-in:** the app keeps its sign-ins in `ai/` in its user-data folder, apart from any Claude Code or Codex you use. Your own settings, hooks and CLAUDE.md or AGENTS.md files don't reach the notes.
+  - **Other ways to sign in (Claude):** the card also offers an Anthropic Console account (billed by API use) or your organization's SSO, the same choices Claude Code itself has.
   - **The page didn't open:** click **Open the sign-in page**. For Claude, that page shows a code at the end: paste it into the box on the card.
   - **Plan limits:** this counts as app (programmatic) use of your plan. Anthropic bills that from a separate monthly credit, which you may need to claim on claude.ai; OpenAI counts it like Codex use.
 

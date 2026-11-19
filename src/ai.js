@@ -23,6 +23,14 @@ const PROVIDERS = {
 };
 const IDS = Object.keys(PROVIDERS);
 
+// Every way Claude Code itself offers to sign in, so the app doesn't narrow them
+// down: a Claude plan (the default), an Anthropic Console account, or SSO.
+const CLAUDE_SIGN_INS = {
+  plan: { flag: '--claudeai' },
+  console: { flag: '--console', label: 'an Anthropic Console account (billed by API use)' },
+  sso: { flag: '--sso', label: 'your organization’s SSO' },
+};
+
 const STATUS_TIMEOUT = 30_000;
 const SIGN_IN_TIMEOUT = 10 * 60_000;
 const COMPLETE_TIMEOUT = 120_000;
@@ -96,15 +104,24 @@ function parseClaudeStatus(stdout) {
   }
   if (!info || typeof info !== 'object') return null;
   if (!info.loggedIn) return { signedIn: false };
-  const plan = typeof info.subscriptionType === 'string' && info.subscriptionType ? info.subscriptionType : '';
-  let via = '';
-  if (info.authMethod && info.authMethod !== 'claude.ai') via = 'an API key or token from your environment';
-  return {
-    signedIn: true,
-    account: typeof info.email === 'string' ? info.email : '',
-    plan: plan ? `${plan[0].toUpperCase()}${plan.slice(1)} plan` : '',
-    via,
-  };
+  const account = typeof info.email === 'string' ? info.email : '';
+  if (info.authMethod === 'claude.ai') {
+    const plan = typeof info.subscriptionType === 'string' && info.subscriptionType ? info.subscriptionType : '';
+    return { signedIn: true, account, plan: plan ? `${plan[0].toUpperCase()}${plan.slice(1)} plan` : '', via: '' };
+  }
+  // Signing in with --console makes Claude Code a key of its own.
+  if (info.authMethod === 'api_key' && info.apiKeySource === '/login managed key') {
+    return { signedIn: true, account, plan: 'Console account', via: '' };
+  }
+  // The rest come from the environment the app was started in, which Claude Code honors.
+  const via =
+    {
+      api_key: 'an API key from your environment',
+      oauth_token: 'a token from your environment',
+      api_key_helper: 'an API key helper',
+      third_party: 'a cloud provider set up in your environment',
+    }[info.authMethod] || `${info.authMethod || 'an unknown method'}`;
+  return { signedIn: true, account, plan: '', via };
 }
 
 // Codex's `login status` prints a line such as "Logged in using ChatGPT" or "Not logged in".
@@ -195,7 +212,8 @@ function programFor(id, dataDir) {
       // The app pins the version in package.json, so Claude Code doesn't update itself.
       env: { CLAUDE_CONFIG_DIR: home, DISABLE_AUTOUPDATER: '1' },
       status: ['auth', 'status', '--json'],
-      signIn: ['auth', 'login', '--claudeai'],
+      signIn: (method) => ['auth', 'login', CLAUDE_SIGN_INS[method].flag],
+      signInMethods: Object.keys(CLAUDE_SIGN_INS),
       signOut: ['auth', 'logout'],
       // --safe-mode skips CLAUDE.md files, hooks, plugins and MCP servers; sign-in still works.
       complete: (system) => [
@@ -212,7 +230,8 @@ function programFor(id, dataDir) {
     workDir,
     env: { CODEX_HOME: home },
     status: ['login', 'status'],
-    signIn: ['login'],
+    signIn: () => ['login'],
+    signInMethods: ['plan'],
     signOut: ['logout'],
     // The prompt comes on stdin ("-"). Read-only sandbox, no saved session, and none of
     // the student's config or rules.
@@ -300,7 +319,8 @@ function launch(program, args, { input = '', timeout, onOutput } = {}) {
 //   missing       the program isn't installed (npm install didn't finish)
 //   error         the status couldn't be read (account.message)
 // account.test is { state: 'idle' | 'running' | 'ok' | 'error', text, ms, model, message }.
-function createAi({ dataDir, openExternal, onChange }) {
+// `programs` swaps in stand-ins for the real programs (tests only).
+function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) {
   const accounts = {};
   const programs = {};
   const signIns = {}; // id → { proc, url, cancelled }
@@ -308,18 +328,24 @@ function createAi({ dataDir, openExternal, onChange }) {
   // overwrite what a newer one found.
   const epochs = Object.fromEntries(IDS.map((id) => [id, 0]));
   const running = new Set(); // every program still running, stopped on quit
+  const requests = Object.fromEntries(IDS.map((id) => [id, new Set()])); // model requests, by account
+  // Bumped when a sign-in or sign-out starts: a request from before then belongs to the old account.
+  const generations = Object.fromEntries(IDS.map((id) => [id, 0]));
   let stopped = false; // the app is quitting: start nothing new
 
   for (const id of IDS) {
     const { name, modelName } = PROVIDERS[id];
-    programs[id] = programFor(id, dataDir);
+    programs[id] = standIns[id] ?? programFor(id, dataDir);
     accounts[id] = {
       id, name, modelName, state: 'checking', account: '', plan: '', via: '', message: '',
       canOpenPage: false, needsCode: false, test: { state: 'idle' },
+      // Other ways to sign in, for the card's "Or sign in with" line.
+      otherSignIns: id === 'claude' ? Object.entries(CLAUDE_SIGN_INS).filter(([, m]) => m.label).map(([method, m]) => ({ method, label: m.label })) : [],
     };
   }
 
-  const snapshot = () => Object.fromEntries(IDS.map((id) => [id, { ...accounts[id], test: { ...accounts[id].test } }]));
+  const snapshot = () =>
+    Object.fromEntries(IDS.map((id) => [id, { ...accounts[id], test: { ...accounts[id].test }, otherSignIns: accounts[id].otherSignIns.map((m) => ({ ...m })) }]));
   const set = (id, patch) => {
     accounts[id] = { ...accounts[id], ...patch };
     onChange?.(snapshot());
@@ -374,16 +400,27 @@ function createAi({ dataDir, openExternal, onChange }) {
 
   const refreshAll = () => Promise.all(IDS.map((id) => refresh(id))).then(snapshot);
 
+  // A sign-in or sign-out is starting: stop the old account's model requests, and
+  // keep their results (a test, say) from landing on the new account.
+  function accountChanging(id) {
+    epochs[id]++;
+    generations[id]++;
+    for (const proc of requests[id]) proc.kill();
+    requests[id].clear();
+  }
+
   // Starts the program's own sign-in. It opens the login page in the browser and
-  // finishes on its own once the student approves there.
-  function signIn(id) {
+  // finishes on its own once the student approves there. `method` is one of
+  // signInMethods ('plan' unless the student picked another way).
+  function signIn(id, method = 'plan') {
     const program = check(id);
+    if (!program.signInMethods.includes(method)) throw new Error(`Unknown way to sign in: ${method}`);
     if (stopped || accounts[id].state === 'signing-in' || accounts[id].state === 'signing-out') return snapshot();
     if (!program.bin) return refresh(id);
 
-    epochs[id]++;
+    accountChanging(id);
     const attempt = { proc: null, url: null, cancelled: false };
-    const run = launch(program, program.signIn, {
+    const run = launch(program, program.signIn(method), {
       input: null,
       timeout: SIGN_IN_TIMEOUT,
       onOutput: (output) => {
@@ -452,7 +489,7 @@ function createAi({ dataDir, openExternal, onChange }) {
   async function signOut(id) {
     const program = check(id);
     if (!program.bin || ['signing-in', 'signing-out'].includes(accounts[id].state)) return snapshot();
-    epochs[id]++;
+    accountChanging(id);
     set(id, { state: 'signing-out', message: '', test: { state: 'idle' } });
     let message = '';
     try {
@@ -474,13 +511,22 @@ function createAi({ dataDir, openExternal, onChange }) {
     if (!program.bin) throw new Error(`${PROVIDERS[id].name} support isn't installed. Run npm install.`);
     if (['signed-out', 'signing-in', 'signing-out'].includes(accounts[id].state)) throw new Error(`Sign in to ${PROVIDERS[id].name} first.`);
     if (typeof system !== 'string' || typeof prompt !== 'string' || !prompt) throw new Error('Nothing to send.');
+    if (stopped) throw new Error('TNoteTaker is quitting.');
     const started = Date.now();
+    const generation = generations[id];
+    const run = launch(program, program.complete(system), { input: prompt, timeout });
+    running.add(run.proc);
+    requests[id].add(run.proc);
     let out;
     try {
-      out = await runToEnd(id, program.complete(system), { input: prompt, timeout });
+      out = await run.done;
     } catch (err) {
       throw new Error(err.timedOut ? `${PROVIDERS[id].modelName} took longer than ${Math.round(timeout / 1000)} s.` : err.message);
+    } finally {
+      running.delete(run.proc);
+      requests[id].delete(run.proc);
     }
+    if (generations[id] !== generation) throw new Error(`The ${PROVIDERS[id].name} account changed during the request.`);
     let result;
     try {
       result = program.parseResult(out);
@@ -496,11 +542,14 @@ function createAi({ dataDir, openExternal, onChange }) {
   async function test(id) {
     check(id);
     if (accounts[id].test.state === 'running') return snapshot();
+    const generation = generations[id];
     set(id, { test: { state: 'running' } });
     try {
       const { text, model, ms } = await complete(id, { system: TEST_SYSTEM, prompt: TEST_PROMPT });
-      set(id, { test: { state: 'ok', text, model, ms } });
+      if (generations[id] === generation) set(id, { test: { state: 'ok', text, model, ms } });
     } catch (err) {
+      // A sign-in or sign-out since then stopped this test; its card has moved on.
+      if (generations[id] !== generation) return snapshot();
       set(id, { test: { state: 'error', message: err.message } });
       // A failure can mean the sign-in ended (expired or revoked); show the real status.
       refresh(id);
