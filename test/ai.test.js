@@ -2,11 +2,14 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { test } = require('node:test');
 const {
   findClaude,
   findCodex,
   findSignInUrl,
+  launch,
   parseClaudeResult,
   parseClaudeStatus,
   parseCodexEvents,
@@ -78,4 +81,38 @@ test('reads a Codex answer from its events', () => {
   const failed = [{ type: 'turn.started' }, { type: 'turn.failed', error: { message: 'The model `x` does not exist' } }];
   assert.throws(() => parseCodexEvents(failed.map((e) => JSON.stringify(e)).join('\n')), /does not exist/);
   assert.throws(() => parseCodexEvents(''), /no answer/);
+});
+
+test('a program counts as finished when it exits, even if something it started keeps its output open', async () => {
+  // Sign-in commands open a browser, which can get their output pipes and keep them open
+  // for as long as it runs. The helper here stands in for the browser for 4 s.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tnt-ai-'));
+  const program = { bin: process.execPath, home: path.join(dir, 'home'), workDir: path.join(dir, 'work'), env: {} };
+  const script = path.join(dir, 'opens-helper.js');
+  fs.writeFileSync(
+    script,
+    `const { spawn } = require('node:child_process');
+if (process.platform === 'win32') {
+  // How Windows programs open a browser: \`start\` passes the pipes on.
+  spawn('cmd.exe', ['/d', '/s', '/c', 'start "" /b "' + process.execPath + '" -e "setTimeout(Object, 4000)"'], {
+    stdio: 'inherit',
+    windowsVerbatimArguments: true,
+  });
+} else {
+  spawn(process.execPath, ['-e', 'setTimeout(Object, 4000)'], { stdio: 'inherit', detached: true }).unref();
+}
+console.log('started');
+`,
+  );
+  const started = Date.now();
+  const out = await launch(program, [script]).done;
+  assert.equal(out.code, 0);
+  assert.match(out.stdout, /started/);
+  assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms: waited for the helper instead of the program`);
+});
+
+test('a program that runs too long is stopped', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tnt-ai-'));
+  const program = { bin: process.execPath, home: path.join(dir, 'home'), workDir: path.join(dir, 'work'), env: {} };
+  await assert.rejects(launch(program, ['-e', 'setTimeout(() => {}, 10000)'], { timeout: 300 }).done, (err) => err.timedOut === true);
 });

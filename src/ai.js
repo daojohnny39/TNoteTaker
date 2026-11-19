@@ -27,6 +27,8 @@ const STATUS_TIMEOUT = 30_000;
 const SIGN_IN_TIMEOUT = 10 * 60_000;
 const COMPLETE_TIMEOUT = 120_000;
 const MAX_OUTPUT = 1024 * 1024;
+// After a program exits, how long its last output may take to arrive.
+const EXIT_GRACE = 1000;
 const MAX_CODE_LENGTH = 2000;
 // Sign-in pages the app may open in the browser; the programs print these.
 const SIGN_IN_HOSTS = ['claude.com', 'claude.ai', 'platform.claude.com', 'auth.openai.com'];
@@ -252,20 +254,38 @@ function launch(program, args, { input = '', timeout, onOutput } = {}) {
   if (input !== null) proc.stdin.end(input, 'utf8');
 
   const done = new Promise((resolve, reject) => {
+    let exited = null;
+    let graceTimer = null;
+    let finished = false;
     const timer = timeout
       ? setTimeout(() => {
           timedOut = true;
           proc.kill();
         }, timeout)
       : null;
-    proc.on('error', (err) => {
+    const finish = (err) => {
+      if (finished) return;
+      finished = true;
       clearTimeout(timer);
-      reject(err);
+      clearTimeout(graceTimer);
+      // Let go of the pipes: a browser the program opened may still hold the other end.
+      proc.stdout.destroy();
+      proc.stderr.destroy();
+      if (err) reject(err);
+      else if (timedOut) reject(Object.assign(new Error('timed out'), { timedOut: true }));
+      else resolve({ ...exited, stdout, stderr });
+    };
+    proc.once('error', (err) => finish(err));
+    // 'close' waits for the output pipes to close, which never happens while a browser
+    // the program started holds them (the sign-in commands open one). So the exit
+    // counts, after a moment for the last output to arrive.
+    proc.once('exit', (code, signal) => {
+      exited = { code, signal };
+      graceTimer = setTimeout(finish, EXIT_GRACE);
     });
-    proc.on('close', (code, signal) => {
-      clearTimeout(timer);
-      if (timedOut) reject(Object.assign(new Error('timed out'), { timedOut: true }));
-      else resolve({ code, signal, stdout, stderr });
+    proc.once('close', (code, signal) => {
+      exited ??= { code, signal };
+      finish();
     });
   });
   return { proc, done };
@@ -505,6 +525,8 @@ module.exports = {
   parseClaudeStatus,
   parseCodexStatus,
   findSignInUrl,
+  launch,
+  programFor,
   parseClaudeResult,
   parseCodexEvents,
 };
