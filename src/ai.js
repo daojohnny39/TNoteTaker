@@ -97,7 +97,7 @@ function findClaude() {
 // Why a provider's program wasn't found.
 function missingMessage(id) {
   if (id === 'claude' && underRosetta()) {
-    return 'Claude needs the Apple silicon build of this app, and this copy runs under Rosetta. Install Node.js for Apple silicon, delete node_modules, then run npm install.';
+    return 'Claude needs the Apple silicon build of this app, and this copy runs under Rosetta. Quit TNoteTaker and install Node.js for Apple silicon. Then, in the clone, delete node_modules and run npm install, and npm run mac-app if you open the app from Applications.';
   }
   return `${PROVIDERS[id].name} support isn't installed. Run npm install.`;
 }
