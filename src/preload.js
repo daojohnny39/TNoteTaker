@@ -11,4 +11,6 @@ contextBridge.exposeInMainWorld('tnt', {
   onUpdateStatus: (callback) => ipcRenderer.on('update:status', (_event, update) => callback(update)),
   checkForUpdates: () => ipcRenderer.invoke('update:check'),
   installUpdate: () => ipcRenderer.invoke('update:install'),
+  getBranches: () => ipcRenderer.invoke('update:branches'),
+  switchBranch: (branch) => ipcRenderer.invoke('update:switch', branch),
 });

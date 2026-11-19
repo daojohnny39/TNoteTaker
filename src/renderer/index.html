@@ -11,38 +11,73 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">TNoteTaker <span class="brand-sub">live transcript</span></div>
+    <div class="brand">
+      TNoteTaker <span class="brand-sub">live transcript</span>
+      <button id="branch-badge" class="branch-badge" hidden></button>
+    </div>
     <div class="topbar-right">
       <div class="status" id="status" data-state="starting">
         <span class="status-dot"></span><span id="status-text">Loading model…</span>
       </div>
       <button id="update-btn" class="btn ghost small update">Check for updates</button>
+      <button id="settings-btn" class="btn ghost small icon" title="Settings" aria-label="Settings" aria-pressed="false">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/>
+          <circle cx="12" cy="12" r="3"/>
+        </svg>
+      </button>
     </div>
   </header>
 
-  <section class="controls">
-    <button id="start-btn" class="btn primary" disabled>Start microphone</button>
-    <select id="mic-select" class="select" title="Microphone">
-      <option value="">Default microphone</option>
-    </select>
-    <label class="btn" id="file-btn" aria-disabled="true">
-      Open recording…
-      <input type="file" id="file-input" accept="audio/*,video/*" hidden disabled>
-    </label>
-    <div class="meter" title="Input level"><div class="meter-fill" id="meter-fill"></div></div>
-    <span class="source" id="source"></span>
-    <div class="spacer"></div>
-    <button id="copy-btn" class="btn ghost">Copy</button>
-    <button id="clear-btn" class="btn ghost">Clear</button>
-  </section>
-
   <p class="notice" id="notice" hidden></p>
 
-  <main class="transcript" id="transcript">
-    <div class="doc" id="doc">
-      <p class="empty" id="empty">Start the microphone and talk, or drop a lecture recording here.</p>
-    </div>
-  </main>
+  <div class="workspace">
+    <section class="controls" id="controls">
+      <button id="start-btn" class="btn primary" disabled>Start microphone</button>
+      <select id="mic-select" class="select" title="Microphone">
+        <option value="">Default microphone</option>
+      </select>
+      <label class="btn" id="file-btn" aria-disabled="true">
+        Open recording…
+        <input type="file" id="file-input" accept="audio/*,video/*" hidden disabled>
+      </label>
+      <div class="meter" title="Input level"><div class="meter-fill" id="meter-fill"></div></div>
+      <span class="source" id="source"></span>
+      <div class="spacer"></div>
+      <button id="copy-btn" class="btn ghost">Copy</button>
+      <button id="clear-btn" class="btn ghost">Clear</button>
+    </section>
+
+    <main class="transcript" id="transcript">
+      <div class="doc" id="doc">
+        <p class="empty" id="empty">Start the microphone and talk, or drop a lecture recording here.</p>
+      </div>
+    </main>
+
+    <!-- Covers the controls and transcript, which keep running underneath. -->
+    <section class="settings" id="settings" aria-labelledby="settings-title" tabindex="-1" hidden>
+      <div class="settings-inner">
+        <div class="settings-head">
+          <h1 id="settings-title">Settings</h1>
+          <button id="settings-done" class="btn ghost small">Done</button>
+        </div>
+
+        <section class="setting">
+          <h2 id="branch-heading">Update branch</h2>
+          <p class="setting-help">
+            TNoteTaker installs updates from this branch on GitHub. Switch to a test branch to try changes
+            before they reach main, then switch back.
+          </p>
+          <div class="branch-list" id="branch-list" role="radiogroup" aria-labelledby="branch-heading"></div>
+          <p class="setting-note" id="branch-note"></p>
+          <div class="setting-actions">
+            <button id="switch-btn" class="btn primary" disabled>Switch</button>
+            <button id="refresh-branches" class="btn ghost">Refresh</button>
+          </div>
+        </section>
+      </div>
+    </section>
+  </div>
 
   <footer class="stats">
     <span id="stat-model">Model —</span>

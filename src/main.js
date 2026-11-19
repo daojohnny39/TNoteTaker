@@ -26,8 +26,9 @@ const FOCUS_CHECK_GAP = 15_000;
 // `npm start -- --file lecture.mp3 [--mute]` transcribes a recording as if it were live.
 const startupFile = argValue('--file');
 const startupMuted = process.argv.includes('--mute');
-// Set by the app itself when it restarts after an update.
+// Set by the app itself when it restarts after an update or a branch switch.
 const updatedFrom = argValue('--updated-from');
+const switched = process.argv.includes('--switched');
 
 let win = null;
 let server = null; // { proc, port }
@@ -53,7 +54,7 @@ function setStatus(patch) {
   send('whisper:status', status);
 }
 
-const updater = createUpdater({ root: ROOT, updatedFrom, onChange: (update) => send('update:status', update) });
+const updater = createUpdater({ root: ROOT, updatedFrom, switched, onChange: (update) => send('update:status', update) });
 let lastUpdateCheck = 0;
 
 function checkForUpdates() {
@@ -62,20 +63,26 @@ function checkForUpdates() {
 }
 
 // Restarts with the same command line, minus the flags that only make sense once.
-function restartAfterUpdate(from) {
+function restartAfterUpdate(from, { switchedBranch = false } = {}) {
   const args = [];
   const argv = process.argv.slice(1);
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === '--file' || argv[i] === '--updated-from') i++;
-    else if (argv[i] !== '--mute') args.push(argv[i]);
+    else if (argv[i] !== '--mute' && argv[i] !== '--switched') args.push(argv[i]);
   }
-  app.relaunch({ args: [...args, '--updated-from', from] });
+  app.relaunch({ args: [...args, '--updated-from', from, ...(switchedBranch ? ['--switched'] : [])] });
   app.quit();
 }
 
 async function installUpdate() {
   const result = await updater.install();
   if (result.ok) restartAfterUpdate(result.from);
+  return result;
+}
+
+async function switchBranch(branch) {
+  const result = await updater.switchTo(branch);
+  if (result.ok) restartAfterUpdate(result.from, { switchedBranch: true });
   return result;
 }
 
@@ -268,6 +275,8 @@ app.whenReady().then(() => {
   ipcMain.handle('update:status', () => updater.status());
   ipcMain.handle('update:check', () => checkForUpdates());
   ipcMain.handle('update:install', () => installUpdate());
+  ipcMain.handle('update:branches', () => updater.branches());
+  ipcMain.handle('update:switch', (_event, branch) => switchBranch(branch));
 
   createWindow();
   startServer().catch((err) => setStatus({ state: 'error', message: err.message }));

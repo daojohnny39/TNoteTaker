@@ -47,15 +47,30 @@ Linux: `npm run setup` fetches only the model. Build whisper.cpp yourself and pu
 
 ## Updates
 
-The app updates itself from the `main` branch on GitHub, but only when you say so. It checks at launch, every minute, and when you switch back to its window. When there's something new, the button in the top-right corner changes to **Update available** (hover it to see what changed).
+The app updates itself from GitHub, but only when you say so. It follows `main` unless you pick a test branch in Settings (below). It checks at launch, every minute, and when you switch back to its window. When there's something new, the button in the top-right corner changes to **Update available** (hover it to see what changed).
 
 - **Installing takes two clicks.** Click **Update available**, then confirm. The confirmation lists the changes and warns if restarting would clear a transcript. Nothing installs without it.
 - **What an update does:** pulls the new code, runs `npm install` if `package.json` changed, and restarts the app. The footer shows the current version, and after the restart a banner lists what changed.
 - The button is locked while transcribing.
-- It only fast-forwards. It won't update a copy that has uncommitted changes to tracked files, has commits on `main` that aren't on GitHub, or is on another branch. It says why instead.
+- It only fast-forwards. It won't update a copy that has uncommitted changes to tracked files or commits that aren't on GitHub. It says why instead.
 - If `npm install` fails, the update is undone, so the code always matches the installed packages.
 - Git does the download, so it uses your normal git sign-in for the private repo. It never opens a sign-in prompt; if git can't reach GitHub, the button's tooltip says so.
 - If an update changes `scripts/setup.mjs` (a new whisper.cpp build or model), run `npm run setup` yourself.
+
+### Testing a branch
+
+To try changes before they reach `main`, push them to a branch, then switch a copy of the app to it:
+
+1. Push the branch to GitHub.
+2. In the app, click the gear in the top-right corner (or press Cmd/Ctrl+,) to open **Settings**.
+3. Under **Update branch**, pick the branch and click **Switch to …**, then confirm. The app checks out the branch, runs `npm install` if the packages differ, and restarts.
+
+While a copy follows a test branch, a yellow badge with the branch name sits next to the title, and **Update available** installs new commits from that branch. When you're done, switch back to `main` the same way. If the branch gets deleted on GitHub (for example after merging it), the update button turns into **Switch to main**.
+
+- **The app follows the branch the clone is on.** Checking out a branch with git does the same thing as switching in Settings.
+- **Switching is refused** if the copy has uncommitted changes, or if its local copy of that branch has commits that aren't on GitHub.
+- **Force-pushed branches don't update.** Updates only fast-forward, so after a force-push the copy reports commits that aren't on GitHub. Fix it in the clone with `git reset --hard origin/<branch>`.
+- **A branch that breaks startup** leaves no Settings to switch back with. In the clone, run `git checkout main` and open the app again.
 
 ## How it works
 
@@ -65,7 +80,7 @@ The app updates itself from the `main` branch on GitHub, but only when you say s
   - After 0.7 s of quiet, or 15 s of continuous talk, it makes a final pass, commits the text and drops that audio.
   - The last ~200 characters of committed text go to Whisper as a prompt, which keeps spelling and style consistent.
 - Silence never reaches Whisper, because Whisper tends to invent text when given silence.
-- `src/updater.js` handles updates: `git fetch`, then `git merge --ff-only origin/main`, then `npm install --no-save` when the packages changed.
+- `src/updater.js` handles updates and branch switches: `git fetch`, then `git merge --ff-only origin/<branch>` (or `git checkout -B <branch> origin/<branch>` for a switch), then `npm install --no-save` when the packages changed.
 
 ## Measured speed (Nov 18, 2026, 72 s test lecture)
 

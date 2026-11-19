@@ -445,6 +445,8 @@ const transcript = {
 
 let status = { state: 'starting' };
 let mode = 'idle'; // 'idle' | 'mic' | 'file'
+let startingInput = false; // a mic or recording is opening but mode hasn't changed yet
+let changingCode = false; // an update or branch switch was confirmed; the app restarts after it
 let fileName = '';
 let level = 0;
 let startupFile = null;
@@ -466,13 +468,16 @@ function showNotice(message, kind = 'error') {
   notice.hidden = !message;
 }
 
+// While new code installs, nothing may start transcribing: the restart would lose it.
+const codeLocked = () => changingCode || update.state === 'installing' || update.state === 'restarting';
+
 function refreshControls() {
-  const ready = status.state === 'ready';
-  startBtn.disabled = !ready && mode === 'idle';
+  const canStart = status.state === 'ready' && !codeLocked() && !startingInput;
+  startBtn.disabled = mode === 'idle' && !canStart;
   startBtn.textContent = mode === 'idle' ? 'Start microphone' : 'Stop';
   startBtn.classList.toggle('stop', mode !== 'idle');
-  fileInput.disabled = !ready;
-  fileBtn.setAttribute('aria-disabled', String(!ready));
+  fileInput.disabled = !canStart;
+  fileBtn.setAttribute('aria-disabled', String(!canStart));
   $('clear-btn').disabled = mode !== 'idle' || transcriber.busy;
   if (mode === 'idle') $('source').textContent = transcriber.busy ? 'Finishing…' : '';
   renderUpdate();
@@ -489,10 +494,23 @@ function applyStatus(next) {
   playStartupFile();
 }
 
+// Runs `open` with the update button locked, since mode is still 'idle' meanwhile.
+async function opening(open) {
+  startingInput = true;
+  refreshControls();
+  try {
+    return await open();
+  } finally {
+    startingInput = false;
+    refreshControls();
+  }
+}
+
 async function startMic() {
+  if (codeLocked() || startingInput) return;
   showNotice('');
   try {
-    await audio.startMic(micSelect.value);
+    await opening(() => audio.startMic(micSelect.value));
   } catch (err) {
     showNotice(`Couldn't open the microphone: ${err.message}`);
     return;
@@ -505,10 +523,11 @@ async function startMic() {
 }
 
 async function startFile(name, data, muted = false) {
+  if (codeLocked() || startingInput) return;
   if (mode !== 'idle') stopInput();
   showNotice('');
   try {
-    await audio.startFile(data, { muted, onEnded: stopInput });
+    await opening(() => audio.startFile(data, { muted, onEnded: stopInput }));
   } catch (err) {
     showNotice(`Couldn't play ${name}: ${err.message || 'unsupported format'}`);
     return;
@@ -588,7 +607,9 @@ window.addEventListener('drop', async (event) => {
   event.preventDefault();
   document.body.classList.remove('dragging');
   const file = event.dataTransfer.files[0];
-  if (file && status.state === 'ready') startFile(file.name, await file.arrayBuffer());
+  if (!file || status.state !== 'ready') return;
+  closeSettings();
+  startFile(file.name, await file.arrayBuffer());
 });
 
 navigator.mediaDevices.addEventListener('devicechange', refreshMics);
@@ -596,16 +617,25 @@ navigator.mediaDevices.addEventListener('devicechange', refreshMics);
 // ---------------------------------------------------------------------------
 // Updates from GitHub (src/updater.js does the work in the main process).
 
+const DEFAULT_BRANCH = 'main';
 const updateBtn = $('update-btn');
+const branchBadge = $('branch-badge');
 let update = { state: 'idle' };
 let showUpToDateUntil = 0;
 let updateNoticeShown = false;
 
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const isTranscribing = () => mode !== 'idle' || transcriber.busy || startingInput;
+
+// A deleted test branch offers a way back to main from the update button.
+const offersMain = ({ state, gone, branch }) => state === 'missing' && gone && branch !== DEFAULT_BRANCH;
+
 function renderUpdate() {
-  const { state, version, behind, commits = [], message } = update;
-  const transcribing = mode !== 'idle' || transcriber.busy;
+  const { state, version, branch, behind, commits = [], message } = update;
+  const transcribing = isTranscribing();
   let label = 'Check for updates';
   let title = message || 'Check GitHub for a newer version';
+  const from = branch && branch !== DEFAULT_BRANCH ? `the ${branch} branch` : 'GitHub';
 
   if (state === 'checking') {
     label = 'Checking…';
@@ -613,6 +643,9 @@ function renderUpdate() {
     label = message;
   } else if (state === 'unavailable') {
     label = 'Updates off';
+  } else if (state === 'missing') {
+    label = offersMain(update) ? `Switch to ${DEFAULT_BRANCH}` : 'Updates off';
+    if (offersMain(update)) title = transcribing ? 'Stop transcribing to switch branches.' : `${message}\nClick to switch back to ${DEFAULT_BRANCH}.`;
   } else if (state === 'current') {
     if (Date.now() < showUpToDateUntil) label = 'Up to date';
     title = `Up to date (${version}). Click to check again.`;
@@ -621,7 +654,7 @@ function renderUpdate() {
     title = transcribing
       ? 'Stop transcribing to update.'
       : [
-          `${behind} new change${behind === 1 ? '' : 's'} on GitHub:`,
+          `${plural(behind, 'new change')} on ${from}:`,
           ...commits.map((c) => `• ${c.subject}`),
           '',
           'Click to install. It asks before restarting.',
@@ -630,41 +663,87 @@ function renderUpdate() {
 
   updateBtn.textContent = label;
   updateBtn.title = title;
-  updateBtn.classList.toggle('ready', state === 'available');
+  updateBtn.classList.toggle('ready', state === 'available' || offersMain(update));
   updateBtn.disabled =
-    state === 'checking' || state === 'installing' || state === 'restarting' || (state === 'available' && transcribing);
+    state === 'checking' ||
+    state === 'installing' ||
+    state === 'restarting' ||
+    ((state === 'available' || offersMain(update)) && transcribing);
   $('stat-version').textContent = version ? `Version ${version}` : '';
+
+  const testing = Boolean(branch) && branch !== DEFAULT_BRANCH;
+  branchBadge.hidden = !testing;
+  branchBadge.textContent = testing ? branch : '';
+  branchBadge.title = testing ? `Updates come from the ${branch} branch, not ${DEFAULT_BRANCH}. Click to change.` : '';
+  renderSwitch();
 }
 
 function applyUpdateStatus(next) {
   update = next;
   if (next.justUpdated && !updateNoticeShown) {
     updateNoticeShown = true;
-    const { to, count, subjects } = next.justUpdated;
+    const { to, branch, switched, count, subjects } = next.justUpdated;
+    const what = switched ? `Switched to the ${branch} branch (version ${to})` : `Updated to version ${to}`;
     const more = count > subjects.length ? `\n• and ${count - subjects.length} more` : '';
-    showNotice([`Updated to version ${to}:`, ...subjects.map((s) => `• ${s}`)].join('\n') + more, 'info');
+    showNotice(subjects.length ? [`${what}:`, ...subjects.map((s) => `• ${s}`)].join('\n') + more : `${what}.`, 'info');
   }
   renderUpdate();
 }
 
+const clearsTranscript = () =>
+  transcript.plainText() ? ['Restarting clears the transcript on screen. Copy it first if you still need it.'] : [];
+
 // Updates only ever install from the button, and only after this confirmation.
 async function installUpdate() {
-  if (mode !== 'idle' || transcriber.busy) return;
-  const { behind, commits = [] } = update;
+  if (isTranscribing()) return;
+  const { behind, commits = [], branch } = update;
+  const from = branch && branch !== DEFAULT_BRANCH ? `the ${branch} branch` : 'GitHub';
   const lines = [
-    `Install ${behind} new change${behind === 1 ? '' : 's'} from GitHub?`,
+    `Install ${plural(behind, 'new change')} from ${from}?`,
     '',
     ...commits.map((c) => `• ${c.subject}`),
     ...(behind > commits.length ? [`• and ${behind - commits.length} more`] : []),
     '',
     'TNoteTaker will restart.',
+    ...clearsTranscript(),
   ];
-  if (transcript.plainText()) lines.push('Restarting clears the transcript on screen. Copy it first if you still need it.');
   if (!window.confirm(lines.join('\n'))) return;
+  changeCode(() => window.tnt.installUpdate());
+}
+
+// Locks out transcribing from the confirmation on. On success the app restarts,
+// so only failures come back here.
+async function changeCode(install) {
+  if (isTranscribing()) return;
+  changingCode = true;
   showNotice('');
-  const result = await window.tnt.installUpdate();
-  // On success the app restarts, so only failures come back here.
-  if (!result.ok) showNotice(result.message);
+  refreshControls();
+  let result;
+  try {
+    result = await install();
+  } catch (err) {
+    result = { ok: false, message: err.message };
+  }
+  if (result.ok) return;
+  changingCode = false;
+  showNotice(result.message);
+  refreshControls();
+}
+
+// Branch switches install code too, so they also wait for this confirmation.
+async function switchBranch(target, reason = '') {
+  if (isTranscribing()) return;
+  const lines = [
+    ...(reason ? [reason, ''] : []),
+    `Switch TNoteTaker to the ${target} branch?`,
+    '',
+    target === DEFAULT_BRANCH
+      ? `It installs the code on ${DEFAULT_BRANCH} and restarts. Updates then come from ${DEFAULT_BRANCH} again.`
+      : `It installs the code on ${target} and restarts. Updates then come from ${target} until you switch back to ${DEFAULT_BRANCH} in Settings.`,
+    ...clearsTranscript(),
+  ];
+  if (!window.confirm(lines.join('\n'))) return;
+  changeCode(() => window.tnt.switchBranch(target));
 }
 
 updateBtn.addEventListener('click', async () => {
@@ -672,13 +751,158 @@ updateBtn.addEventListener('click', async () => {
     installUpdate();
     return;
   }
+  if (offersMain(update)) {
+    switchBranch(DEFAULT_BRANCH, `The ${update.branch} branch was deleted from GitHub.`);
+    return;
+  }
   const result = await window.tnt.checkForUpdates();
   if (result.state === 'current') {
     showUpToDateUntil = Date.now() + 2500;
     renderUpdate();
     setTimeout(renderUpdate, 2600);
-  } else if (result.state === 'error' || result.state === 'unavailable') {
+  } else if (result.state === 'error' || result.state === 'unavailable' || result.state === 'missing') {
     showNotice(result.message);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Settings: which GitHub branch this copy follows for updates.
+
+const settings = $('settings');
+const settingsBtn = $('settings-btn');
+const branchList = $('branch-list');
+const switchBtn = $('switch-btn');
+let branchInfo = null; // { current, branches, message } from the main process, null while loading
+let pickedBranch = null;
+let branchesRequest = 0;
+
+const settingsOpen = () => !settings.hidden;
+
+function openSettings() {
+  if (settingsOpen()) return;
+  settings.hidden = false;
+  // The controls and transcript stay live underneath but can't be reached.
+  $('controls').inert = true;
+  $('transcript').inert = true;
+  settingsBtn.setAttribute('aria-pressed', 'true');
+  settings.focus();
+  loadBranches();
+}
+
+function closeSettings() {
+  if (!settingsOpen()) return;
+  settings.hidden = true;
+  $('controls').inert = false;
+  $('transcript').inert = false;
+  settingsBtn.setAttribute('aria-pressed', 'false');
+  settingsBtn.focus();
+}
+
+async function loadBranches() {
+  const request = ++branchesRequest;
+  branchInfo = null;
+  pickedBranch = null;
+  renderBranches();
+  let info;
+  try {
+    info = await window.tnt.getBranches();
+  } catch (err) {
+    info = { current: null, branches: [], message: `Couldn't list branches: ${err.message}` };
+  }
+  if (request !== branchesRequest) return; // a newer refresh is on its way
+  branchInfo = info;
+  pickedBranch = info.current;
+  renderBranches();
+}
+
+function branchRow({ name, date, subject, local }, current) {
+  const row = document.createElement('label');
+  row.className = 'branch';
+  const input = document.createElement('input');
+  input.type = 'radio';
+  input.name = 'branch';
+  input.value = name;
+  input.checked = name === pickedBranch;
+  input.disabled = Boolean(local);
+  input.addEventListener('change', () => {
+    pickedBranch = name;
+    renderSwitch();
+  });
+
+  const nameEl = document.createElement('span');
+  nameEl.className = 'branch-name';
+  nameEl.textContent = name;
+  nameEl.title = name;
+
+  const tag = document.createElement('span');
+  tag.className = 'branch-tag';
+  if (name === current) {
+    tag.textContent = 'Current';
+    tag.classList.add('current');
+  } else if (name === DEFAULT_BRANCH) {
+    tag.textContent = 'Default';
+  }
+  // Only the current branch can be missing from GitHub's list.
+  const deleted = local && update.state === 'missing' && update.gone && update.branch === name;
+  if (local) {
+    tag.textContent = deleted ? 'Current · deleted from GitHub' : 'Current · not on GitHub';
+    tag.classList.add('warn');
+  }
+
+  const meta = document.createElement('span');
+  meta.className = 'branch-meta';
+  if (deleted) meta.textContent = `Deleted on GitHub (usually after merging), so no more updates come. Switch to ${DEFAULT_BRANCH}.`;
+  else if (local) meta.textContent = 'Only on this computer, so there are no updates to get.';
+  else meta.textContent = `${subject} · ${date}`;
+  meta.title = meta.textContent;
+
+  row.append(input, nameEl, tag, meta);
+  return row;
+}
+
+function renderBranches() {
+  const note = $('branch-note');
+  if (!branchInfo) {
+    branchList.replaceChildren();
+    note.textContent = 'Loading branches from GitHub…';
+    renderSwitch();
+    return;
+  }
+  const { current, branches, message } = branchInfo;
+  const rows = [...branches];
+  // A branch that was never pushed, or was deleted from GitHub, still shows as current.
+  if (current && !rows.some((b) => b.name === current)) rows.unshift({ name: current, local: true });
+  branchList.replaceChildren(...rows.map((row) => branchRow(row, current)));
+
+  if (message) note.textContent = message;
+  else if (branches.length <= 1) note.textContent = `Only ${DEFAULT_BRANCH} is on GitHub. Push a branch and it shows up here.`;
+  else note.textContent = '';
+  renderSwitch();
+}
+
+function renderSwitch() {
+  const target = branchInfo && pickedBranch && pickedBranch !== branchInfo.current ? pickedBranch : null;
+  const busy = codeLocked();
+  switchBtn.textContent = target ? `Switch to ${target}` : 'Switch';
+  switchBtn.disabled = !target || busy || isTranscribing();
+  switchBtn.title = target && isTranscribing() ? 'Stop transcribing to switch branches.' : '';
+  $('refresh-branches').disabled = !branchInfo || busy;
+}
+
+settingsBtn.addEventListener('click', () => (settingsOpen() ? closeSettings() : openSettings()));
+branchBadge.addEventListener('click', openSettings);
+$('settings-done').addEventListener('click', closeSettings);
+$('refresh-branches').addEventListener('click', loadBranches);
+switchBtn.addEventListener('click', () => {
+  if (pickedBranch) switchBranch(pickedBranch);
+});
+
+window.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && settingsOpen()) {
+    closeSettings();
+  } else if (event.key === ',' && (event.metaKey || event.ctrlKey)) {
+    event.preventDefault();
+    settingsOpen() ? closeSettings() : openSettings();
   }
 });
 
