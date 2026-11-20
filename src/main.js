@@ -3,15 +3,32 @@
 // Electron main process: runs whisper-server (whisper.cpp) in the background and
 // forwards audio chunks from the window to it. A second background process
 // (voice-worker.js) makes voice prints, so the window can tell speakers apart.
-// ai.js signs in to the Claude and ChatGPT accounts that will write notes.
+// account.js signs in to the TNoteTaker account, which devices.js uses to find
+// the student's other computers, so one can run Whisper for another. ai.js signs
+// in to the Claude and ChatGPT accounts that will write notes.
 
-const { app, BrowserWindow, dialog, ipcMain, nativeTheme, session, shell, systemPreferences, utilityProcess } = require('electron');
+const {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  nativeTheme,
+  powerSaveBlocker,
+  safeStorage,
+  session,
+  shell,
+  systemPreferences,
+  utilityProcess,
+} = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const { createAccount } = require('./account');
 const { createAi } = require('./ai');
+const { createDevices } = require('./devices');
+const { collectSpecs } = require('./specs');
 const { createUpdater } = require('./updater');
 const { encodeWav, WavWriter } = require('./wav');
 
@@ -46,11 +63,24 @@ const startupMuted = process.argv.includes('--mute');
 const updatedFrom = argValue('--updated-from');
 const switched = process.argv.includes('--switched');
 
+// A second copy on one computer (for trying out offloading) needs its own data
+// folder, so it gets its own sign-in and device id: TNT_USER_DATA=<folder>.
+if (process.env.TNT_USER_DATA) app.setPath('userData', path.resolve(process.env.TNT_USER_DATA));
+// When one computer runs Whisper for another, the two connect directly over
+// WebRTC (renderer/remote.js). Chromium hides this computer's own addresses
+// behind mDNS names, which only resolve on the same network; with them, the
+// other computer can also connect through a VPN such as Tailscale. Only the
+// account's own computers ever see them.
+app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns');
+
 let win = null;
 let server = null; // { proc, port }
 let voiceWorker = null; // { proc, pending: Map<id, { resolve, reject, timer }>, nextId }
 let prefs = null; // loaded once the app is ready
 let ai = null; // AI accounts, created once the app is ready
+let account = null; // the TNoteTaker account, created once the app is ready
+let devices = null; // the account's other computers, created once the app is ready
+let servingBlocker = null; // keeps this computer awake while it runs Whisper for another
 let status = {
   state: 'starting',
   message: 'Loading model…',
@@ -73,6 +103,8 @@ function send(channel, payload) {
 function setStatus(patch) {
   status = { ...status, ...patch };
   send('whisper:status', status);
+  // The account's other computers see whether this one can run Whisper for them.
+  devices?.update({ engine: { state: status.state, backend: status.backend || '' } });
 }
 
 const updater = createUpdater({ root: ROOT, updatedFrom, switched, onChange: (update) => send('update:status', update) });
@@ -118,11 +150,16 @@ function cleanPrefs(input) {
   if (typeof input.showStats === 'boolean') out.showStats = input.showStats;
   if (typeof input.micId === 'string' && input.micId.length <= 512) out.micId = input.micId;
   if (typeof input.filterVoices === 'boolean') out.filterVoices = input.filterVoices;
+  // Which computer runs Whisper: '' for this one, or another computer's device id.
+  if (typeof input.engineDevice === 'string' && /^([0-9a-f-]{36})?$/.test(input.engineDevice)) out.engineDevice = input.engineDevice;
+  // Its name, to show while it's offline.
+  if (typeof input.engineDeviceName === 'string') out.engineDeviceName = input.engineDeviceName.slice(0, 80);
+  if (typeof input.shareEngine === 'boolean') out.shareEngine = input.shareEngine;
   return out;
 }
 
 function loadPrefs() {
-  const defaults = { theme: 'system', showStats: false, micId: '', filterVoices: true };
+  const defaults = { theme: 'system', showStats: false, micId: '', filterVoices: true, engineDevice: '', engineDeviceName: '', shareEngine: true };
   try {
     return { ...defaults, ...cleanPrefs(JSON.parse(fs.readFileSync(prefsFile(), 'utf8'))) };
   } catch {
@@ -142,6 +179,7 @@ function applyTheme() {
 function setPrefs(patch) {
   prefs = { ...prefs, ...cleanPrefs(patch) };
   applyTheme();
+  devices?.update({ sharing: prefs.shareEngine });
   try {
     fs.mkdirSync(path.dirname(prefsFile()), { recursive: true });
     fs.writeFileSync(prefsFile(), JSON.stringify(prefs, null, 2));
@@ -333,7 +371,9 @@ async function startServer() {
     try {
       const res = await fetch(`http://127.0.0.1:${port}/health`);
       if (res.ok) {
-        setStatus({ state: 'ready', message: 'Ready', backend: detectBackend(log) });
+        const backend = detectBackend(log);
+        setStatus({ state: 'ready', message: 'Ready', backend });
+        publishSpecs(backend, log);
         return;
       }
     } catch {
@@ -344,6 +384,33 @@ async function startServer() {
   if (server?.proc === proc) {
     setStatus({ state: 'error', message: 'whisper-server took too long to load the model.' });
   }
+}
+
+// Tells the account's other computers what hardware runs Whisper here, so they
+// can tell whether it's fast enough for them (specs.js).
+function publishSpecs(backend, log) {
+  collectSpecs({ backend, log })
+    .then((specs) => devices?.update({ specs }))
+    .catch((err) => console.error(`Couldn't read this computer's specs: ${err.message}`));
+}
+
+// Keeps this computer from sleeping while it runs Whisper for another.
+function setServing(names) {
+  const list = Array.isArray(names) ? names.filter((name) => typeof name === 'string').map((name) => name.slice(0, 80)).slice(0, 8) : [];
+  devices?.update({ serving: list });
+  if (list.length && servingBlocker === null) servingBlocker = powerSaveBlocker.start('prevent-app-suspension');
+  else if (!list.length && servingBlocker !== null) {
+    powerSaveBlocker.stop(servingBlocker);
+    servingBlocker = null;
+  }
+}
+
+function focusWindow() {
+  if (!win || win.isDestroyed()) return;
+  if (win.isMinimized()) win.restore();
+  win.show();
+  win.focus();
+  if (process.platform === 'darwin') app.focus({ steal: true });
 }
 
 async function transcribe({ pcm, prompt, final }) {
@@ -518,15 +585,51 @@ app.whenReady().then(() => {
   ipcMain.handle('ai:submit-code', (_event, id, code) => ai.submitCode(id, code));
   ipcMain.handle('ai:sign-out', (_event, id) => ai.signOut(id));
   ipcMain.handle('ai:test', (_event, id) => ai.test(id));
+  ipcMain.handle('account:status', () => account.status());
+  ipcMain.handle('account:google', () => account.signInWithGoogle());
+  ipcMain.handle('account:reopen', () => account.reopenGooglePage());
+  ipcMain.handle('account:cancel', () => account.cancel());
+  ipcMain.handle('account:sign-in', (_event, { email, password } = {}) => account.signIn(email, password));
+  ipcMain.handle('account:sign-up', (_event, { email, password } = {}) => account.signUp(email, password));
+  ipcMain.handle('account:reset', (_event, email) => account.resetPassword(email));
+  ipcMain.handle('account:new-password', (_event, password) => account.setNewPassword(password));
+  ipcMain.handle('account:skip-new-password', () => account.skipNewPassword());
+  ipcMain.handle('account:sign-out', () => account.signOut());
+  ipcMain.handle('devices:status', () => devices.status());
+  ipcMain.handle('devices:signal', (_event, message) => devices.signal(message));
+  ipcMain.handle('devices:serving', (_event, names) => setServing(names));
 
   prefs = loadPrefs();
   applyTheme();
+  const userData = app.getPath('userData');
+  devices = createDevices({
+    dataDir: userData,
+    getClient: () => account?.client,
+    onChange: (list) => send('devices:status', list),
+    onSignal: (message) => send('devices:signal', message),
+  });
+  devices.update({ sharing: prefs.shareEngine });
+  publishSpecs(null, '');
+  account = createAccount({
+    dataDir: path.join(userData, 'account'),
+    configFile: path.join(__dirname, 'account-config.json'),
+    safeStorage,
+    openExternal: (url) => shell.openExternal(url),
+    focusApp: focusWindow,
+    onChange: (next) => {
+      send('account:status', next);
+      // Signed in (even offline): find the account's other computers.
+      if (next.state === 'signed-in' || next.state === 'new-password') devices.start(next.user.id);
+      else if (next.state !== 'loading') devices.stop();
+    },
+  });
   ai = createAi({
     dataDir: path.join(app.getPath('userData'), 'ai'),
     openExternal: (url) => shell.openExternal(url),
     onChange: (accounts) => send('ai:status', accounts),
   });
   createWindow();
+  account.init();
   ai.refreshAll();
   startServer().catch((err) => setStatus({ state: 'error', message: err.message }));
   try {
@@ -541,6 +644,8 @@ app.whenReady().then(() => {
 app.on('window-all-closed', () => app.quit());
 app.on('will-quit', () => {
   ai?.stopAll();
+  account?.stop();
+  devices?.stop();
   if (server) {
     const { proc } = server;
     server = null;

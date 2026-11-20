@@ -31,4 +31,22 @@ contextBridge.exposeInMainWorld('tnt', {
   submitSignInCode: (id, code) => ipcRenderer.invoke('ai:submit-code', id, code),
   signOut: (id) => ipcRenderer.invoke('ai:sign-out', id),
   testAi: (id) => ipcRenderer.invoke('ai:test', id),
+  // The TNoteTaker account (account.js).
+  getAccount: () => ipcRenderer.invoke('account:status'),
+  onAccount: (callback) => ipcRenderer.on('account:status', (_event, status) => callback(status)),
+  continueWithGoogle: () => ipcRenderer.invoke('account:google'),
+  reopenGooglePage: () => ipcRenderer.invoke('account:reopen'),
+  cancelAccountWait: () => ipcRenderer.invoke('account:cancel'),
+  signInWithEmail: (email, password) => ipcRenderer.invoke('account:sign-in', { email, password }),
+  createAccount: (email, password) => ipcRenderer.invoke('account:sign-up', { email, password }),
+  resetPassword: (email) => ipcRenderer.invoke('account:reset', email),
+  setNewPassword: (password) => ipcRenderer.invoke('account:new-password', password),
+  skipNewPassword: () => ipcRenderer.invoke('account:skip-new-password'),
+  signOutAccount: () => ipcRenderer.invoke('account:sign-out'),
+  // The account's other computers, and the WebRTC messages between them (devices.js).
+  getDevices: () => ipcRenderer.invoke('devices:status'),
+  onDevices: (callback) => ipcRenderer.on('devices:status', (_event, status) => callback(status)),
+  sendSignal: (message) => ipcRenderer.invoke('devices:signal', message),
+  onSignal: (callback) => ipcRenderer.on('devices:signal', (_event, message) => callback(message)),
+  setServing: (names) => ipcRenderer.invoke('devices:serving', names),
 });

@@ -17,6 +17,9 @@
 // Every frame is also kept in a Recording (recording.js) on the same timeline,
 // so a paragraph's timestamp plays its words back, and the toolbar saves the
 // audio as a WAV file.
+//
+// Passes go to `engine`: this computer's Whisper, or another of the student's
+// computers that's signed in to the same account (remote.js).
 
 const SAMPLE_RATE = 16000;
 const FRAME = 1600; // 100 ms
@@ -74,6 +77,7 @@ registerProcessor('frame-collector', FrameCollector);
 `;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+let streamCount = 0; // each new transcript timeline gets its own number, for remote.js
 
 function cleanText(text) {
   return text
@@ -208,6 +212,7 @@ class Transcriber {
     this.changeCheckedAt = 0; // frame the last voice-change check ran at
     this.sameVoiceAt = 0; // frame of the last check that heard one voice
     this.changeSuspected = false; // the last check heard a new voice
+    this.stream = ++streamCount; // tells this timeline's audio apart from an earlier one's
     // Every frame received since the transcript began. It always holds exactly
     // droppedFrames + frames frames, so its time is the transcript's time.
     this.recording = new Recordings.Recording();
@@ -460,9 +465,10 @@ class Transcriber {
     let prompt = this.history.slice(-PROMPT_CHARS);
     if (prompt.length === PROMPT_CHARS) prompt = prompt.slice(prompt.indexOf(' ') + 1);
 
-    const { text, ms } = await window.tnt.transcribe(pcm, prompt, final);
+    // `from` is where the audio starts on the transcript's timeline, in samples.
+    const { text, ms, where } = await engine.transcribe({ stream: this.stream, from: this.droppedFrames * FRAME, pcm, prompt, final });
     this.coveredFrames = this.droppedFrames + frames;
-    this.transcript.passStats(ms, frames / FRAMES_PER_SECOND);
+    this.transcript.passStats(ms, frames / FRAMES_PER_SECOND, where);
     return text;
   }
 
@@ -1037,8 +1043,8 @@ const transcript = {
     return `Lecture ${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}.${pad(d.getMinutes())}`;
   },
 
-  passStats(ms, seconds) {
-    lastPass = { ms, seconds };
+  passStats(ms, seconds, where) {
+    lastPass = { ms, seconds, where };
     renderStats();
   },
 
@@ -1130,8 +1136,8 @@ let changingCode = false; // an update or branch switch was confirmed; the app r
 let fileName = '';
 let level = 0;
 let startupFile = null;
-let lastPass = null; // { ms, seconds } of the latest Whisper pass
-let prefs = { theme: 'system', showStats: false, micId: '', filterVoices: true };
+let lastPass = null; // { ms, seconds, where } of the latest Whisper pass; where: the other computer's name, or ''
+let prefs = { theme: 'system', showStats: false, micId: '', filterVoices: true, engineDevice: '', engineDeviceName: '', shareEngine: true };
 
 const transcriber = new Transcriber(transcript);
 const audio = new AudioInput((frame) => {
@@ -1169,7 +1175,7 @@ function announce(message) {
 const codeLocked = () => changingCode || update.state === 'installing' || update.state === 'restarting';
 
 function refreshControls() {
-  const canStart = status.state === 'ready' && !codeLocked() && !startingInput;
+  const canStart = engineReady() && !codeLocked() && !startingInput;
   const live = mode !== 'idle';
   document.body.dataset.mode = mode;
 
@@ -1190,6 +1196,7 @@ function refreshControls() {
   renderEmpty();
   renderStats();
   renderUpdate();
+  renderLoginSettings();
 }
 
 // One line of state next to the record button when it isn't recording.
@@ -1201,6 +1208,8 @@ function renderDockStatus() {
   else if (codeLocked()) text = 'Updating, then restarting…';
   else if (startingInput) text = 'Opening…';
   else if (transcriber.busy) text = 'Finishing the last sentence…';
+  else if (engineReady()) text = '';
+  else if (link?.state === 'connecting') text = `Connecting to ${link.device.name}…`;
   else if (status.state === 'starting') text = 'Loading the speech model…';
   else if (status.state === 'error') {
     text = 'Speech engine unavailable';
@@ -1246,6 +1255,12 @@ function renderEmpty() {
     state = 'listening';
     title = mode === 'file' ? `Playing ${fileName}` : 'Listening';
     text = 'Text appears here as soon as someone speaks.';
+  } else if (engineReady()) {
+    state = 'ready';
+  } else if (link?.state === 'connecting') {
+    state = 'starting';
+    title = 'Getting ready';
+    text = `Connecting to ${link.device.name}. Record unlocks in a moment.`;
   } else if (status.state === 'starting') {
     title = 'Getting ready';
     text = 'Loading the speech model. Record unlocks in a moment.';
@@ -1281,7 +1296,8 @@ function renderStats() {
   $('about-backend').textContent =
     status.backend || (status.state === 'error' ? 'Not running' : 'Starting…');
   if (!prefs.showStats) return;
-  $('stat-engine').textContent = status.backend ? `${status.model} on ${status.backend}` : status.model || '';
+  if (lastPass?.where) $('stat-engine').textContent = `${status.model} on ${lastPass.where}`;
+  else $('stat-engine').textContent = status.backend ? `${status.model} on ${status.backend}` : status.model || '';
   if (lastPass) {
     const { ms, seconds } = lastPass;
     const speed = (seconds * 1000) / Math.max(ms, 1);
@@ -1293,8 +1309,9 @@ function renderStats() {
 
 function applyStatus(next) {
   status = next;
-  if (next.state === 'error' && mode !== 'idle') stopInput();
+  if (next.state === 'error' && mode !== 'idle' && !engineReady()) stopInput();
   refreshControls();
+  renderEngine();
   playStartupFile();
 }
 
@@ -1311,7 +1328,7 @@ async function opening(open) {
 }
 
 async function startMic() {
-  if (codeLocked() || startingInput) return;
+  if (codeLocked() || startingInput || !signedIn()) return;
   // The microphone would hear the speakers and transcribe them.
   player.pause();
   showNotice('');
@@ -1319,6 +1336,11 @@ async function startMic() {
     await opening(() => audio.startMic(micSelect.value));
   } catch (err) {
     showNotice(`Couldn't open the microphone: ${err.message}`);
+    return;
+  }
+  // Signed out while the microphone was opening: the sign-in screen covers Stop.
+  if (!signedIn()) {
+    audio.stop();
     return;
   }
   forgetUndo();
@@ -1329,7 +1351,7 @@ async function startMic() {
 }
 
 async function startFile(name, data, muted = false) {
-  if (codeLocked() || startingInput) return;
+  if (codeLocked() || startingInput || !signedIn()) return;
   if (mode !== 'idle') stopInput();
   player.pause();
   showNotice('');
@@ -1337,6 +1359,10 @@ async function startFile(name, data, muted = false) {
     await opening(() => audio.startFile(data, { muted, onEnded: stopInput }));
   } catch (err) {
     showNotice(`Couldn't play ${name}: ${err.message || 'unsupported format'}`);
+    return;
+  }
+  if (!signedIn()) {
+    audio.stop();
     return;
   }
   forgetUndo();
@@ -1367,7 +1393,7 @@ async function refreshMics() {
 }
 
 function playStartupFile() {
-  if (!startupFile || status.state !== 'ready') return;
+  if (!startupFile || !engineReady() || !signedIn()) return;
   const { name, data, muted } = startupFile;
   startupFile = null;
   startFile(name, data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength), muted);
@@ -1719,7 +1745,7 @@ scroller.addEventListener('scroll', renderJump, { passive: true });
 
 window.addEventListener('dragover', (event) => {
   event.preventDefault();
-  document.body.classList.add('dragging');
+  if (signedIn()) document.body.classList.add('dragging');
 });
 window.addEventListener('dragleave', (event) => {
   if (!event.relatedTarget) document.body.classList.remove('dragging');
@@ -1728,7 +1754,7 @@ window.addEventListener('drop', async (event) => {
   event.preventDefault();
   document.body.classList.remove('dragging');
   const file = event.dataTransfer.files[0];
-  if (!file || status.state !== 'ready') return;
+  if (!file || !engineReady() || !signedIn()) return;
   closeSettings();
   startFile(file.name, await file.arrayBuffer());
 });
@@ -1934,6 +1960,7 @@ let focusBeforeSettings = null;
 const settingsOpen = () => settings.classList.contains('open');
 
 function openSettings(section) {
+  if (!signedIn()) return;
   if (!settingsOpen()) {
     focusBeforeSettings = document.activeElement;
     settings.inert = false;
@@ -1946,6 +1973,8 @@ function openSettings(section) {
     settings.focus({ preventScroll: true });
     loadBranches();
     refreshAccounts();
+    renderLoginSettings();
+    renderEngine();
   }
   if (section) $(section).scrollIntoView({ block: 'start', behavior: scrollBehavior() });
 }
@@ -1955,7 +1984,7 @@ function closeSettings() {
   settings.classList.remove('open');
   scrim.classList.remove('open');
   settings.inert = true;
-  $('app').inert = false;
+  $('app').inert = !signedIn();
   holdToast('settings', false);
   settingsBtn.setAttribute('aria-expanded', 'false');
   // The element that had focus may have been hidden or disabled meanwhile (e.g. a toast).
@@ -2089,6 +2118,7 @@ function renderPrefs() {
   for (const input of themeInputs) input.checked = input.value === prefs.theme;
   $('stats-toggle').checked = prefs.showStats;
   $('voices-toggle').checked = prefs.filterVoices !== false;
+  $('share-toggle').checked = prefs.shareEngine !== false;
   if (voices.enabled !== (prefs.filterVoices !== false)) transcript.renderTurns(voices.setEnabled(prefs.filterVoices !== false));
   renderStats();
 }
@@ -2115,6 +2145,10 @@ for (const input of themeInputs) {
 }
 $('stats-toggle').addEventListener('change', (event) => setPrefs({ showStats: event.target.checked }));
 $('voices-toggle').addEventListener('change', (event) => setPrefs({ filterVoices: event.target.checked }));
+$('share-toggle').addEventListener('change', (event) => {
+  setPrefs({ shareEngine: event.target.checked });
+  if (!event.target.checked) host.dropAll('Sharing was turned off on that computer.');
+});
 
 // ---------------------------------------------------------------------------
 // AI accounts in Settings: the Claude or ChatGPT plan that will write notes. The
@@ -2261,6 +2295,497 @@ function refreshAccounts() {
 }
 
 // ---------------------------------------------------------------------------
+// The TNoteTaker account. Everyone signs in the first time the app opens
+// (src/account.js does the work); the sign-in screen covers the app until then.
+
+const gate = $('gate');
+let login = { state: 'loading', user: null, busy: null, message: '', notice: '', waiting: null };
+let gateMode = 'sign-in'; // 'sign-in' | 'sign-up' | 'reset'
+let gateProblem = ''; // a mistake in the form, caught before anything was sent
+let gateFocus = ''; // the step that last got focus, so a re-render doesn't steal it
+
+const signedIn = () => login.state === 'signed-in';
+
+const GATE_MODES = {
+  'sign-in': {
+    title: 'Sign in to TNoteTaker',
+    sub: 'Your account links the computers you use TNoteTaker on, so one can run the speech model for another.',
+    submit: 'Sign in',
+    other: 'Create an account',
+    password: 'current-password',
+  },
+  'sign-up': {
+    title: 'Create your account',
+    sub: 'Use at least 8 characters for your password.',
+    submit: 'Create account',
+    other: 'I already have an account',
+    password: 'new-password',
+  },
+  reset: {
+    title: 'Reset your password',
+    sub: 'We’ll email you a link to choose a new one.',
+    submit: 'Send the link',
+    other: 'Back to sign in',
+    password: null,
+  },
+};
+
+const BUSY_TEXT = {
+  google: 'Opening Google in your browser…',
+  finishing: 'Finishing sign-in…',
+  'sign-in': 'Signing in…',
+  'sign-up': 'Creating your account…',
+  reset: 'Sending the link…',
+  'new-password': 'Saving your password…',
+  'sign-out': 'Signing out…',
+};
+
+// What the sign-in screen shows while the browser or an email link is open.
+function waitingText({ kind, email }) {
+  if (kind === 'google') return { title: 'Continue in your browser', sub: 'Finish signing in on the Google page that opened. This screen moves on by itself.' };
+  if (kind === 'confirm') {
+    return { title: 'Check your email', sub: `We sent a link to ${email}. Open it on this computer to finish creating your account.` };
+  }
+  return { title: 'Check your email', sub: `We sent a link to ${email}. Open it on this computer to choose a new password.` };
+}
+
+function setGateNote(text, kind = '') {
+  const note = $('gate-note');
+  note.dataset.kind = kind;
+  if (kind === 'busy' && text) {
+    const spinner = document.createElement('i');
+    spinner.className = 'spinner';
+    const label = document.createElement('span');
+    label.textContent = text;
+    note.replaceChildren(spinner, label);
+  } else {
+    note.textContent = text;
+  }
+}
+
+function renderGate() {
+  const { state, busy, waiting } = login;
+  document.body.dataset.account = state;
+  const show = state !== 'signed-in' && state !== 'loading';
+  const wasShown = !gate.hidden;
+  gate.hidden = !show;
+  // Nothing in the app can be reached until the account is signed in.
+  $('app').inert = !signedIn() || settingsOpen();
+  renderLoginSettings();
+  if (!show) {
+    gateFocus = '';
+    if (wasShown) recordBtn.disabled ? settingsBtn.focus({ preventScroll: true }) : recordBtn.focus({ preventScroll: true });
+    return;
+  }
+  if (settingsOpen()) closeSettings();
+
+  let step = 'choose';
+  let title = GATE_MODES[gateMode].title;
+  let sub = GATE_MODES[gateMode].sub;
+  if (state === 'unavailable') {
+    step = '';
+    title = 'Accounts aren’t set up';
+    sub = login.message;
+  } else if (state === 'new-password') {
+    step = 'new-password';
+    title = 'Choose a new password';
+    sub = login.user?.email ? `For ${login.user.email}. Use at least 8 characters.` : 'Use at least 8 characters.';
+  } else if (waiting) {
+    step = 'wait';
+    ({ title, sub } = waitingText(waiting));
+  }
+  $('gate-title').textContent = title;
+  $('gate-sub').textContent = sub;
+  $('step-choose').hidden = step !== 'choose';
+  $('step-wait').hidden = step !== 'wait';
+  $('step-new-password').hidden = step !== 'new-password';
+
+  const mode = GATE_MODES[gateMode];
+  $('password-field').hidden = !mode.password;
+  $('gate-password').autocomplete = mode.password || 'off';
+  $('email-submit').textContent = mode.submit;
+  $('gate-switch').textContent = mode.other;
+  $('gate-forgot').hidden = gateMode !== 'sign-in';
+  $('gate-reopen').hidden = waiting?.kind !== 'google';
+  $('gate-cancel').textContent = waiting?.kind === 'google' ? 'Cancel' : 'Back to sign in';
+
+  for (const control of gate.querySelectorAll('button, input')) control.disabled = Boolean(busy);
+
+  if (busy) setGateNote(BUSY_TEXT[busy] || 'Working…', 'busy');
+  else if (gateProblem) setGateNote(gateProblem, 'warn');
+  else if (login.message && state !== 'unavailable') setGateNote(login.message, 'warn');
+  else if (login.notice) setGateNote(login.notice, 'ok');
+  else setGateNote('');
+
+  // Focus the first field when a step appears, not on every update.
+  const focusKey = `${step}:${gateMode}`;
+  if (!busy && focusKey !== gateFocus) {
+    gateFocus = focusKey;
+    const first = step === 'choose' ? ($('gate-email').value ? ($('password-field').hidden ? $('email-submit') : $('gate-password')) : $('google-btn'))
+      : step === 'wait' ? $('gate-cancel')
+      : step === 'new-password' ? $('gate-new-password')
+      : null;
+    first?.focus({ preventScroll: true });
+  }
+}
+
+// Runs a request to the main process. A mistake it catches before sending comes
+// back as { ok: false, message } without a status change, so it's shown here.
+async function loginAction(request) {
+  gateProblem = '';
+  let result;
+  try {
+    result = await request();
+  } catch (err) {
+    result = { ok: false, message: err.message };
+  }
+  if (!result?.ok && result?.message && result.message !== login.message) gateProblem = result.message;
+  renderGate();
+  return result;
+}
+
+function applyLogin(next) {
+  const wasSignedIn = signedIn();
+  login = next;
+  // Signed out mid-lecture (the session was revoked elsewhere): the sign-in screen
+  // covers Stop, so stop here. The transcript and recording stay.
+  if (wasSignedIn && !signedIn() && login.state !== 'loading' && (mode !== 'idle' || startingInput)) {
+    stopInput();
+    showNotice('Transcription stopped because this computer was signed out. The transcript and recording are still here.', 'info');
+  }
+  if (next.busy) gateProblem = '';
+  if (signedIn() && !wasSignedIn) {
+    $('gate-password').value = '';
+    $('gate-new-password').value = '';
+    gateMode = 'sign-in';
+  }
+  renderGate();
+  syncLink();
+  playStartupFile();
+}
+
+function setGateMode(next) {
+  gateMode = next;
+  gateProblem = '';
+  renderGate();
+}
+
+$('google-btn').addEventListener('click', () => loginAction(() => window.tnt.continueWithGoogle()));
+$('gate-reopen').addEventListener('click', () => loginAction(() => window.tnt.reopenGooglePage()));
+$('gate-cancel').addEventListener('click', () => loginAction(() => window.tnt.cancelAccountWait()));
+$('gate-switch').addEventListener('click', () => setGateMode(gateMode === 'sign-in' ? 'sign-up' : 'sign-in'));
+$('gate-forgot').addEventListener('click', () => setGateMode('reset'));
+$('gate-skip').addEventListener('click', () => loginAction(() => window.tnt.skipNewPassword()));
+for (const input of gate.querySelectorAll('input')) {
+  input.addEventListener('input', () => {
+    if (!gateProblem) return;
+    gateProblem = '';
+    renderGate();
+  });
+}
+
+$('email-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  const email = $('gate-email').value;
+  const password = $('gate-password').value;
+  if (gateMode === 'sign-in') loginAction(() => window.tnt.signInWithEmail(email, password));
+  else if (gateMode === 'sign-up') loginAction(() => window.tnt.createAccount(email, password));
+  else loginAction(() => window.tnt.resetPassword(email));
+});
+
+$('step-new-password').addEventListener('submit', (event) => {
+  event.preventDefault();
+  loginAction(() => window.tnt.setNewPassword($('gate-new-password').value));
+});
+
+// The Account section in Settings.
+function renderLoginSettings() {
+  const user = login.user;
+  $('login-email').textContent = user?.email || 'Signed in';
+  $('login-line').textContent = user?.provider === 'google' ? 'Signed in with Google' : 'Signed in with email and password';
+  const button = $('sign-out-btn');
+  const busy = isTranscribing();
+  button.disabled = busy || login.busy === 'sign-out';
+  button.title = busy ? 'Stop transcribing to sign out.' : '';
+}
+
+$('sign-out-btn').addEventListener('click', async () => {
+  if (isTranscribing()) return;
+  const result = await loginAction(() => window.tnt.signOutAccount());
+  if (result && !result.ok && result.message) showNotice(`Couldn’t sign out: ${result.message}`);
+});
+
+// ---------------------------------------------------------------------------
+// Where Whisper runs: this computer, or another computer signed in to the same
+// account (remote.js links the two). The pick is a preference. Each pass goes
+// to the other computer while the link is up, and to this one otherwise, so a
+// dropped link never stops a lecture as long as this computer can transcribe.
+
+let devices = { self: null, state: 'offline', message: '', devices: [] };
+let link = null; // RemoteLink to the picked computer, while it's connecting or connected
+let linkWasUp = false; // `link` got connected at some point
+let linkRetry = null; // timer for the next try after a link failed
+let linkFailures = 0;
+let linkMessage = ''; // why the last link failed
+let lostDuringLecture = false; // a link dropped while transcribing; say so when it's back
+const LINK_RETRY = [2000, 5000, 10_000, 30_000];
+
+// This computer's side: other computers on the account can send it audio.
+const host = new Remote.RemoteHost({
+  signal: (message) => window.tnt.sendSignal(message),
+  transcribe: (pcm, prompt, final) => window.tnt.transcribe(pcm, prompt, final),
+  refusal: () => {
+    if (prefs.shareEngine === false) return 'Sharing is turned off on that computer.';
+    if (status.state !== 'ready') return 'Its speech model isn’t ready.';
+    return '';
+  },
+  onChange: () => {
+    window.tnt.setServing(host.serving()).catch(() => {});
+    renderEngine();
+  },
+});
+
+const pickedDevice = () => (prefs.engineDevice ? devices.devices.find((d) => d.id === prefs.engineDevice) || null : null);
+
+// Whether a pass can run now, here or on the other computer.
+const engineReady = () => status.state === 'ready' || link?.state === 'connected';
+
+// Picks the engine for one pass. Resolves to { text, ms, where }, where `where`
+// names the other computer ('' for this one).
+const engine = {
+  async transcribe(request) {
+    const remote = link?.state === 'connected' ? link : null;
+    if (remote) {
+      try {
+        return { ...(await remote.transcribe(request)), where: remote.device.name };
+      } catch (err) {
+        // A broken link has already failed and retries by itself; this pass runs here.
+        if (status.state !== 'ready') throw new Error(`${err.message} This computer’s speech engine isn’t running either.`);
+      }
+    }
+    if (status.state !== 'ready') throw new Error(status.message || 'The speech engine isn’t ready.');
+    return { ...(await window.tnt.transcribe(request.pcm, request.prompt, request.final)), where: '' };
+  },
+};
+
+// Opens or closes the link so it matches the pick and the other computer's state.
+function syncLink() {
+  // While the account channel reconnects, the other computers can't be seen, but
+  // a direct link that's already up doesn't need the channel: keep it. It ends
+  // by itself if the other computer really went away.
+  if (signedIn() && devices.state === 'connecting' && link && link.device.id === prefs.engineDevice) {
+    refreshControls();
+    renderEngine();
+    return;
+  }
+  const target = signedIn() && devices.state === 'online' ? pickedDevice() : null;
+  const usable = Boolean(target?.check?.ok);
+  if (link && (!usable || link.device.id !== target.id)) {
+    const old = link;
+    const wasUp = old.state === 'connected';
+    link = null;
+    old.end();
+    // The other computer closed TNoteTaker, or can't run Whisper anymore, mid-lecture.
+    if (wasUp && mode !== 'idle' && (!target || target.id === old.device.id)) {
+      lostDuringLecture = true;
+      const why = target ? `${old.device.name} can’t run Whisper right now (${target.check.reason.toLowerCase()}).` : `${old.device.name} went offline.`;
+      if (status.state === 'ready') showNotice(`${why} Transcribing on this computer until it’s back.`, 'info');
+    }
+  }
+  if (!usable) {
+    clearTimeout(linkRetry);
+    linkRetry = null;
+    linkFailures = 0;
+  } else if (!link && !linkRetry) {
+    openLink(target);
+  }
+  refreshControls();
+  renderEngine();
+}
+
+function openLink(target) {
+  linkWasUp = false;
+  link = new Remote.RemoteLink({
+    device: { id: target.id, name: target.name },
+    signal: (message) => window.tnt.sendSignal(message),
+    onState: onLinkState,
+  });
+  link.connect();
+}
+
+function onLinkState(changed) {
+  if (changed !== link) return;
+  const name = changed.device.name;
+  if (changed.state === 'connected') {
+    linkWasUp = true;
+    linkFailures = 0;
+    linkMessage = '';
+    if (lostDuringLecture) {
+      lostDuringLecture = false;
+      showNotice('');
+      if (mode !== 'idle') toast(`Transcribing on ${name} again`);
+    }
+    // A recording given on the command line waits for an engine; this one will do.
+    playStartupFile();
+  } else if (changed.state === 'failed' || changed.state === 'closed') {
+    link = null;
+    linkMessage = changed.message;
+    // Without this computer's engine, the next pass stops transcription and says why.
+    if (linkWasUp && mode !== 'idle' && status.state === 'ready') {
+      lostDuringLecture = true;
+      showNotice(`${changed.message} Transcribing on this computer until it’s back.`, 'info');
+    }
+    const delay = LINK_RETRY[Math.min(linkFailures, LINK_RETRY.length - 1)];
+    linkFailures++;
+    clearTimeout(linkRetry);
+    linkRetry = setTimeout(() => {
+      linkRetry = null;
+      syncLink();
+    }, delay);
+  }
+  refreshControls();
+  renderEngine();
+}
+
+function applyDevices(next) {
+  devices = next;
+  if (devices.state === 'offline') host.dropAll('That computer signed out.');
+  syncLink();
+}
+
+// A WebRTC message from another of the account's computers.
+function applySignal(message) {
+  if (link && message.sid === link.sid && message.from === link.device.id) link.handleSignal(message);
+  else host.handleSignal(message);
+}
+
+function deviceRow({ id, name, tag, tagKind, meta, usable }) {
+  const row = document.createElement('label');
+  row.className = 'device';
+  row.dataset.usable = String(usable);
+  const input = document.createElement('input');
+  input.type = 'radio';
+  input.name = 'engine-device';
+  input.value = id;
+  input.checked = id === (prefs.engineDevice || '');
+  input.disabled = !usable && !input.checked;
+  input.addEventListener('change', () => {
+    const device = devices.devices.find((d) => d.id === id);
+    setPrefs({ engineDevice: id, engineDeviceName: device?.name || '' });
+    linkFailures = 0;
+    clearTimeout(linkRetry);
+    linkRetry = null;
+    syncLink();
+  });
+
+  const nameEl = document.createElement('span');
+  nameEl.className = 'device-name';
+  nameEl.textContent = name;
+  nameEl.title = name;
+  const tagEl = document.createElement('span');
+  tagEl.className = `device-tag${tagKind ? ` ${tagKind}` : ''}`;
+  tagEl.textContent = tag || '';
+  const metaEl = document.createElement('span');
+  metaEl.className = 'device-meta';
+  metaEl.textContent = meta;
+  row.append(input, nameEl, tagEl, metaEl);
+  return row;
+}
+
+// The Speech engine section in Settings: which computer runs Whisper.
+function renderEngine() {
+  const picked = prefs.engineDevice || '';
+  const remoteUp = link?.state === 'connected';
+  const rows = [];
+
+  // This computer, which also takes over whenever the other one can't.
+  let localMeta = status.backend || 'Starting…';
+  if (status.state === 'starting') localMeta = 'Loading the speech model…';
+  else if (status.state === 'error') localMeta = status.message || 'The speech model isn’t running.';
+  const localInUse = !remoteUp && status.state === 'ready';
+  rows.push(
+    deviceRow({
+      id: '',
+      name: 'This computer',
+      tag: localInUse ? (picked ? 'In use for now' : 'In use') : '',
+      tagKind: localInUse ? (picked ? 'warn' : 'on') : '',
+      meta: localMeta,
+      usable: true,
+    }),
+  );
+
+  for (const device of devices.devices) {
+    const { ok, reason, summary } = device.check;
+    const isPicked = device.id === picked;
+    let tag = '';
+    let tagKind = '';
+    if (isPicked && remoteUp) {
+      tag = 'In use';
+      tagKind = 'on';
+    } else if (isPicked && link?.state === 'connecting') {
+      tag = 'Connecting…';
+    } else if (isPicked && !ok) {
+      tag = 'Unavailable';
+      tagKind = 'warn';
+    } else if (device.serving.length && !isPicked) {
+      tag = 'Busy';
+    }
+    rows.push(deviceRow({ id: device.id, name: device.name, tag, tagKind, meta: ok ? summary : [reason, summary].filter(Boolean).join(' · '), usable: ok }));
+  }
+
+  // The picked computer while it's not in the list: offline, or still linked
+  // while the account channel reconnects.
+  if (picked && !devices.devices.some((d) => d.id === picked)) {
+    const up = remoteUp && link.device.id === picked;
+    rows.push(
+      deviceRow({
+        id: picked,
+        name: (up ? link.device.name : prefs.engineDeviceName) || 'Your other computer',
+        tag: up ? 'In use' : 'Offline',
+        tagKind: up ? 'on' : 'warn',
+        meta: up ? 'Connected directly.' : 'TNoteTaker isn’t open there, or it’s signed out.',
+        usable: up,
+      }),
+    );
+  }
+  $('device-list').replaceChildren(...rows);
+
+  // The line under the list: what's happening with the pick.
+  const pickedName = pickedDevice()?.name || prefs.engineDeviceName || 'your other computer';
+  const fallback = status.state === 'ready' ? ' Whisper runs on this computer until then.' : '';
+  let note = '';
+  let kind = '';
+  if (signedIn() && devices.state !== 'online') {
+    note = remoteUp ? `Whisper runs on ${pickedName}. Reconnecting to your account…` : devices.message || 'Looking for your other computers…';
+    kind = remoteUp ? 'ok' : devices.message ? 'warn' : '';
+  } else if (!picked && !devices.devices.length) {
+    note = 'Open TNoteTaker on another computer and sign in with this account, and it shows up here.';
+  } else if (picked && remoteUp) {
+    note = `Whisper runs on ${pickedName}. This computer only records.`;
+    kind = 'ok';
+  } else if (picked && link?.state === 'connecting') {
+    note = `Connecting to ${pickedName}…`;
+  } else if (picked && !pickedDevice()) {
+    note = `${pickedName} is offline.${fallback}`;
+    kind = 'warn';
+  } else if (picked && !pickedDevice().check.ok) {
+    note = `${pickedName} can’t run Whisper right now: ${pickedDevice().check.reason.toLowerCase()}.${fallback}`;
+    kind = 'warn';
+  } else if (picked && linkMessage) {
+    note = `${linkMessage} Trying again shortly.${fallback}`;
+    kind = 'warn';
+  }
+  const noteEl = $('device-note');
+  noteEl.textContent = note;
+  noteEl.dataset.kind = kind;
+
+  const serving = host.serving();
+  $('share-help').textContent = serving.length
+    ? `Transcribing for ${serving.join(' and ')} right now. TNoteTaker keeps this computer awake meanwhile.`
+    : 'While TNoteTaker is open here, your other computers can send it audio to transcribe. Only computers signed in to your account can.';
+}
+
+// ---------------------------------------------------------------------------
 // Live readouts: level bars, timer, file progress, lag and playback, a few times a second.
 
 const WAVE_BARS = 24;
@@ -2299,6 +2824,9 @@ setInterval(() => {
 window.tnt.onStatus(applyStatus);
 window.tnt.onUpdateStatus(applyUpdateStatus);
 window.tnt.onAiStatus(applyAccounts);
+window.tnt.onAccount(applyLogin);
+window.tnt.onDevices(applyDevices);
+window.tnt.onSignal(applySignal);
 voices = newVoiceFilter();
 (async () => {
   try {
@@ -2307,6 +2835,8 @@ voices = newVoiceFilter();
     // Defaults are fine.
   }
   renderPrefs();
+  applyLogin(await window.tnt.getAccount());
+  applyDevices(await window.tnt.getDevices());
   applyUpdateStatus(await window.tnt.getUpdateStatus());
   applyAccounts(await window.tnt.getAiStatus());
   try {

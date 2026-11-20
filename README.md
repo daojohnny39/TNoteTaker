@@ -6,6 +6,8 @@ It also tells voices apart. It keeps the instructor and questions about the lect
 
 Notes, diagrams and formats aren't built yet. So far it covers the speech-to-text step, and signing in to the Claude or ChatGPT account that will write the notes.
 
+Everyone signs in to a TNoteTaker account the first time they open it (Google, or email and password). The account links your computers: a laptop in class can send the audio to a desktop at home, which runs Whisper and sends the text back.
+
 ## Run it (Windows)
 
 ```
@@ -74,7 +76,14 @@ Linux: `npm run setup` fetches only the models. Build whisper.cpp yourself and p
 - **Keeping the text and audio:** the buttons in the top-right corner copy the transcript, save it as a text file, save the recording as a WAV file, or clear both. Clearing can be undone for a few seconds, until you record again.
   - The recording is the audio Whisper heard: 16 kHz mono, about 115 MB an hour. It's held in memory only, so closing the app, clearing, or installing an update throws it away. Save it first if you want it.
   - For a transcribed file, the saved recording is that 16 kHz copy, not the original file.
-- **Settings:** the gear in the top-right corner, or Cmd/Ctrl+,. It has the theme (System, Light or Dark), performance stats (pass speed and text lag), the microphone, updates and the speech engine details. Settings are saved in `preferences.json` in the app's user-data folder, not in the clone.
+- **Account:** the app opens on a sign-in screen until you sign in, once per computer. **Continue with Google** opens Google's page in your browser and comes back to the app by itself. Or use an email and password (**Create an account** the first time; it emails you a link to confirm). **Forgot your password?** emails a link that lets you choose a new one. Open the email links on the same computer, while the app is open. You stay signed in, offline too, until you click **Sign out** in Settings → Account.
+- **Running Whisper on another computer:** Settings → Speech engine lists **This computer** and every other computer where TNoteTaker is open and signed in to the same account. Pick one, and Whisper runs there: this computer only records, so it stays cool and its battery lasts. The text shows up as fast as that computer can make it (0.1 s a pass on an RTX 5070, plus the trip over the network).
+  - **Grayed out:** a computer that can't keep up with a live lecture. It needs a GPU (NVIDIA with 4 GB of memory, or a Mac with Apple silicon and 8 GB) and 8 GB of RAM. On a CPU, even a fast desktop chip falls 7–14 s behind (see Measured speed). A computer is also grayed out if TNoteTaker can't tell how much memory its GPU has, while its speech model is loading, if sharing is off there, or if it runs a version of TNoteTaker that can't talk to this one. The reason shows under its name.
+  - **The other computer:** TNoteTaker has to be open there. **Let my other computers use this one** (on by default) lets them send it audio; while one does, it says so there and keeps that computer awake.
+  - **If it drops out:** each pass goes to the other computer while it's connected and to this one otherwise, so the lecture keeps going on this computer and switches back when the other one returns. If this computer can't run Whisper either, transcription stops with a message.
+  - **The connection:** the two computers connect directly (WebRTC, encrypted), on the same network, over a VPN such as Tailscale, or across the internet when the networks allow it. Some campus networks block direct connections; there's no relay server yet, so then it stays on this computer. The audio never goes through TNoteTaker's servers.
+  - **Testing on one computer:** start a second copy with its own data folder, e.g. `set TNT_USER_DATA=%TEMP%\tnt-second` then `npm start`. Each copy is a separate computer to the account.
+- **Settings:** the gear in the top-right corner, or Cmd/Ctrl+,. It has your account, the theme (System, Light or Dark), performance stats (pass speed and text lag), the microphone, which computer runs Whisper, updates and the speech engine details. Settings are saved in `preferences.json` in the app's user-data folder, not in the clone.
 - **From the command line:** `npm start -- --file lecture.mp3 --mute` transcribes a file at startup. `--mute` skips playback through the speakers.
 - **Language:** English only, set by `LANGUAGE` in `src/main.js`.
 - **AI accounts:** Settings → AI accounts signs in to Claude (notes by Claude Haiku 5.5) or ChatGPT (notes by GPT-6 Luna), on your own plan. **Sign in** opens Claude's or OpenAI's sign-in page in your browser; approve there and the card shows the account. **Test** sends the model one short request and shows its answer and how long it took.
@@ -83,6 +92,17 @@ Linux: `npm run setup` fetches only the models. Build whisper.cpp yourself and p
   - **Other ways to sign in (Claude):** the card also offers an Anthropic Console account (billed by API use) or your organization's SSO, the same choices Claude Code itself has.
   - **The page didn't open:** click **Open the sign-in page**. For Claude, that page shows a code at the end: paste it into the box on the card.
   - **Plan limits:** this counts as app (programmatic) use of your plan. Anthropic bills that from a separate monthly credit, which you may need to claim on claude.ai; OpenAI counts it like Codex use.
+
+## Accounts (Supabase)
+
+The accounts live in the Supabase project `xufczihkbomoddxueizz` (free plan, organization "daojohnny39's Org", signed in with the daojohnny39 GitHub account). The app needs only its URL and publishable key, which are public and committed in `src/account-config.json`.
+
+- **Google sign-in** uses the OAuth client "TNoteTaker (Supabase)" in the Google Cloud project `tnotetaker` (daojohnny39@gmail.com). Its secret is stored only in Supabase (Authentication → Sign In / Providers → Google).
+  - **Testing mode:** the Google app is in Testing, so only its test users can sign in with Google (Google Auth Platform → Audience → Test users; up to 100). daojohnny39@gmail.com is on the list. Anyone else can use email and password. Publishing it for everyone needs a public home page and privacy policy for TNoteTaker (Google Auth Platform → Branding).
+- **Email:** sign-ups confirm their email. Supabase's built-in email service only sends to the project's team members and a few emails an hour, so other people's confirmation and reset emails need a real SMTP service first (Authentication → Emails → SMTP Settings).
+- **Settings:** Site URL `http://127.0.0.1`, redirect URLs `http://127.0.0.1:*/auth/callback` and `http://localhost:*/auth/callback`, passwords of at least 8 characters, Realtime limited to private channels.
+- **A new project** needs the same settings, plus `supabase/setup.sql` run once in its SQL editor.
+- **Free plan:** Supabase pauses a free project after a week without use. Restore it from the dashboard.
 
 ## Updates
 
@@ -123,6 +143,9 @@ While a copy follows a test branch, a yellow badge with the branch name sits nex
 - Voices: `src/voice-worker.js` runs in its own utility process and turns speech into voice prints (speaker embeddings) with NVIDIA's TitaNet small model through [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx). `app.js` takes a print of every finished utterance, and also every 0.5 s while someone talks: when the last 2 s sound unlike the 3 s before them twice in a row, a new voice came in without a pause, and the utterance is cut where the voice changed. `src/renderer/voices.js` groups prints into voices, picks the instructor, and decides what's kept (no DOM, so `npm test` covers it).
   - **Windows quirk:** Windows 11 ships an older `onnxruntime.dll` in System32 that Windows loads instead of the one sherpa-onnx brings, and the mismatch ends the process. The worker loads the right one by full path first, through [koffi](https://koffi.dev).
   - **Without the voice model** (or if it crashes or stops responding for 5 s), every voice is kept, as before. Settings → Voices says why.
+- `src/account.js` is the TNoteTaker account, run by Supabase (project in `src/account-config.json`; `TNT_SUPABASE_URL` and `TNT_SUPABASE_KEY` override it). Google sign-in and the links in Supabase's emails open in the browser and come back to a page the app serves on `127.0.0.1` at a random port, only while it waits (loopback redirect with PKCE). The session is saved in `account/session.bin` in the user-data folder, encrypted with Electron's `safeStorage` where the system has a keystore.
+- `src/devices.js` finds your other computers. Each copy joins the account's private Realtime channel, `devices:<user id>`, and says through Presence that it's open, whether it shares Whisper, and its hardware (`src/specs.js` reads the GPU from whisper.cpp's log, or `nvidia-smi`). `src/specs.js` also decides which computers are grayed out. The channel also carries the few messages that connect two copies. Only the account itself can join it: `supabase/setup.sql` has the policies, and the project allows private channels only.
+- `src/renderer/remote.js` connects two copies directly over a WebRTC data channel, using Google's and Cloudflare's public STUN servers. The computer that records sends 16-bit audio and gets text back; each pass sends only the audio the other computer doesn't have yet (about 32 KB/s while someone talks), since previews re-transcribe the growing utterance. The other computer runs each pass through its own `whisper-server`. Chromium normally hides a computer's own addresses behind mDNS names; the app turns that off (`WebRtcHideLocalIpsWithMdns`) so copies can also connect over Tailscale.
 - `src/ai.js` handles the AI accounts. It runs the Claude Code and Codex binaries from `node_modules` with their own data folders (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`): `claude auth login|status|logout` and `codex login|login status|logout` for the account, and one request per prompt (`claude -p --safe-mode --tools ""` with Haiku 5.5, `codex exec` with GPT-6 Luna). The app never reads the credentials; each program keeps its own (Claude Code uses the Keychain on macOS).
 - `src/updater.js` handles updates and branch switches: `git fetch`, then `git merge --ff-only origin/<branch>` (or `git checkout -B <branch> origin/<branch>` for a switch), then `npm install --no-save` when the packages changed.
 
