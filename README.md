@@ -84,6 +84,7 @@ Linux: `npm run setup` fetches only the models. Build whisper.cpp yourself and p
   - **The connection:** the two computers connect directly (WebRTC, encrypted), on the same network, over a VPN such as Tailscale, or across the internet when the networks allow it. Some campus networks block direct connections; there's no relay server yet, so then it stays on this computer. The audio never goes through TNoteTaker's servers.
   - **Testing on one computer:** start a second copy with its own data folder, e.g. `set TNT_USER_DATA=%TEMP%\tnt-second` then `npm start`. Each copy is a separate computer to the account.
 - **Settings:** the gear in the top-right corner, or Cmd/Ctrl+,. It has your account, the theme (System, Light or Dark), performance stats (pass speed and text lag), the microphone, which computer runs Whisper, updates and the speech engine details. Settings are saved in `preferences.json` in the app's user-data folder, not in the clone.
+  - **Simple and advanced:** Settings open in a simple view that leaves out the technical parts and words. **Advanced settings**, the switch pinned at the bottom, shows everything: performance stats (they only show under the record button while it's on), the speech model and each computer's GPU, Whisper's and git's own error messages, and the update branch. Clicking the branch badge turns it on.
 - **From the command line:** `npm start -- --file lecture.mp3 --mute` transcribes a file at startup. `--mute` skips playback through the speakers.
 - **Language:** English only, set by `LANGUAGE` in `src/main.js`.
 - **AI accounts:** Settings → AI accounts signs in to Claude (notes by Claude Haiku 5.5) or ChatGPT (notes by GPT-6 Luna), on your own plan. **Sign in** opens Claude's or OpenAI's sign-in page in your browser; approve there and the card shows the account. **Test** sends the model one short request and shows its answer and how long it took.
@@ -122,7 +123,7 @@ To try changes before they reach `main`, push them to a branch, then switch a co
 
 1. Push the branch to GitHub.
 2. In the app, click the gear in the top-right corner (or press Cmd/Ctrl+,) to open **Settings**, or click the branch badge.
-3. Under **Update branch**, pick the branch and click **Switch to …**, then confirm. The app checks out the branch, runs `npm install` if the packages differ, and restarts.
+3. Turn on **Advanced settings** at the bottom of Settings (the branch badge turns it on for you). Under **Update branch**, pick the branch and click **Switch to …**, then confirm. The app checks out the branch, runs `npm install` if the packages differ, and restarts.
 
 While a copy follows a test branch, a yellow badge with the branch name sits next to the title, and **Update available** installs new commits from that branch. When you're done, switch back to `main` the same way. If the branch gets deleted on GitHub (for example after merging it), a **Switch to main** button appears in the top-right corner.
 

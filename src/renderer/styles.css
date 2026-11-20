@@ -753,6 +753,12 @@ body.dragging .drop-box { transform: none; }
 .settings-head h2 { margin: 0; font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
 .settings-body { flex: 1; overflow-y: auto; padding: 0 24px 32px; }
 
+/* Settings show a simple view unless Advanced settings, the switch pinned at the
+   bottom, is on. Pinned, it stays put while the view above it changes. */
+.settings:not(.advanced) .adv-only,
+.settings.advanced .simple-only { display: none; }
+.settings-foot { flex: none; padding: 14px 24px 16px; border-top: 1px solid var(--line); }
+
 .group { padding: 18px 0 20px; }
 .group + .group { border-top: 1px solid var(--line); }
 .group h3 { margin: 0 0 14px; color: var(--muted); font-size: 12px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
@@ -959,7 +965,8 @@ p.help:empty { display: none; }
 .device-note { margin-top: 10px; }
 .device-note[data-kind="warn"] { color: var(--warn-text); }
 .device-note[data-kind="ok"] { color: var(--ok); }
-.share-row { margin: 18px 0 18px; }
+.share-row { margin-top: 18px; }
+.share-row + .facts { margin-top: 18px; }
 
 /* ---------------------------------------------------------------------------
    Sign-in screen */

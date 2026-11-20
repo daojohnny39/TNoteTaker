@@ -74,6 +74,21 @@ test('a computer that is still loading, stopped, not sharing or on another versi
   assert.equal(checkHost(null).ok, false);
 });
 
+test('Settings’ simple view gets each reason without hardware details', () => {
+  assert.equal(checkHost(device()).plain, '');
+  const slow = 'Too slow for live lectures';
+  assert.equal(checkHost(device({ specs: { gpu: null } })).plain, slow);
+  assert.equal(checkHost(device({ specs: { gpu: { kind: 'cuda', name: 'GTX 1050', vramMB: 2048 } } })).plain, slow);
+  assert.equal(checkHost(device({ specs: { ramMB: 4 * GB } })).plain, slow);
+  assert.equal(checkHost(device({ specs: { gpu: { kind: 'metal', name: 'AMD Radeon Pro 5500M', vramMB: null }, appleSilicon: false } })).plain, slow);
+  assert.match(checkHost(device({ specs: { gpu: { kind: 'vulkan', name: 'AMD Radeon', vramMB: null } } })).plain, /Couldn’t tell if it’s fast enough/);
+  // Reasons that are plain already stay the same.
+  for (const changed of [{ sharing: false }, { link: LINK_VERSION + 1 }, { engine: { state: 'starting' } }]) {
+    const result = checkHost(device(changed));
+    assert.equal(result.plain, result.reason);
+  }
+});
+
 test('reads the GPU from whisper.cpp logs', () => {
   const cuda = [
     'ggml_cuda_init: found 1 CUDA devices (Total VRAM: 12199 MiB):\r',

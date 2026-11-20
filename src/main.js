@@ -155,13 +155,19 @@ function cleanPrefs(input) {
   // Its name, to show while it's offline.
   if (typeof input.engineDeviceName === 'string') out.engineDeviceName = input.engineDeviceName.slice(0, 80);
   if (typeof input.shareEngine === 'boolean') out.shareEngine = input.shareEngine;
+  // Settings show every technical detail, not just the simple view.
+  if (typeof input.advancedSettings === 'boolean') out.advancedSettings = input.advancedSettings;
   return out;
 }
 
 function loadPrefs() {
-  const defaults = { theme: 'system', showStats: false, micId: '', filterVoices: true, engineDevice: '', engineDeviceName: '', shareEngine: true };
+  const defaults = { theme: 'system', showStats: false, micId: '', filterVoices: true, engineDevice: '', engineDeviceName: '', shareEngine: true, advancedSettings: false };
   try {
-    return { ...defaults, ...cleanPrefs(JSON.parse(fs.readFileSync(prefsFile(), 'utf8'))) };
+    const saved = cleanPrefs(JSON.parse(fs.readFileSync(prefsFile(), 'utf8')));
+    // Performance stats show only with Advanced settings on, so whoever turned them
+    // on before that switch existed keeps seeing them.
+    if (saved.advancedSettings === undefined && saved.showStats) saved.advancedSettings = true;
+    return { ...defaults, ...saved };
   } catch {
     return defaults;
   }

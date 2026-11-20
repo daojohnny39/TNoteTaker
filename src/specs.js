@@ -95,7 +95,8 @@ async function collectSpecs({ backend, log }) {
 }
 
 // Whether `device` (as another copy of the app describes itself) can run the
-// speech model for this one: { ok, reason, summary }. `reason` says why not;
+// speech model for this one: { ok, reason, plain, summary }. `reason` says why
+// not; `plain` says it without hardware details, for Settings' simple view;
 // `summary` names the hardware.
 function checkHost(device) {
   const engine = device?.engine || {};
@@ -104,23 +105,24 @@ function checkHost(device) {
   const summary = gpu
     ? [gpu.name || 'GPU', gpu.kind !== 'metal' && gpu.vramMB ? gb(gpu.vramMB) : ''].filter(Boolean).join(' · ')
     : specs.cpu || '';
-  const no = (reason) => ({ ok: false, reason, summary });
+  const no = (reason, plain = reason) => ({ ok: false, reason, plain, summary });
+  const slow = (reason) => no(reason, 'Too slow for live lectures');
 
   if (device?.link !== LINK_VERSION) return no('Update TNoteTaker on that computer to use it');
   if (!device.sharing) return no('Sharing is turned off on that computer');
   if (engine.state === 'starting') return no('Still loading its speech model');
   if (engine.state !== 'ready') return no('Its speech model isn’t running');
-  if (!gpu) return no('No GPU, so it’s too slow for live lectures');
+  if (!gpu) return slow('No GPU, so it’s too slow for live lectures');
   if (gpu.kind === 'metal') {
-    if (!specs.appleSilicon) return no('Needs a Mac with Apple silicon');
-    if (specs.ramMB && specs.ramMB < MIN_APPLE_MEMORY_MB) return no(`Needs 8 GB of memory (has ${gb(specs.ramMB)})`);
+    if (!specs.appleSilicon) return slow('Needs a Mac with Apple silicon');
+    if (specs.ramMB && specs.ramMB < MIN_APPLE_MEMORY_MB) return slow(`Needs 8 GB of memory (has ${gb(specs.ramMB)})`);
   } else if (!gpu.vramMB) {
-    return no('Couldn’t tell how much memory its GPU has');
+    return no('Couldn’t tell how much memory its GPU has', 'Couldn’t tell if it’s fast enough for live lectures');
   } else if (gpu.vramMB < MIN_VRAM_MB) {
-    return no(`Needs a GPU with 4 GB of memory (has ${gb(gpu.vramMB)})`);
+    return slow(`Needs a GPU with 4 GB of memory (has ${gb(gpu.vramMB)})`);
   }
-  if (specs.ramMB && specs.ramMB < MIN_RAM_MB) return no(`Needs 8 GB of RAM (has ${gb(specs.ramMB)})`);
-  return { ok: true, reason: '', summary };
+  if (specs.ramMB && specs.ramMB < MIN_RAM_MB) return slow(`Needs 8 GB of RAM (has ${gb(specs.ramMB)})`);
+  return { ok: true, reason: '', plain: '', summary };
 }
 
 module.exports = { LINK_VERSION, checkHost, collectSpecs, gpuKind, parseGpu };

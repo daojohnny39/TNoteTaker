@@ -232,7 +232,7 @@
             <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
           </div>
         </div>
-        <label class="row">
+        <label class="row adv-only">
           <span>
             <span class="label">Performance stats</span>
             <span class="help">Pass speed and text lag, under the record button.</span>
@@ -251,7 +251,11 @@
 
       <section class="group" id="engine-group" aria-labelledby="engine-heading">
         <h3 id="engine-heading">Speech engine</h3>
-        <p class="help intro">
+        <p class="help intro simple-only">
+          Another computer signed in to your account can do the transcribing, so this one stays cool and its battery
+          lasts. Computers that are too slow for live lectures are grayed out.
+        </p>
+        <p class="help intro adv-only">
           Whisper can run on another computer signed in to your account, so this one stays cool and its battery lasts.
           Computers that are too slow for live lectures are grayed out.
         </p>
@@ -264,7 +268,7 @@
           </span>
           <input type="checkbox" id="share-toggle" class="switch" role="switch">
         </label>
-        <dl class="facts">
+        <dl class="facts adv-only">
           <dt>Model</dt><dd id="about-model">Unknown</dd>
           <dt>This computer</dt><dd id="about-backend">Starting…</dd>
         </dl>
@@ -304,20 +308,33 @@
           <button id="check-btn" class="btn">Check now</button>
         </div>
 
-        <h4 id="branch-heading">Update branch</h4>
-        <p class="help">
-          Updates install from this GitHub branch. Switch to a test branch to try changes before they reach main,
-          then switch back.
-        </p>
-        <div class="branch-list" id="branch-list" role="radiogroup" aria-labelledby="branch-heading"></div>
-        <p class="help" id="branch-note"></p>
-        <div class="actions">
-          <button id="switch-btn" class="btn primary" disabled>Switch</button>
-          <button id="refresh-branches" class="btn ghost">Refresh</button>
+        <div class="adv-only">
+          <h4 id="branch-heading">Update branch</h4>
+          <p class="help">
+            Updates install from this GitHub branch. Switch to a test branch to try changes before they reach main,
+            then switch back.
+          </p>
+          <div class="branch-list" id="branch-list" role="radiogroup" aria-labelledby="branch-heading"></div>
+          <p class="help" id="branch-note"></p>
+          <div class="actions">
+            <button id="switch-btn" class="btn primary" disabled>Switch</button>
+            <button id="refresh-branches" class="btn ghost">Refresh</button>
+          </div>
         </div>
       </section>
 
     </div>
+
+    <!-- Off: a simple view in plain words. On: every technical detail and option. -->
+    <footer class="settings-foot">
+      <label class="row">
+        <span>
+          <span class="label">Advanced settings</span>
+          <span class="help">Technical details, performance stats and test branches.</span>
+        </span>
+        <input type="checkbox" id="advanced-toggle" class="switch" role="switch">
+      </label>
+    </footer>
   </aside>
 
   <!-- One card per AI account in Settings; app.js fills it in. -->

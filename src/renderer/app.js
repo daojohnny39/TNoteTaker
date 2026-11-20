@@ -1137,7 +1137,15 @@ let fileName = '';
 let level = 0;
 let startupFile = null;
 let lastPass = null; // { ms, seconds, where } of the latest Whisper pass; where: the other computer's name, or ''
-let prefs = { theme: 'system', showStats: false, micId: '', filterVoices: true, engineDevice: '', engineDeviceName: '', shareEngine: true };
+let prefs = { theme: 'system', showStats: false, micId: '', filterVoices: true, engineDevice: '', engineDeviceName: '', shareEngine: true, advancedSettings: false };
+
+// Settings start in a simple view: plain words, without the technical details.
+// The Advanced settings switch at the bottom shows everything.
+const advanced = () => prefs.advancedSettings === true;
+// The simple view's wording, or the advanced view's.
+const say = (simple, technical) => (advanced() ? technical : simple);
+// Performance stats are an advanced setting, so they show only with it on.
+const showingStats = () => prefs.showStats && advanced();
 
 const transcriber = new Transcriber(transcript);
 const audio = new AudioInput((frame) => {
@@ -1281,9 +1289,13 @@ function renderVoices() {
   const voice = status.voice;
   let line = '';
   if (!voice || voice.state === 'starting') line = 'Loading the voice model…';
-  else if (voice.state === 'ready') line = `Telling voices apart with ${voice.model}.`;
-  else if (voice.state === 'missing') line = 'The voice model isn’t installed, so every voice is kept. Run npm run setup to download it (40 MB).';
-  else line = `${voice.message} Every voice is kept.`;
+  else if (voice.state === 'ready') line = say('', `Telling voices apart with ${voice.model}.`);
+  else if (voice.state === 'missing')
+    line = say(
+      'Can’t tell voices apart on this computer, so every voice is kept.',
+      'The voice model isn’t installed, so every voice is kept. Run npm run setup to download it (40 MB).',
+    );
+  else line = say('Can’t tell voices apart right now, so every voice is kept.', `${voice.message} Every voice is kept.`);
   $('voices-status').textContent = line;
   $('voices-status').dataset.kind = voice?.state === 'ready' || voice?.state === 'starting' ? '' : 'warn';
 }
@@ -1291,11 +1303,11 @@ function renderVoices() {
 function renderStats() {
   renderVoices();
   const stats = $('stats');
-  stats.hidden = !prefs.showStats;
+  stats.hidden = !showingStats();
   $('about-model').textContent = status.model || 'Unknown';
   $('about-backend').textContent =
     status.backend || (status.state === 'error' ? 'Not running' : 'Starting…');
-  if (!prefs.showStats) return;
+  if (!showingStats()) return;
   if (lastPass?.where) $('stat-engine').textContent = `${status.model} on ${lastPass.where}`;
   else $('stat-engine').textContent = status.backend ? `${status.model} on ${status.backend}` : status.model || '';
   if (lastPass) {
@@ -1774,6 +1786,8 @@ let checkedAt = 0; // when Check now last confirmed it's up to date
 let updateNoticeShown = false;
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+// For a reason that goes mid-sentence. Names like TNoteTaker and GPU keep their capitals.
+const lowerFirst = (text) => text.charAt(0).toLowerCase() + text.slice(1);
 const isTranscribing = () => mode !== 'idle' || transcriber.busy || startingInput;
 
 // A deleted test branch offers a way back to main from the update button.
@@ -1827,19 +1841,22 @@ function renderUpdate() {
 function renderUpdateSettings() {
   const { version, branch } = update;
   $('version-line').textContent = version
-    ? `Version ${version}${branch ? ` on ${branch}` : ''}`
+    ? say(`Version ${version}`, `Version ${version}${branch ? ` on ${branch}` : ''}`)
     : 'Version unknown';
 
   // Background checks run every minute; only a requested check shows "Checking".
   const shown = manualCheck && update.state === 'checking' ? update : settledUpdate;
   const { state, behind, message } = shown;
   let line = '';
-  if (state === 'checking') line = 'Checking GitHub…';
+  if (state === 'checking') line = say('Checking for updates…', 'Checking GitHub…');
   else if (state === 'current') line = Date.now() - checkedAt < 4000 ? 'Up to date. Checked just now.' : 'Up to date.';
   else if (state === 'available') line = `${plural(behind, 'new change')} ready. Click Update available at the top to install.`;
-  else if (state === 'installing' || state === 'restarting') line = message;
+  else if (state === 'installing') line = say('Updating…', message);
+  else if (state === 'restarting') line = message;
   else if (state === 'idle') line = 'Not checked yet.';
-  else line = message;
+  // Git's reasons (uncommitted changes, a deleted branch…) mean little to most people.
+  else if (offersMain(shown)) line = say(`Click Switch to ${DEFAULT_BRANCH} at the top to get updates again.`, message);
+  else line = say('Can’t get updates right now. Advanced settings shows why.', message);
   $('update-line').textContent = line;
 
   const checkBtn = $('check-btn');
@@ -2089,7 +2106,11 @@ const isMac = /Mac/.test(navigator.platform);
 document.documentElement.classList.toggle('mac', isMac);
 settingsBtn.title = `Settings (${isMac ? '⌘,' : 'Ctrl+,'})`;
 settingsBtn.addEventListener('click', () => (settingsOpen() ? closeSettings() : openSettings()));
-branchBadge.addEventListener('click', () => openSettings('updates-group'));
+branchBadge.addEventListener('click', () => {
+  // The branch list is an advanced setting.
+  if (!advanced()) setPrefs({ advancedSettings: true });
+  openSettings('updates-group');
+});
 $('settings-close').addEventListener('click', closeSettings);
 scrim.addEventListener('click', closeSettings);
 $('refresh-branches').addEventListener('click', loadBranches);
@@ -2113,13 +2134,22 @@ $('notice-close').addEventListener('click', () => showNotice(''));
 
 const themeInputs = [...document.querySelectorAll('input[name="theme"]')];
 let themeFadeTimer = null;
+let shownAdvanced = null; // which Settings view is on screen: true for advanced
 
 function renderPrefs() {
   for (const input of themeInputs) input.checked = input.value === prefs.theme;
   $('stats-toggle').checked = prefs.showStats;
   $('voices-toggle').checked = prefs.filterVoices !== false;
   $('share-toggle').checked = prefs.shareEngine !== false;
+  $('advanced-toggle').checked = advanced();
   if (voices.enabled !== (prefs.filterVoices !== false)) transcript.renderTurns(voices.setEnabled(prefs.filterVoices !== false));
+  // The other view: styles.css shows or hides whole parts; these rewrite their text.
+  if (shownAdvanced !== advanced()) {
+    shownAdvanced = advanced();
+    settings.classList.toggle('advanced', shownAdvanced);
+    renderEngine();
+    renderUpdateSettings();
+  }
   renderStats();
 }
 
@@ -2144,6 +2174,7 @@ for (const input of themeInputs) {
   });
 }
 $('stats-toggle').addEventListener('change', (event) => setPrefs({ showStats: event.target.checked }));
+$('advanced-toggle').addEventListener('change', (event) => setPrefs({ advancedSettings: event.target.checked }));
 $('voices-toggle').addEventListener('change', (event) => setPrefs({ filterVoices: event.target.checked }));
 $('share-toggle').addEventListener('change', (event) => {
   setPrefs({ shareEngine: event.target.checked });
@@ -2588,7 +2619,7 @@ function syncLink() {
     // The other computer closed TNoteTaker, or can't run Whisper anymore, mid-lecture.
     if (wasUp && mode !== 'idle' && (!target || target.id === old.device.id)) {
       lostDuringLecture = true;
-      const why = target ? `${old.device.name} can’t run Whisper right now (${target.check.reason.toLowerCase()}).` : `${old.device.name} went offline.`;
+      const why = target ? `${old.device.name} can’t run Whisper right now (${lowerFirst(target.check.reason)}).` : `${old.device.name} went offline.`;
       if (status.state === 'ready') showNotice(`${why} Transcribing on this computer until it’s back.`, 'info');
     }
   }
@@ -2701,7 +2732,9 @@ function renderEngine() {
   // This computer, which also takes over whenever the other one can't.
   let localMeta = status.backend || 'Starting…';
   if (status.state === 'starting') localMeta = 'Loading the speech model…';
-  else if (status.state === 'error') localMeta = status.message || 'The speech model isn’t running.';
+  else if (status.state === 'error') localMeta = say('Can’t transcribe right now. Advanced settings shows why.', status.message || 'The speech model isn’t running.');
+  // The simple view says what the hardware means for the lecture, not what it is.
+  else if (status.backend && !advanced()) localMeta = /^CPU\b/.test(status.backend) ? 'Ready, but slow: text may run several seconds behind.' : 'Ready';
   const localInUse = !remoteUp && status.state === 'ready';
   rows.push(
     deviceRow({
@@ -2715,7 +2748,7 @@ function renderEngine() {
   );
 
   for (const device of devices.devices) {
-    const { ok, reason, summary } = device.check;
+    const { ok, reason, plain, summary } = device.check;
     const isPicked = device.id === picked;
     let tag = '';
     let tagKind = '';
@@ -2730,7 +2763,8 @@ function renderEngine() {
     } else if (device.serving.length && !isPicked) {
       tag = 'Busy';
     }
-    rows.push(deviceRow({ id: device.id, name: device.name, tag, tagKind, meta: ok ? summary : [reason, summary].filter(Boolean).join(' · '), usable: ok }));
+    const meta = say(ok ? 'Ready' : plain, ok ? summary : [reason, summary].filter(Boolean).join(' · '));
+    rows.push(deviceRow({ id: device.id, name: device.name, tag, tagKind, meta, usable: ok }));
   }
 
   // The picked computer while it's not in the list: offline, or still linked
@@ -2748,20 +2782,24 @@ function renderEngine() {
       }),
     );
   }
-  $('device-list').replaceChildren(...rows);
+  const list = $('device-list');
+  list.replaceChildren(...rows);
+  list.setAttribute('aria-label', say('Transcribe on', 'Run Whisper on'));
 
   // The line under the list: what's happening with the pick.
   const pickedName = pickedDevice()?.name || prefs.engineDeviceName || 'your other computer';
-  const fallback = status.state === 'ready' ? ' Whisper runs on this computer until then.' : '';
+  const fallback = status.state === 'ready' ? say(' This computer transcribes until then.', ' Whisper runs on this computer until then.') : '';
+  const runsThere = say(`${pickedName} is transcribing.`, `Whisper runs on ${pickedName}.`);
   let note = '';
   let kind = '';
   if (signedIn() && devices.state !== 'online') {
-    note = remoteUp ? `Whisper runs on ${pickedName}. Reconnecting to your account…` : devices.message || 'Looking for your other computers…';
+    const trouble = devices.message && say('Can’t reach your other computers right now.', devices.message);
+    note = remoteUp ? `${runsThere} Reconnecting to your account…` : trouble || 'Looking for your other computers…';
     kind = remoteUp ? 'ok' : devices.message ? 'warn' : '';
   } else if (!picked && !devices.devices.length) {
     note = 'Open TNoteTaker on another computer and sign in with this account, and it shows up here.';
   } else if (picked && remoteUp) {
-    note = `Whisper runs on ${pickedName}. This computer only records.`;
+    note = `${runsThere} This computer only records.`;
     kind = 'ok';
   } else if (picked && link?.state === 'connecting') {
     note = `Connecting to ${pickedName}…`;
@@ -2769,10 +2807,11 @@ function renderEngine() {
     note = `${pickedName} is offline.${fallback}`;
     kind = 'warn';
   } else if (picked && !pickedDevice().check.ok) {
-    note = `${pickedName} can’t run Whisper right now: ${pickedDevice().check.reason.toLowerCase()}.${fallback}`;
+    const { reason, plain } = pickedDevice().check;
+    note = say(`${pickedName} can’t transcribe right now: ${lowerFirst(plain)}.`, `${pickedName} can’t run Whisper right now: ${lowerFirst(reason)}.`) + fallback;
     kind = 'warn';
   } else if (picked && linkMessage) {
-    note = `${linkMessage} Trying again shortly.${fallback}`;
+    note = `${say(`Couldn’t connect to ${pickedName}.`, linkMessage)} Trying again shortly.${fallback}`;
     kind = 'warn';
   }
   const noteEl = $('device-note');
@@ -2811,7 +2850,7 @@ setInterval(() => {
     $('progress-fill').style.transform = `scaleX(${audio.fileDuration ? (position / audio.fileDuration).toFixed(4) : 0})`;
     $('file-time').textContent = `${formatTime(position)} / ${formatTime(audio.fileDuration)}`;
   }
-  if (prefs.showStats) {
+  if (showingStats()) {
     const lag = transcriber.lagSeconds();
     $('stat-lag').textContent = mode !== 'idle' || transcriber.busy ? `Text lag ${lag.toFixed(1)} s` : '';
   }
