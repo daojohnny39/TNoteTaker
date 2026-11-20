@@ -12,8 +12,9 @@ const { checkEmail, checkPassword, friendly, loadConfig, openLoopback, CALLBACK_
 
 const tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'tnt-account-'));
 
-test('reads the Supabase project from account-config.json, https only', () => {
+test('reads the Supabase project from account-config.json, https only', (t) => {
   const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, 'config.json');
   fs.writeFileSync(file, JSON.stringify({ supabaseUrl: 'https://abc.supabase.co/', supabaseKey: 'sb_publishable_x' }));
   assert.deepEqual(loadConfig(file), { url: 'https://abc.supabase.co', key: 'sb_publishable_x' });
