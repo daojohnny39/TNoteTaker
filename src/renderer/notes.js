@@ -1313,6 +1313,7 @@
       this.sections = [];
       this.notes = [];
       this.count = 0;
+      this.sectionCount = 0;
       this.undoStack = [];
       this.redoStack = [];
       this.selected = null;
@@ -1380,9 +1381,15 @@
         this.renderSection(current, animate);
         return current;
       }
-      const section = { id: `s${this.sections.length + 1}`, title: oneLine(title) || 'Notes', start: source?.start ?? 0, el: null, y: 0 };
+      const section = { id: `s${++this.sectionCount}`, title: oneLine(title) || 'Notes', start: source?.start ?? 0, el: null, y: 0, order: this.count + 0.5 };
       this.sections.push(section);
       section.y = this.contentBottom({ auto: true }) + (this.notes.length ? SECTION_GAP : 0);
+      // Below a note the student put just under the last one (not one parked far down).
+      for (let guard = 0; guard < 50; guard++) {
+        const hit = this.notes.find((n) => n.moved && n.el && n.y < section.y + 60 && n.y + n.h > section.y && n.x < MARGIN + WIDE_W && n.x + n.w > MARGIN);
+        if (!hit) break;
+        section.y = hit.y + hit.h + SECTION_GAP;
+      }
       if (section.y < TOP) section.y = TOP;
       this.renderSection(section, animate);
       this.changed();
@@ -1448,7 +1455,8 @@
     // Layout order for a note that goes right after `note` (a note the AI split):
     // between it and whatever came next, so it stays in its section.
     orderAfter(note) {
-      const next = Math.min(Infinity, ...this.notes.map((n) => n.order).filter((o) => o > note.order));
+      const later = [...this.notes.map((n) => n.order), ...this.sections.map((s) => sectionOrder(this, s))].filter((o) => o > note.order);
+      const next = Math.min(Infinity, ...later);
       return Number.isFinite(next) ? (note.order + next) / 2 : note.order + 1;
     }
 
@@ -1467,24 +1475,20 @@
         this.newNote(`<note type="summary" title="">${/<li\b/i.test(inner) ? `<ul>${inner}</ul>` : inner}</note>`, source);
         return;
       }
-      const extra = parseNote(`<note type="summary">${inner}</note>`);
-      const t = document.createElement('template');
-      t.innerHTML = target.data.html;
-      const e = document.createElement('template');
-      e.innerHTML = extra.html;
-      const items = [...e.content.querySelectorAll('li')];
-      const list = t.content.querySelector('ul, ol');
-      if (items.length && list) {
-        for (const li of items) list.append(li);
-      } else if (items.length) {
-        const ul = document.createElement(target.data.type === 'steps' ? 'ol' : 'ul');
-        ul.append(...items);
-        t.content.append(ul);
-      } else {
-        t.content.append(...e.content.childNodes);
+      const extra = parseNote(`<note type="summary">${inner}</note>`).html;
+      const withAddition = (state) => ({
+        ...state,
+        data: mergeAddition(state.data, extra),
+        source: source && state.source ? mergeSource(state.source, source) : state.source,
+      });
+      Object.assign(target, withAddition(target));
+      // Undo and Redo keep whole notes: the addition goes into this note's saved
+      // versions too, so stepping back and forth never loses it.
+      for (const entry of [...this.undoStack, ...this.redoStack]) {
+        if (entry.note !== target) continue;
+        if (entry.before?.data) entry.before = withAddition(entry.before);
+        if (entry.after?.data) entry.after = withAddition(entry.after);
       }
-      target.data = { ...target.data, html: wrapHtml(t.content) };
-      if (source && target.source) target.source = { start: Math.min(target.source.start, source.start), end: Math.max(target.source.end, source.end), text: `${target.source.text} ${source.text}` };
       // Redraw it with the old parts already written; only the new ones are drawn.
       const oldCount = target.el.querySelectorAll('.w').length;
       this.render(target, { animate: true, skipWritten: oldCount });
@@ -1505,6 +1509,7 @@
     render(note, { animate = false, place = false, skipWritten = 0, after = null } = {}) {
       if (note.el && this.pen.pending(note.el)) this.pen.finishAll();
       const was = note.el ? { x: note.x, y: note.y, w: note.w, h: note.h } : null;
+      const hadFocus = Boolean(note.el?.contains(document.activeElement));
       note.version++;
       const { el, d, width } = drawNote(note);
       note.w = width;
@@ -1519,6 +1524,7 @@
       if (note.el) {
         el.classList.toggle('selected', note === this.selected);
         note.el.replaceWith(el);
+        if (hadFocus) requestAnimationFrame(() => el.isConnected && el.focus({ preventScroll: true }));
       } else {
         el.style.visibility = 'hidden';
         this.page.append(el);
@@ -1580,8 +1586,12 @@
         x = columns[col];
         y = bottoms[col];
       }
-      // Clear of everything (notes the student moved, headings).
-      const blockers = [...others, ...this.sections.filter((s) => s.el).map((s) => ({ x: MARGIN, y: s.y, w: WIDE_W, h: s.h || 56 }))];
+      // Clear of what comes before it and of notes the student moved. (What
+      // comes after it, for a note the AI split, gets pushed down by settle().)
+      const blockers = [
+        ...others.filter((n) => n.moved || n.order < note.order),
+        ...this.sections.filter((s) => s.el && sectionOrder(this, s) < note.order).map((s) => ({ x: MARGIN, y: s.y, w: WIDE_W, h: s.h || 56 })),
+      ];
       for (let guard = 0; guard < 200; guard++) {
         const hit = blockers.find((b) => b.x < x + note.w && b.x + b.w > x && b.y < y + note.h && b.y + b.h > y);
         if (!hit) break;
@@ -1601,23 +1611,32 @@
     settle(grown = null) {
       const overlap = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
       const moved = this.notes.filter((n) => n.moved && n.el);
-      if (grown?.note.el) {
-        for (const m of moved) {
-          if (m === grown.note || !overlap(m, grown.note) || overlap(m, grown.was)) continue;
-          m.y = grown.note.y + grown.note.h + NOTE_GAP;
-          this.glide(m.el);
-          m.el.style.top = `${m.y}px`;
-        }
-      }
+      const g = grown?.note.el ? grown.note : null;
       const items = [];
       for (const section of this.sections) items.push({ kind: 'section', ref: section, order: sectionOrder(this, section) });
       for (const note of this.notes) if (note.el) items.push({ kind: 'note', ref: note, order: note.order });
       items.sort((a, b) => a.order - b.order);
-      // What already overlapped a moved note before this was on purpose. (The
-      // note that grew counts where it was before it grew.)
-      const before = (m) => (grown && m === grown.note ? grown.was : m);
+      // Overlaps with a moved note that were there before this change are the
+      // student's doing, and stay. Decided before anything moves; the note that
+      // grew counts where it was.
+      const was = (item) => (g && item.ref === g ? grown.was : rectOf(item));
       const meant = new Set();
-      for (const item of items) for (const m of moved) if (item.ref !== m && overlap(rectOf(item), before(m))) meant.add(`${item.ref.id}|${m.id}`);
+      for (const item of items) for (const m of moved) if (item.ref !== m && overlap(was(item), m === g ? grown.was : m)) meant.add(`${item.ref.id}|${m.id}`);
+      if (g) {
+        // Moved notes the grown note now runs into go below it, one under
+        // another, and clear of the other moved notes.
+        const displaced = moved.filter((m) => m !== g && overlap(m, g) && !overlap(m, grown.was)).sort((a, b) => a.y - b.y || a.x - b.x);
+        for (const m of displaced) m.y = g.y + g.h + NOTE_GAP;
+        displaced.forEach((m, i) => {
+          for (let guard = 0; guard < 100; guard++) {
+            const hit = moved.find((o) => o !== m && o !== g && overlap(m, o) && !meant.has(`${m.id}|${o.id}`) && (!displaced.includes(o) || displaced.indexOf(o) < i));
+            if (!hit) break;
+            m.y = hit.y + hit.h + NOTE_GAP;
+          }
+          this.glide(m.el);
+          m.el.style.top = `${m.y}px`;
+        });
+      }
       const placed = [];
       for (const item of items) {
         const r = rectOf(item);
@@ -1633,8 +1652,8 @@
             this.glide(item.ref.el);
             item.ref.el.style.top = `${r.y}px`;
           }
+          placed.push(r);
         }
-        if (!(item.kind === 'note' && item.ref.moved)) placed.push(r);
       }
     }
 
@@ -1935,10 +1954,12 @@
         if (moved) {
           note.el.classList.remove('dragging');
           this.dragging = null;
-          this.flushAdds(note);
           const before = { ...this.state(note), x: start.nx, y: start.ny, moved: note.moved };
           note.moved = true;
           this.pushUndo('Moved note', note, before);
+          this.undoStack.at(-1).positionOnly = true;
+          // Additions that came in during the drag, now that it counts as moved.
+          this.flushAdds(note);
           this.select(note);
           this.resizePage();
         } else {
@@ -1965,7 +1986,7 @@
         last.nudge = Date.now();
       } else {
         this.pushUndo('Moved note', note, before);
-        this.undoStack.at(-1).nudge = Date.now();
+        Object.assign(this.undoStack.at(-1), { nudge: Date.now(), positionOnly: true });
       }
       this.resizePage();
       this.positionUi();
@@ -2141,7 +2162,14 @@
       const { note } = entry;
       const target = to === 'before' ? entry.before : entry.after;
       const present = this.notes.includes(note);
-      if (!target) {
+      if (target?.section) this.ensureSection(target.section);
+      if (entry.positionOnly && target && present) {
+        // A move: only where it is.
+        Object.assign(note, { x: target.x, y: target.y, moved: target.moved });
+        this.glide(note.el);
+        note.el.style.left = `${note.x}px`;
+        note.el.style.top = `${note.y}px`;
+      } else if (!target) {
         if (present) this.detach(note);
       } else if (!present) {
         const at = entry.index >= 0 ? Math.min(entry.index, this.notes.length) : this.notes.length;
@@ -2155,6 +2183,16 @@
       this.settle();
       this.compact();
       this.changed();
+    }
+
+    // A note brought back by Undo whose section heading was removed meanwhile:
+    // the heading comes back too.
+    ensureSection(section) {
+      if (this.sections.includes(section)) return;
+      this.sections.push(section);
+      this.sections.sort((a, b) => sectionOrder(this, a) - sectionOrder(this, b));
+      section.el = null;
+      this.renderSection(section, false);
     }
 
     undo() {
@@ -2180,6 +2218,7 @@
       if (this.selected === note) this.select(null);
       note.el?.remove();
       note.el = null;
+      this.updateTabStops();
     }
 
     remove(note) {
@@ -2311,16 +2350,17 @@
         // A note of your own that was never written in: it just goes.
         if (this.undoStack.at(-1)?.note === note) this.undoStack.pop();
         this.detach(note);
+        this.flushAdds(note); // anything the AI added to it becomes a note of its own
         this.compact();
         this.changed();
         return;
       }
       delete note.fresh;
       if (!hasContent(note.data)) {
-        delete note.pendingAdds;
         // Everything was deleted: the note goes (undo brings it back).
         const index = this.notes.indexOf(note);
         this.detach(note);
+        this.flushAdds(note); // anything the AI added to it becomes a note of its own
         if (before) {
           this.undoStack.push({ label: 'Deleted note', note, before, after: null, index });
           this.redoStack = [];
@@ -2355,9 +2395,7 @@
       const data = structuredClone(note.data);
       const update = () => {
         note.data = structuredClone(data);
-        const keep = { x: note.x, y: note.y };
         this.render(note);
-        Object.assign(note, keep);
         note.el.classList.add('editing');
         this.settle();
         this.resizePage();
@@ -2670,8 +2708,13 @@
         if (!abort.signal.aborted && this.notes.includes(note)) this.toast?.(`Couldn’t redo the note: ${cleanError(err)}`);
       } finally {
         this.asking = null;
-        // Its toolbar comes back, if it's still the one selected.
-        if (this.selected === note && note.el) this.showPop('main');
+        // Its toolbar comes back, if it's still the one selected, and focus
+        // returns to it if it was in the toolbar.
+        if (this.selected === note && note.el) {
+          this.showPop('main');
+          const lost = document.activeElement === document.body || this.ui.pop.contains(document.activeElement);
+          if (lost) note.el.focus({ preventScroll: true });
+        }
         if (this.notes.includes(note)) this.flushAdds(note);
       }
     }
@@ -2687,12 +2730,12 @@
       this.finishEdit();
       this.pen.finishAll();
       const els = [...this.page.querySelectorAll('.note, .section-head')];
-      return { sections: this.sections, notes: this.notes, count: this.count, els, undo: this.undoStack, redo: this.redoStack };
+      return { sections: this.sections, notes: this.notes, count: this.count, sectionCount: this.sectionCount, els, undo: this.undoStack, redo: this.redoStack };
     }
 
     restore(saved) {
       this.clear();
-      Object.assign(this, { sections: saved.sections, notes: saved.notes, count: saved.count, undoStack: saved.undo, redoStack: saved.redo });
+      Object.assign(this, { sections: saved.sections, notes: saved.notes, count: saved.count, sectionCount: saved.sectionCount, undoStack: saved.undo, redoStack: saved.redo });
       this.page.append(...saved.els);
       this.resizePage();
       this.changed();
@@ -2707,6 +2750,7 @@
       this.sections = [];
       this.notes = [];
       this.count = 0;
+      this.sectionCount = 0;
       this.undoStack = [];
       this.redoStack = [];
       this.generation++;
@@ -2759,7 +2803,8 @@ body{margin:0;background:var(--paper);}
   }
 
   function sectionOrder(board, section) {
-    // A section comes after every note created before it.
+    // A section comes after every note created before it, and before the notes after it.
+    if (section.order !== undefined) return section.order;
     const firstNote = board.notes.find((n) => n.section === section);
     if (firstNote) return firstNote.order - 0.5;
     const i = board.sections.indexOf(section);
@@ -2775,6 +2820,36 @@ body{margin:0;background:var(--paper);}
 
   function isDecoOf(el, note) {
     return note.contains(el);
+  }
+
+  // `data` with more content from the AI: list items join its list, anything
+  // else goes at the end.
+  function mergeAddition(data, extraHtml) {
+    const t = document.createElement('template');
+    t.innerHTML = data.html;
+    const e = document.createElement('template');
+    e.innerHTML = extraHtml;
+    const items = [...e.content.querySelectorAll('li')];
+    const list = t.content.querySelector('ul, ol');
+    if (items.length && list) {
+      for (const li of items) list.append(li);
+    } else if (items.length) {
+      const ul = document.createElement(data.type === 'steps' ? 'ol' : 'ul');
+      ul.append(...items);
+      t.content.append(ul);
+    } else {
+      t.content.append(...e.content.childNodes);
+    }
+    return { ...data, html: wrapHtml(t.content) };
+  }
+
+  function mergeSource(a, b) {
+    return {
+      start: Math.min(a.start, b.start),
+      end: Math.max(a.end, b.end),
+      text: `${a.text} ${b.text}`,
+      parts: [...(a.parts || []), ...(b.parts || [])],
+    };
   }
 
   function textOf(html) {

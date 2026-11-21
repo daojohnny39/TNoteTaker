@@ -231,10 +231,10 @@ test('turned off, it asks for nothing; turned on, it catches up', async () => {
   assert.equal(engine.state, 'off');
   engine.setEnabled(true);
   assert.equal(requests.length, 1);
-  // skipTo: everything up to there already has notes.
+  // Progress put back (an undone Clear): what already has notes isn't asked for again.
   const other = engineWith();
   other.items.push(...items);
-  other.engine.skipTo(sentence(7).end);
+  other.engine.restoreProgress(new WeakSet(items));
   other.engine.setEnabled(true);
   assert.equal(other.requests.length, 0);
 });

@@ -327,11 +327,6 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
       this.done = done;
     }
 
-    // Everything said up to `time` counts as having notes.
-    skipTo(time) {
-      for (const item of this.getItems()) if (item.end <= time + 1e-6) this.done.add(keyOf(item));
-    }
-
     pending() {
       return this.getItems().filter((item) => !this.done.has(keyOf(item)) && oneLine(item.text));
     }
