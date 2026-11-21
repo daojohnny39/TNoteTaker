@@ -77,6 +77,10 @@ test('tells the model what is on the page and what is new', () => {
   assert.match(edit, /"Make it a diagram"/);
   assert.match(edit, /the words/);
   assert.ok(core.SYSTEM_PROMPT.includes('<add to="n4">'));
+  const question = core.buildQuestionPrompt({ question: 'Why four?', note: '<note type="equation">x</note>', section: 'C', source: 'the words' });
+  assert.match(question, /question about this note: "Why four\?"/);
+  assert.match(question, /the words/);
+  assert.ok(core.SYSTEM_PROMPT.includes('Answering a question'));
 });
 
 // A clock and timers the tests control.

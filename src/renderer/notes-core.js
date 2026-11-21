@@ -64,6 +64,9 @@ Reply:
 Changing a note
 Sometimes the student asks you to change one note. Then reply with the new version of that note only.
 
+Answering a question
+Sometimes the student asks a question about one note. Then reply with one question note that answers it: <note type="question" title="…"><p><b>Q:</b> the question, in short</p><p><b>A:</b> the answer</p></note>. Answer from the lecture first; you may add general knowledge to explain, kept short and clearly worded. Lists, formulas and code are fine inside the answer.
+
 Reply with the markup only: no Markdown, no code fences, no comments.`;
 
   const NOTE_TYPES = ['summary', 'definition', 'steps', 'equation', 'diagram', 'chart', 'table', 'code', 'example', 'tip', 'question'];
@@ -132,6 +135,18 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
       `The note now:\n${note}`,
       source ? `What the instructor said when this note was written:\n"${oneLine(source)}"` : '',
       'Reply with the new version of the note: one <note>, or a few if the student asks to split it. Keep its format unless the student asks for another.',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  }
+
+  function buildQuestionPrompt({ question, note, section, source }) {
+    return [
+      `The student has a question about this note: "${oneLine(question)}"`,
+      `Section: ${oneLine(section) || 'Untitled'}`,
+      `The note:\n${note}`,
+      source ? `What the instructor said when this note was written:\n"${oneLine(source)}"` : '',
+      'Reply with one question note that answers it.',
     ]
       .filter(Boolean)
       .join('\n\n');
@@ -1298,6 +1313,7 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
     describeOutline,
     buildUpdatePrompt,
     buildEditPrompt,
+    buildQuestionPrompt,
     countSentences,
     BlockStream,
     prepareMarkup,

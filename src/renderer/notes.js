@@ -49,6 +49,8 @@
   const BUDGET = { section: 1300, text: 4200, diagram: 6500, chart: 4500, table: 4500, code: 4000 };
 
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  // Rewrite's "Turn into" choices: [label, note type].
+  const TURN_INTO = [['Bullets', 'summary'], ['Steps', 'steps'], ['Diagram', 'diagram'], ['Table', 'table'], ['Formula', 'equation'], ['Chart', 'chart']];
   const PLACEHOLDER = '…'; // the text a new note of your own starts with
   const oneLine = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
   const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
@@ -104,7 +106,8 @@
       if (DROP.has(name)) continue;
       const tag = BODY_TAGS[name];
       if (!tag) {
-        if (BLOCKISH.has(name) && child.querySelector('table, ul, ol, p, eq, pre, div, [data-tex]')) {
+        // (Display formulas count as blocks; inline ones, like plain words, don't.)
+        if (BLOCKISH.has(name) && child.querySelector('table, ul, ol, p, eq, pre, div, .mx-display')) {
           // A wrapper around blocks (a table's frame, say): just its contents.
           cleanInto(child, to);
         } else if (BLOCKISH.has(name)) {
@@ -739,6 +742,7 @@
       if (edge.label) {
         const at = Core.pointAlong(pts, edge.back ? 0.5 : 0.42);
         const label = h('div', 'diagram-edge-label');
+        label.dataset.edge = String(edges.findIndex((x) => x.from === edge.from && x.to === edge.to));
         const horizontal = Math.abs(Math.cos(at.angle)) > 0.7;
         label.style.left = `${at.x + PAD + (horizontal ? 0 : 6)}px`;
         label.style.top = `${at.y + PAD - (horizontal ? 18 : 10)}px`;
@@ -764,6 +768,7 @@
       s.append(shape);
       d.ops.push({ kind: 'stroke', el: shape });
       const label = h('div', `diagram-label shape-${n.shape}`);
+      label.dataset.node = n.id;
       label.style.left = `${b.x + PAD}px`;
       label.style.top = `${b.y + PAD}px`;
       label.style.width = `${b.w}px`;
@@ -859,10 +864,12 @@
     }
     points.forEach((p, i) => {
       const value = h('div', 'chart-value');
+      value.dataset.point = String(i);
       value.style.left = `${centers[i] - 40}px`;
       value.style.top = `${yOf(p.value) - 26}px`;
       d.words(value, formatValue(p.value));
       const label = h('div', 'chart-label');
+      label.dataset.point = String(i);
       label.style.left = `${centers[i] - step / 2}px`;
       label.style.width = `${step}px`;
       label.style.top = `${top + plotH + 6}px`;
@@ -1531,7 +1538,17 @@
       if (fromX !== undefined) note.x = fromX;
       const hadFocus = Boolean(note.el?.contains(document.activeElement));
       note.version++;
-      const { el, d, width } = drawNote(note);
+      const { el, d, width: drawnWidth } = drawNote(note);
+      // A width the student set with the handle (text notes; drawings size themselves).
+      const resizable = !['diagram', 'chart'].includes(note.data.type);
+      const width = resizable && note.customW ? note.customW : drawnWidth;
+      if (resizable) {
+        const grip = h('div', 'note-grip');
+        grip.title = 'Drag to make it wider or narrower';
+        grip.setAttribute('aria-hidden', 'true');
+        grip.dataset.deco = '';
+        el.append(grip);
+      }
       note.w = width;
       if (!place) {
         // Wider than before (a diagram now, say): pulled back onto the page.
@@ -1815,20 +1832,26 @@
       };
       this.ui = {
         pop,
-        edit: button('Edit', 'i-pen', 'Edit this note yourself (Enter)'),
-        ask: button('Ask AI', 'i-spark', 'Ask the AI to change this note'),
+        edit: button('Edit', 'i-pen', 'Edit this note yourself (Enter, or double-click it)'),
+        rewrite: button('Rewrite', 'i-spark', 'Have the AI change this note'),
+        ask: button('Ask', 'i-ask', 'Ask the AI a question about this note'),
         source: button('', 'i-clock', 'Show what the instructor said'),
         remove: button('', 'i-trash', 'Delete this note (Delete)'),
         done: button('Done', 'i-check', 'Finish editing (Esc)'),
         bold: button('Bold', null, 'Bold (Ctrl+B)'),
         mark: button('Highlight', null, 'Highlight the selected words'),
-        list: button('List', null, 'Bullet list'),
+        list: button('Bullets', null, 'Bullet list'),
+        numbered: button('1. 2. 3.', null, 'Numbered list'),
         cancelAsk: button('Cancel', null, 'Stop'),
         main: h('div', 'pop-row'),
         editRow: h('div', 'pop-row'),
         askForm: h('form', 'pop-ask'),
         askInput: h('input', 'pop-input'),
+        send: button('Rewrite', 'i-spark', ''),
         chips: h('div', 'pop-chips'),
+        turnLabel: h('p', 'pop-label', 'Turn into'),
+        turnChips: h('div', 'pop-chips'),
+        askChips: h('div', 'pop-chips'),
         busyRow: h('div', 'pop-row pop-busy'),
         busyText: h('span', 'pop-busy-text'),
       };
@@ -1836,47 +1859,49 @@
       u.remove.setAttribute('aria-label', 'Delete note');
       u.bold.classList.add('fmt-b');
       u.mark.classList.add('fmt-mark');
-      u.main.append(u.edit, u.ask, u.source, u.remove);
-      u.editRow.append(u.bold, u.mark, u.list, h('span', 'pop-spacer'), u.done);
+      u.main.append(u.edit, u.rewrite, u.ask, u.source, u.remove);
+      u.editRow.append(u.bold, u.mark, u.list, u.numbered, h('span', 'pop-spacer'), u.done);
       u.askInput.type = 'text';
-      u.askInput.placeholder = 'What should change?';
       u.askInput.maxLength = 300;
-      u.askInput.setAttribute('aria-label', 'What should the AI change?');
-      const send = button('Redo', 'i-spark', 'Redo this note with the AI');
-      send.type = 'submit';
-      send.classList.add('primary');
-      u.askForm.append(u.askInput, send);
-      for (const chip of ['Shorter', 'More detail', 'Make it a diagram', 'Simpler words', 'Fix mistakes']) {
-        const c = h('button', 'chip', chip);
+      u.send.type = 'submit';
+      u.send.classList.add('primary');
+      u.askForm.append(u.askInput, u.send);
+      const chip = (label, onClick) => {
+        const c = h('button', 'chip', label);
         c.type = 'button';
-        c.addEventListener('click', () => this.ask(chip));
-        u.chips.append(c);
-      }
+        c.addEventListener('click', onClick);
+        return c;
+      };
+      for (const label of ['Shorter', 'More detail', 'Simpler words', 'Fix mistakes']) u.chips.append(chip(label, () => this.ask(label)));
+      for (const [label, type] of TURN_INTO) u.turnChips.append(chip(label, () => this.ask(`Turn it into a ${type} note (type="${type}"), keeping what it says.`, { label: `Turning it into ${label.toLowerCase()}…` })));
+      for (const label of ['Explain simply', 'Give an example', 'Why does it matter?', 'Quiz me']) u.askChips.append(chip(label, () => this.ask(label, { question: true })));
       const spinner = h('i', 'spinner');
       u.busyRow.append(spinner, u.busyText, h('span', 'pop-spacer'), u.cancelAsk);
-      pop.append(u.main, u.editRow, u.askForm, u.chips, u.busyRow);
+      pop.append(u.main, u.editRow, u.askForm, u.chips, u.turnLabel, u.turnChips, u.askChips, u.busyRow);
       this.layer.append(pop);
 
       u.edit.addEventListener('click', () => this.startEdit(this.selected));
-      u.ask.addEventListener('click', () => this.showAsk());
+      u.rewrite.addEventListener('click', () => this.showAsk('rewrite'));
+      u.ask.addEventListener('click', () => this.showAsk('question'));
       u.source.addEventListener('click', () => this.selected?.source && this.onShowSource?.(this.selected));
       u.remove.addEventListener('click', () => this.remove(this.selected));
       u.done.addEventListener('click', () => this.finishEdit());
-      u.bold.addEventListener('mousedown', (e) => e.preventDefault());
-      u.mark.addEventListener('mousedown', (e) => e.preventDefault());
-      u.list.addEventListener('mousedown', (e) => e.preventDefault());
+      for (const b of [u.bold, u.mark, u.list, u.numbered]) b.addEventListener('mousedown', (e) => e.preventDefault());
       u.bold.addEventListener('click', () => document.execCommand('bold'));
       u.mark.addEventListener('click', () => highlightSelection());
       u.list.addEventListener('click', () => document.execCommand('insertUnorderedList'));
+      u.numbered.addEventListener('click', () => document.execCommand('insertOrderedList'));
       u.askForm.addEventListener('submit', (e) => {
         e.preventDefault();
-        if (u.askInput.value.trim()) this.ask(u.askInput.value.trim());
+        const text = u.askInput.value.trim();
+        if (text) this.ask(text, { question: u.pop.dataset.mode === 'question' });
       });
       u.cancelAsk.addEventListener('click', () => this.asking?.abort.abort());
       pop.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
           e.stopPropagation();
           if (this.editing) this.finishEdit();
+          else if (pop.dataset.mode === 'rewrite' || pop.dataset.mode === 'question') this.showPop('main');
           else this.select(null, { focus: true });
         }
       });
@@ -1941,6 +1966,12 @@
       const note = this.noteAt(e.target);
       const sectionEl = e.target.closest?.('.section-head');
       if (this.editing && note === this.editing) return; // clicks inside the text place the cursor
+      if (e.target.closest('.inline-editing')) return; // a label being retyped
+      if (note && e.target.closest('.note-grip')) {
+        e.preventDefault();
+        this.startResize(note, e);
+        return;
+      }
       if (this.editing) this.finishEdit();
       if (sectionEl && !note) {
         // A heading isn't a note: nothing stays selected (a double-click renames it).
@@ -1997,6 +2028,41 @@
       window.addEventListener('pointercancel', up);
     }
 
+    // The handle on a selected note's right edge: drag to change its width.
+    startResize(note, e) {
+      this.pen.finishAll();
+      const start = { x: e.clientX, w: note.w };
+      const before = { ...this.state(note) };
+      const max = Math.max(COL_W, PAGE_W - note.x - (note.moved ? 0 : MARGIN));
+      note.el.classList.add('resizing');
+      this.ui.pop.hidden = true;
+      const move = (ev) => {
+        const w = Math.round(clamp(start.w + (ev.clientX - start.x) / this.zoom, 220, max));
+        note.customW = w;
+        note.w = w;
+        note.el.style.width = `${w}px`;
+      };
+      const up = () => {
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', up);
+        window.removeEventListener('pointercancel', up);
+        note.el.classList.remove('resizing');
+        if (note.customW && note.customW !== start.w) {
+          // Drawn again at the new width (boxes and underlines fit it), then the
+          // notes around it make room.
+          this.render(note);
+          this.settle({ note, was: { x: before.x, y: before.y, w: start.w, h: note.h } });
+          this.compact();
+          this.pushUndo('Resized note', note, before);
+          this.undoStack.at(-1).positionOnly = true;
+        }
+        this.select(note);
+      };
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', up);
+      window.addEventListener('pointercancel', up);
+    }
+
     // Alt+arrow keys: moves the selected note a step. Steps in a row are one undo.
     nudge(note, [dx, dy]) {
       const last = this.undoStack.at(-1);
@@ -2036,11 +2102,122 @@
         if (section && !head.querySelector('[contenteditable="plaintext-only"]')) this.renameSection(section);
         return;
       }
-      if (this.noteAt(e.target)) return;
+      const note = this.noteAt(e.target);
+      if (note) {
+        this.editAt(note, e);
+        return;
+      }
       const page = this.page.getBoundingClientRect();
       const x = clamp((e.clientX - page.left) / this.zoom - 20, 0, PAGE_W - COL_W);
       const y = Math.max(0, (e.clientY - page.top) / this.zoom - 20);
       this.addOwnNote({ x, y });
+    }
+
+    // Double-click on a note: edit what's under the pointer. Text gets a cursor
+    // where you clicked; a box, arrow label, value or chart label is retyped in
+    // place; anywhere else on a diagram, chart or formula opens its form.
+    editAt(note, e) {
+      if (this.editing === note || e.target.closest('.inline-editing, .note-grip')) return;
+      if (this.asking?.note === note) {
+        this.toast?.('The AI is working on this note. Wait for it, or cancel.');
+        return;
+      }
+      const type = note.data.type;
+      const node = e.target.closest('.diagram-label');
+      const edge = e.target.closest('.diagram-edge-label');
+      const value = e.target.closest('.chart-value');
+      const label = e.target.closest('.chart-label');
+      if (type === 'diagram' && node) {
+        const target = note.data.diagram.nodes.find((n) => n.id === node.dataset.node);
+        if (target) this.inlineEdit(note, node.querySelector('span'), target.label, (text, data) => {
+          const n = data.diagram.nodes.find((x) => x.id === target.id);
+          if (n && text) n.label = clip(text, 80);
+        });
+        return;
+      }
+      if (type === 'diagram' && edge) {
+        const at = Number(edge.dataset.edge);
+        this.inlineEdit(note, edge, note.data.diagram.edges[at]?.label || '', (text, data) => {
+          if (data.diagram.edges[at]) data.diagram.edges[at].label = clip(text, 40);
+        });
+        return;
+      }
+      if (type === 'chart' && (value || label)) {
+        const at = Number((value || label).dataset.point);
+        const point = note.data.chart.points[at];
+        if (!point) return;
+        this.inlineEdit(note, value || label, value ? String(point.value) : point.label, (text, data) => {
+          const p = data.chart.points[at];
+          if (!p) return;
+          if (value) {
+            const n = parseFloat(text.replace(/[^0-9.eE+-]/g, ''));
+            if (Number.isFinite(n)) p.value = n;
+          } else if (text) {
+            p.label = clip(text, 30);
+          }
+        });
+        return;
+      }
+      const formula = e.target.closest('.mx-display');
+      this.startEdit(note, { at: { x: e.clientX, y: e.clientY }, formula: formula ? [...note.el.querySelectorAll('.mx-display')].indexOf(formula) : -1 });
+    }
+
+    // Retypes one label of a diagram or chart in place: Enter or clicking away
+    // keeps it, Esc puts it back. `apply(text, data)` writes it into a copy of
+    // the note's data.
+    inlineEdit(note, el, text, apply) {
+      if (!el) return;
+      if (this.editing) this.finishEdit();
+      this.pen.finishAll();
+      this.select(note, { quiet: true });
+      this.ui.pop.hidden = true;
+      el.textContent = text;
+      el.classList.add('inline-editing');
+      el.contentEditable = 'plaintext-only';
+      el.spellcheck = true;
+      el.focus();
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+      let done = false;
+      const finish = (save) => {
+        if (done) return;
+        done = true;
+        el.removeEventListener('blur', onBlur);
+        el.removeEventListener('keydown', onKey);
+        const next = oneLine(el.textContent);
+        if (save && next !== oneLine(text) && this.notes.includes(note)) {
+          const before = this.state(note);
+          const data = structuredClone(note.data);
+          apply(next, data);
+          note.data = data;
+          this.render(note);
+          this.settle();
+          this.compact();
+          if (toMarkup(before.data) !== toMarkup(note.data)) this.pushUndo('Edited note', note, before);
+        } else if (note.el) {
+          this.render(note);
+        }
+        if (this.selected === note && note.el) {
+          this.showPop('main');
+          note.el.focus({ preventScroll: true });
+        }
+        this.changed();
+      };
+      const onBlur = () => finish(true);
+      const onKey = (e) => {
+        e.stopPropagation();
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          finish(true);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          finish(false);
+        }
+      };
+      el.addEventListener('blur', onBlur);
+      el.addEventListener('keydown', onKey);
     }
 
     // A note of your own: at `at` ({ x, y }), or else where the next note would go.
@@ -2126,19 +2303,25 @@
       const u = this.ui;
       const note = this.selected;
       if (!note) return;
-      // While the AI redoes this note, its toolbar shows that (and Cancel).
+      // While the AI works on this note, its toolbar shows that (and Cancel).
       if (this.asking?.note === note && mode !== 'busy') mode = 'busy';
-      u.main.hidden = mode !== 'main' && mode !== 'ask';
+      const asking = mode === 'rewrite' || mode === 'question';
+      u.main.hidden = mode !== 'main' && !asking;
       u.editRow.hidden = mode !== 'edit';
-      u.askForm.hidden = mode !== 'ask';
-      u.chips.hidden = mode !== 'ask';
+      u.askForm.hidden = !asking;
+      u.chips.hidden = u.turnLabel.hidden = u.turnChips.hidden = mode !== 'rewrite';
+      u.askChips.hidden = mode !== 'question';
       u.busyRow.hidden = mode !== 'busy';
+      u.rewrite.classList.toggle('on', mode === 'rewrite');
+      u.ask.classList.toggle('on', mode === 'question');
       // Formatting is for notes edited in place, not the ones with a form.
       const editable = !['diagram', 'chart', 'equation'].includes(note.data.type);
-      u.bold.hidden = u.mark.hidden = u.list.hidden = !(mode === 'edit' && editable && note.data.type !== 'code');
+      u.bold.hidden = u.mark.hidden = u.list.hidden = u.numbered.hidden = !(mode === 'edit' && editable && note.data.type !== 'code');
       u.source.hidden = !note.source;
       if (note.source) u.source.querySelector('span').textContent = Core.formatTime(note.source.start);
-      u.ask.hidden = !this.requestEdit;
+      u.rewrite.hidden = u.ask.hidden = !this.requestEdit;
+      // Turning a note into the format it already is does nothing.
+      for (const c of u.turnChips.children) c.hidden = TURN_INTO.find(([label]) => label === c.textContent)?.[1] === note.data.type;
       u.pop.hidden = false;
       u.pop.dataset.mode = mode;
       this.positionUi();
@@ -2162,10 +2345,22 @@
       if (this.panel) this.positionPanel();
     }
 
-    showAsk() {
-      this.showPop('ask');
-      this.ui.askInput.value = '';
-      this.ui.askInput.focus();
+    // The toolbar's Rewrite (change the note) or Ask (a question about it).
+    showAsk(mode) {
+      const u = this.ui;
+      if (u.pop.dataset.mode === mode) {
+        this.showPop('main');
+        return;
+      }
+      const rewrite = mode === 'rewrite';
+      u.askInput.value = '';
+      u.askInput.placeholder = rewrite ? 'How should it change?' : 'What do you want to know?';
+      u.askInput.setAttribute('aria-label', rewrite ? 'How should the AI change this note?' : 'Your question about this note');
+      u.send.querySelector('span').textContent = rewrite ? 'Rewrite' : 'Ask';
+      u.send.querySelector('use').setAttribute('href', rewrite ? '#i-spark' : '#i-ask');
+      u.send.title = rewrite ? 'Have the AI rewrite this note' : 'Ask the AI; the answer goes right below this note';
+      this.showPop(mode);
+      u.askInput.focus();
     }
 
     hideAsk() {
@@ -2176,11 +2371,11 @@
 
     // Everything about a note that an action can change.
     state(note) {
-      return { data: note.data, x: note.x, y: note.y, moved: note.moved, section: note.section, source: note.source };
+      return { data: note.data, x: note.x, y: note.y, moved: note.moved, section: note.section, source: note.source, customW: note.customW };
     }
 
     restoreState(note, s) {
-      Object.assign(note, { data: s.data, x: s.x, y: s.y, moved: s.moved, section: s.section, source: s.source });
+      Object.assign(note, { data: s.data, x: s.x, y: s.y, moved: s.moved, section: s.section, source: s.source, customW: s.customW });
       this.render(note);
     }
 
@@ -2190,6 +2385,7 @@
       this.undoStack.push({ label, note, before, after, index });
       if (this.undoStack.length > 100) this.undoStack.shift();
       this.redoStack = [];
+      this.changed();
     }
 
     apply(entry, to) {
@@ -2198,8 +2394,10 @@
       const present = this.notes.includes(note);
       if (target?.section) this.ensureSection(target.section);
       if (entry.positionOnly && target && present) {
-        // A move: only where it is.
-        Object.assign(note, { x: target.x, y: target.y, moved: target.moved });
+        // A move or a resize: only where it is and how wide.
+        const resized = target.customW !== note.customW;
+        Object.assign(note, { x: target.x, y: target.y, moved: target.moved, customW: target.customW });
+        if (resized) this.render(note);
         this.glide(note.el);
         note.el.style.left = `${note.x}px`;
         note.el.style.top = `${note.y}px`;
@@ -2209,7 +2407,7 @@
         const at = entry.index >= 0 ? Math.min(entry.index, this.notes.length) : this.notes.length;
         this.notes.splice(at, 0, note);
         note.el = null;
-        Object.assign(note, { data: target.data, x: target.x, y: target.y, moved: target.moved, section: target.section, source: target.source });
+        Object.assign(note, { data: target.data, x: target.x, y: target.y, moved: target.moved, section: target.section, source: target.source, customW: target.customW });
         this.render(note);
       } else {
         // A moved note keeps where growing notes pushed it down the page since
@@ -2237,6 +2435,7 @@
       this.finishEdit({ save: false });
       this.apply(entry, 'before');
       this.redoStack.push(entry);
+      this.changed(); // after the stacks change, so Undo and Redo buttons are right
       this.announce?.(`Undid: ${entry.label}`);
     }
 
@@ -2245,6 +2444,7 @@
       if (!entry) return;
       this.apply(entry, 'after');
       this.undoStack.push(entry);
+      this.changed();
       this.announce?.(`Redid: ${entry.label}`);
     }
 
@@ -2286,7 +2486,7 @@
 
     // --- Editing by hand ----------------------------------------------------
 
-    startEdit(note, { selectAll = false } = {}) {
+    startEdit(note, { selectAll = false, at = null, formula = -1 } = {}) {
       if (!note || this.editing === note) return;
       if (this.asking?.note === note) {
         this.toast?.('The AI is redrawing this note. Wait for it, or cancel.');
@@ -2302,6 +2502,8 @@
       if (type === 'diagram' || type === 'chart' || type === 'equation') {
         this.openPanel(note);
         this.showPop('edit');
+        // A formula that was double-clicked: its field gets the cursor.
+        if (formula >= 0) this.panel?.querySelectorAll('.panel-input.mono')[formula]?.focus();
         return;
       }
       const title = note.el.querySelector('.note-title');
@@ -2326,12 +2528,20 @@
       }
       note.editEls = { title: titleEl, body };
       this.showPop('edit');
-      body.focus();
-      const range = document.createRange();
-      range.selectNodeContents(body);
-      if (!selectAll) range.collapse(false);
-      getSelection().removeAllRanges();
-      getSelection().addRange(range);
+      // Double-clicked: the cursor goes where the pointer was, in the title or the text.
+      const point = at && document.caretPositionFromPoint?.(at.x, at.y);
+      const into = point && [titleEl, body].find((el) => el.contains(point.offsetNode));
+      if (into) {
+        into.focus();
+        getSelection().collapse(point.offsetNode, point.offset);
+      } else {
+        body.focus();
+        const range = document.createRange();
+        range.selectNodeContents(body);
+        if (!selectAll) range.collapse(false);
+        getSelection().removeAllRanges();
+        getSelection().addRange(range);
+      }
       this.positionUi();
     }
 
@@ -2701,11 +2911,13 @@
 
     // --- Asking the AI for a new version -----------------------------------
 
-    async ask(instruction) {
+    // Has the AI rewrite the selected note, or (`question`) answer a question
+    // about it in a new note right below.
+    async ask(instruction, { question = false, label = '' } = {}) {
       const note = this.selected;
       if (!note || !this.requestEdit) return;
       if (this.asking) {
-        this.toast?.(this.asking.note === note ? 'Still redrawing this note…' : 'Still redrawing another note. Try again when it’s done.');
+        this.toast?.(this.asking.note === note ? 'Still working on this note…' : 'Still working on another note. Try again when it’s done.');
         return;
       }
       if (this.editing === note) this.finishEdit();
@@ -2713,10 +2925,11 @@
       const abort = new AbortController();
       const generation = this.generation;
       this.asking = { note, abort };
-      this.ui.busyText.textContent = 'Redrawing this note…';
+      this.ui.busyText.textContent = label || (question ? 'Thinking about your question…' : 'Rewriting this note…');
       this.showPop('busy');
-      note.el.classList.add('redrawing');
-      const prompt = Core.buildEditPrompt({ instruction, note: toMarkup(note.data), section: note.section.title, source: note.source?.text || '' });
+      if (!question) note.el.classList.add('redrawing');
+      const context = { note: toMarkup(note.data), section: note.section.title, source: note.source?.text || '' };
+      const prompt = question ? Core.buildQuestionPrompt({ question: instruction, ...context }) : Core.buildEditPrompt({ instruction, ...context });
       const stream = new Core.BlockStream();
       const blocks = [];
       try {
@@ -2726,7 +2939,17 @@
         if (abort.signal.aborted) throw new Error('Stopped.');
         // Deleted, or the page cleared, meanwhile: there's nothing to put it on.
         if (!this.notes.includes(note) || !note.el) return;
-        if (!notes.length) throw new Error('The AI didn’t send a new version.');
+        if (!notes.length) throw new Error(question ? 'The AI didn’t send an answer.' : 'The AI didn’t send a new version.');
+        if (question) {
+          // The answer goes right after the note, and the page follows the pencil there.
+          const answer = this.newNote(notes[0].markup, note.source, { after: note, section: note.section });
+          if (!answer) throw new Error('The AI’s answer was empty.');
+          this.pushUndo('Added answer', answer, null);
+          answer.el.scrollIntoView({ block: 'nearest', behavior: reducedMotion.matches ? 'auto' : 'smooth' });
+          this.changed();
+          this.announce?.('Answer added below the note');
+          return;
+        }
         const first = parseNote(notes[0].markup);
         if (!hasContent(first)) throw new Error('The AI’s new version was empty.');
         const before = this.state(note);
@@ -2747,7 +2970,7 @@
         this.announce?.('Note redrawn');
       } catch (err) {
         note.el?.classList.remove('redrawing');
-        if (!abort.signal.aborted && this.notes.includes(note)) this.toast?.(`Couldn’t redo the note: ${cleanError(err)}`);
+        if (!abort.signal.aborted && this.notes.includes(note)) this.toast?.(`${question ? 'Couldn’t answer' : 'Couldn’t rewrite the note'}: ${cleanError(err)}`);
       } finally {
         this.asking = null;
         // Its toolbar comes back, if it's still the one selected, and focus
@@ -2918,21 +3141,78 @@ body{margin:0;background:var(--paper);}
     return div.innerHTML;
   }
 
-  // Wraps the selected words in a highlighter mark (or takes it off).
+  // Wraps the selected words in a highlighter mark (or takes it off). A selection
+  // across several lines, bullets or cells gets a mark in each, so the marks
+  // never hold whole lines.
+  const LINE = 'p, li, td, th, div, h3';
   function highlightSelection() {
     const selection = getSelection();
     if (!selection.rangeCount || selection.isCollapsed) return;
     const range = selection.getRangeAt(0);
-    const inMark = range.commonAncestorContainer.parentElement?.closest('mark');
+    const common = range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE ? range.commonAncestorContainer : range.commonAncestorContainer.parentElement;
+    const inMark = common?.closest('mark');
     if (inMark) {
       inMark.replaceWith(...inMark.childNodes);
       return;
     }
     if (!range.toString().trim()) return;
-    // Keeps what's inside (bold, a formula); it's all cleaned when the edit is saved.
-    const inside = document.createElement('div');
-    inside.append(range.cloneContents());
-    document.execCommand('insertHTML', false, `<mark>${inside.innerHTML}</mark>`);
+    const editable = common?.closest('[contenteditable]');
+    // The innermost lines the selection touches; none when it's inside one line.
+    const lines = editable ? [...editable.querySelectorAll(LINE)].filter((el) => range.intersectsNode(el) && !el.querySelector(LINE) && el.contains(common) === false) : [];
+    const pieces = lines.length > 1
+      ? lines.map((line) => {
+          const piece = document.createRange();
+          piece.selectNodeContents(line);
+          if (line.contains(range.startContainer)) piece.setStart(range.startContainer, range.startOffset);
+          if (line.contains(range.endContainer)) piece.setEnd(range.endContainer, range.endOffset);
+          return piece;
+        })
+      : [range];
+    // Last first, so marking one piece doesn't move the ones before it.
+    for (const piece of pieces.reverse()) {
+      if (!piece.toString().trim()) continue;
+      // Highlights it touches join this one: their marks come off first (the
+      // browser's insert turns a replaced mark into a plain span), and the new
+      // mark covers them. Boundaries are kept as text positions, which survive
+      // the unwrapping.
+      const touched = editable ? [...editable.querySelectorAll('mark')].filter((m) => piece.intersectsNode(m)) : [];
+      if (touched.length) {
+        let start = [piece.startContainer, piece.startOffset];
+        let end = [piece.endContainer, piece.endOffset];
+        for (const mark of touched) {
+          const texts = textNodesIn(mark);
+          if (texts.length && mark.contains(start[0])) start = [texts[0], 0];
+          if (texts.length && mark.contains(end[0])) end = [texts.at(-1), texts.at(-1).length];
+          mark.replaceWith(...mark.childNodes);
+        }
+        try {
+          piece.setStart(...start);
+          piece.setEnd(...end);
+        } catch {
+          continue;
+        }
+      }
+      // The selected words move into a new mark, keeping what's inside (bold, a
+      // formula), minus any old marks; it's all cleaned when the edit is saved.
+      // (Built directly: the browser's insertHTML turns a <mark> into a <span>
+      // when the selection starts inside typed text.)
+      const mark = document.createElement('mark');
+      mark.append(piece.extractContents());
+      for (const old of mark.querySelectorAll('mark')) old.replaceWith(...old.childNodes);
+      piece.insertNode(mark);
+      const after = document.createRange();
+      after.selectNodeContents(mark);
+      selection.removeAllRanges();
+      selection.addRange(after);
+    }
+    editable?.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+
+  function textNodesIn(root) {
+    const out = [];
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) out.push(walker.currentNode);
+    return out;
   }
 
   function cleanError(err) {

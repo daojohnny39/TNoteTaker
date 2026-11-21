@@ -353,6 +353,7 @@ body.transcript-closed .splitter { display: none; }
 .notes-status[data-state="error"] { color: var(--warn-text); }
 .notes-status[data-state="error"] .status-dot { background: var(--warn); }
 .small-btn { height: 26px; padding: 0 9px; font-size: 12.5px; }
+.small-divider { height: 16px; margin: 0 4px; }
 
 /* Buttons that float at the bottom of a pane (Back to live, Follow the notes). */
 .pane-float {
@@ -591,6 +592,7 @@ body:not([data-mode="idle"]) .partial::after {
   gap: 8px;
   padding-bottom: 6px;
   pointer-events: none;
+  z-index: 7;
 }
 .float-stack > * { pointer-events: auto; }
 

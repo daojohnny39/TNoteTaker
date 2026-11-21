@@ -3057,6 +3057,7 @@ const board = new Notes.Board({
     renderNotesUi();
     renderToolbar();
     renderFollow();
+    showNotesTip();
   },
   onShowSource: (note) => showSource(note),
   onHoverSource: (note) => markSource(note),
@@ -3119,6 +3120,10 @@ function renderNotesUi() {
   status.title = model && notesActive() ? `Notes by ${model}${state === 'error' ? `\n${cleanRemoteError(message)}` : ''}` : '';
   if (text.textContent !== line) text.textContent = line;
   $('notes-retry').hidden = !(notesActive() && state === 'error');
+  $('notes-undo').disabled = !board.undoStack.length;
+  $('notes-redo').disabled = !board.redoStack.length;
+  $('notes-undo').title = board.undoStack.length ? `Undo: ${board.undoStack.at(-1).label} (${isMac ? '⌘Z' : 'Ctrl+Z'})` : 'Undo';
+  $('notes-redo').title = board.redoStack.length ? `Redo: ${board.redoStack.at(-1).label} (${isMac ? '⇧⌘Z' : 'Ctrl+Shift+Z'})` : 'Redo';
 
   const empty = $('notes-empty');
   const hasPage = board.hasNotes || board.sections.length > 0;
@@ -3149,6 +3154,23 @@ $('notes-empty-btn').addEventListener('click', () => {
   else openSettings('ai-group');
 });
 $('notes-retry').addEventListener('click', () => notesEngine.retry());
+$('notes-undo').addEventListener('click', () => board.undo());
+$('notes-redo').addEventListener('click', () => board.redo());
+
+// The first time notes show up, a short tip on what you can do with them.
+// Remembered in this window's storage only; if that's unavailable it shows once per launch.
+let notesTipShown = false;
+function showNotesTip() {
+  if (notesTipShown || !board.hasNotes) return;
+  notesTipShown = true;
+  try {
+    if (localStorage.getItem('tnt-notes-tip')) return;
+    localStorage.setItem('tnt-notes-tip', '1');
+  } catch {
+    // Show it anyway, this once.
+  }
+  toast('Tip: click a note to rewrite it or ask about it, double-click to edit, or drag it anywhere.', { duration: 9000 });
+}
 $('add-note-btn').addEventListener('click', () => board.addOwnNote());
 
 // "Follow the notes": the page stopped following the pen because the student scrolled away.

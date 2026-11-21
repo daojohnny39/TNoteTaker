@@ -7,15 +7,19 @@
 @font-face { font-family: "TNT Mono"; src: url("fonts/ComicMono.ttf") format("truetype"); font-display: block; }
 
 :root {
-  --paper: oklch(0.992 0.005 90);
-  --paper-dot: oklch(0.85 0.012 85);
-  --pen: oklch(0.34 0.075 262); /* blue-black ink */
-  --pen-soft: oklch(0.5 0.05 262);
-  --pen-red: oklch(0.55 0.17 28);
-  --pen-green: oklch(0.48 0.1 160);
-  --highlight: oklch(0.92 0.15 100 / 0.78);
-  --code-tint: oklch(0.955 0.012 262 / 0.7);
-  --pick: oklch(0.6 0.13 250);
+  /* The page is the app's own background (--bg in styles.css), so the notes sit
+     in the window like the transcript does; the ink is close to the app's text.
+     Literal values, not var(--bg), so a saved page keeps them. */
+  --paper: oklch(0.984 0.004 85);
+  --paper-dot: oklch(0.885 0.006 85);
+  --pen: oklch(0.27 0.012 70);
+  --pen-soft: oklch(0.49 0.012 70);
+  --pen-red: oklch(0.55 0.15 35);
+  --pen-green: oklch(0.49 0.09 155);
+  --highlight: oklch(0.92 0.13 98 / 0.78);
+  --code-tint: oklch(0.952 0.005 85 / 0.85);
+  --pick: oklch(0.27 0.012 70 / 0.45); /* selection ring */
+  --pick-strong: oklch(0.27 0.012 70 / 0.75);
   --hand: "TNT Hand", "Segoe Print", "Bradley Hand", cursive;
   --print: "TNT Print", "Segoe Print", "Bradley Hand", cursive;
   --hand-mono: "TNT Mono", "Cascadia Mono", "SF Mono", ui-monospace, monospace;
@@ -23,15 +27,16 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --paper: oklch(0.205 0.01 262);
-    --paper-dot: oklch(0.31 0.012 262);
-    --pen: oklch(0.9 0.03 240);
-    --pen-soft: oklch(0.74 0.035 240);
-    --pen-red: oklch(0.76 0.13 32);
-    --pen-green: oklch(0.79 0.11 160);
-    --highlight: oklch(0.74 0.14 100 / 0.36);
-    --code-tint: oklch(0.27 0.02 262 / 0.75);
-    --pick: oklch(0.74 0.11 250);
+    --paper: oklch(0.185 0.006 70);
+    --paper-dot: oklch(0.285 0.008 70);
+    --pen: oklch(0.92 0.006 85);
+    --pen-soft: oklch(0.71 0.01 80);
+    --pen-red: oklch(0.74 0.13 40);
+    --pen-green: oklch(0.77 0.1 155);
+    --highlight: oklch(0.72 0.13 95 / 0.36);
+    --code-tint: oklch(0.245 0.007 70 / 0.9);
+    --pick: oklch(0.93 0.006 85 / 0.4);
+    --pick-strong: oklch(0.93 0.006 85 / 0.7);
   }
 }
 
@@ -46,6 +51,8 @@
   overscroll-behavior: contain;
   background: var(--paper);
   outline: none;
+  /* Notes stack among themselves, not over the app's toasts and menus. */
+  isolation: isolate;
 }
 
 .page {
@@ -78,7 +85,7 @@
 .section-title[contenteditable="plaintext-only"] {
   outline: none;
   border-radius: 6px;
-  background: color-mix(in oklab, var(--pick) 10%, transparent);
+  background: color-mix(in oklab, var(--pen) 7%, transparent);
   cursor: text;
 }
 .section-rule { display: block; margin: -2px 0 0 -4px; overflow: visible; }
@@ -105,12 +112,12 @@
 .note.gliding,
 .section-head.gliding { transition: top 320ms var(--ease-out), box-shadow 160ms, opacity 220ms; }
 .note.placing { transition: none; }
-.note.selected { z-index: 4; box-shadow: 0 0 0 2px color-mix(in oklab, var(--pick) 75%, transparent); }
+.note.selected { z-index: 4; box-shadow: 0 0 0 1.5px var(--pick); }
 .note.dragging {
   z-index: 6;
   cursor: grabbing;
   background: color-mix(in oklab, var(--paper) 92%, transparent);
-  box-shadow: 0 0 0 2px var(--pick), 0 18px 36px -16px oklch(0.2 0.03 262 / 0.45);
+  box-shadow: 0 0 0 1.5px var(--pick-strong), 0 18px 36px -16px oklch(0.2 0.01 70 / 0.45);
   transform: rotate(-0.5deg) scale(1.01);
   transition: box-shadow 160ms, transform 160ms var(--ease-out);
 }
@@ -119,11 +126,11 @@
   cursor: auto;
   user-select: text;
   background: var(--paper);
-  box-shadow: 0 0 0 2px var(--pick), 0 10px 30px -14px oklch(0.2 0.03 262 / 0.35);
+  box-shadow: 0 0 0 1.5px var(--pick-strong), 0 10px 30px -14px oklch(0.2 0.01 70 / 0.35);
 }
 .note.redrawing { opacity: 0.4; animation: breathe 1.4s ease-in-out infinite; }
 .note.erasing { opacity: 0; filter: blur(3px); transform: scale(0.98); pointer-events: none; }
-.note:focus-visible { box-shadow: 0 0 0 2px var(--pick); }
+.note:focus-visible { box-shadow: 0 0 0 2px var(--pick-strong); }
 
 .note-inner { position: relative; }
 .note-title {
@@ -352,6 +359,7 @@
 .pop-btn:active { transform: scale(0.95); }
 .pop-btn .i { width: 16px; height: 16px; }
 .pop-btn span:empty { display: none; }
+.pop-btn.on { background: var(--sunken); }
 .pop-btn.primary { background: var(--ink); color: var(--on-ink); }
 .pop-btn.primary:hover { background: color-mix(in oklab, var(--ink) 86%, var(--bg)); }
 .pop-btn.fmt-b span { font-weight: 800; }
@@ -422,3 +430,63 @@
   .w.unwritten { clip-path: none; }
   .note .marker.unmarked { background-size: 100% 78%; }
 }
+
+/* ---------------------------------------------------------------------------
+   Editing right on the page: a box or arrow label in a diagram, a value or
+   label in a chart, while it's being retyped; and the handle that changes a
+   note's width. */
+
+.note.selected .diagram-label span,
+.note.selected .diagram-edge-label,
+.note.selected .chart-value,
+.note.selected .chart-label { cursor: text; }
+@media (hover: hover) {
+  .note.selected .diagram-label:hover span,
+  .note.selected .diagram-edge-label:hover,
+  .note.selected .chart-value:hover,
+  .note.selected .chart-label:hover { border-radius: 4px; background: color-mix(in oklab, var(--pen) 8%, transparent); }
+}
+.page .inline-editing {
+  z-index: 3;
+  min-width: 2ch;
+  border-radius: 4px;
+  outline: 1.5px solid var(--pick-strong);
+  outline-offset: 2px;
+  background: var(--paper);
+  cursor: text;
+  user-select: text;
+}
+
+.note-grip {
+  position: absolute;
+  top: 50%;
+  right: -7px;
+  width: 12px;
+  height: 34px;
+  margin-top: -17px;
+  border-radius: 6px;
+  background: var(--paper);
+  box-shadow: 0 0 0 1.5px var(--pick-strong);
+  cursor: ew-resize;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 140ms;
+  touch-action: none;
+}
+.note-grip::after {
+  content: "";
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  left: 5px;
+  width: 2px;
+  border-radius: 1px;
+  background: var(--pick-strong);
+}
+.note.selected:not(.editing):not(.dragging) .note-grip { opacity: 1; pointer-events: auto; }
+.note.resizing { transition: none; }
+.saved-notes .note-grip { display: none; }
+
+/* The toolbar's question and rewrite panels. */
+.pop-label { margin: 2px 4px 0; color: var(--muted); font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
+.pop-label[hidden] { display: none; }
