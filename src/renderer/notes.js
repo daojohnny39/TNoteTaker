@@ -2523,6 +2523,8 @@
     }
 
     undo() {
+      // Not while an input method is composing a word in the open note.
+      if (this.editHistory?.composing) return;
       // In an open note, its own steps come first.
       if (this.canStepEdit(true)) {
         this.stepEdit(true);
@@ -2546,6 +2548,7 @@
     }
 
     redo() {
+      if (this.editHistory?.composing) return;
       if (this.canStepEdit(false)) {
         this.stepEdit(false);
         return;
@@ -2651,7 +2654,7 @@
         });
       }
       note.editEls = { title: titleEl, body };
-      this.editHistory = { undo: [], redo: [], kind: null, at: 0, pending: null, composing: false };
+      this.editHistory = { undo: [], redo: [], kind: null, at: 0, pending: null, composing: false, composeFrom: 0 };
       this.showPop('edit');
       // The cursor goes where the pointer was, in the title or the text.
       const into = point && [titleEl, body].find((el) => el.contains(point.offsetNode));
@@ -2780,8 +2783,16 @@
       const history = this.editHistory;
       if (!history) return;
       history.composing = on;
-      if (on) history.pending = { kind: 'type', snapshot: this.editSnapshot() };
-      else history.at = Date.now();
+      if (on) {
+        history.pending = { kind: 'type', snapshot: this.editSnapshot() };
+        history.composeFrom = history.undo.length;
+      } else {
+        history.at = Date.now();
+        // Called off (Esc, or focus moved away): its step changed nothing.
+        const last = history.undo.at(-1);
+        if (history.undo.length > history.composeFrom && this.editing?.editEls && last.text === editText(this.editing.editEls)) history.undo.pop();
+      }
+      this.changed(); // the arrows are off while a word is being composed
     }
 
     canStepEdit(back) {
@@ -2811,6 +2822,7 @@
 
     // What the Undo and Redo arrows would do now: a label, or '' if nothing.
     historyLabels() {
+      if (this.editHistory?.composing) return { undo: '', redo: '' };
       const editing = Boolean(this.editing || this.inlineEditing);
       return {
         undo: this.canStepEdit(true) ? 'Change in this note' : editing ? 'Stop editing' : this.undoStack.at(-1)?.label || '',
