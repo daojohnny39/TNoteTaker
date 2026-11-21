@@ -69,7 +69,7 @@ test('the installer windows handle every event their scripts send', () => {
   const kinds = (text, pattern) => new Set([...code(text).matchAll(pattern)].map((m) => m[1]));
   const windowsSent = kinds(read('Setup-TNoteTaker.cmd'), /Send-Event '(\w+)'/g);
   const windowsHandled = kinds(fs.readFileSync(path.join(INSTALLER, 'windows', 'TNoteTaker.iss'), 'utf8'), /Kind = '(\w+)'/g);
-  const macSent = kinds(fs.readFileSync(MAC_FILE, 'utf8'), /(?:^|[\s;)&|])tell "?(\w+)/g);
+  const macSent = kinds(fs.readFileSync(MAC_FILE, 'utf8'), /(?:^\s*|&&\s*|\|\|\s*|;\s*|\)\s*)tell "?(\w+)/gm);
   const macHandled = kinds(fs.readFileSync(path.join(INSTALLER, 'mac', 'InstallTNoteTaker.swift'), 'utf8'), /case "(\w+)"/g);
   for (const [sent, handled, name] of [[windowsSent, windowsHandled, 'Windows'], [macSent, macHandled, 'Mac']]) {
     assert.ok(sent.size >= 5, `found only ${[...sent]} in the ${name} script`);
