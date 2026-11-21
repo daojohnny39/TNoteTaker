@@ -2635,6 +2635,12 @@
         el.spellcheck = true;
         el.addEventListener('keydown', (e) => this.editKey(e, el === titleEl, body));
         el.addEventListener('beforeinput', (e) => this.beforeEdit(e));
+        // Typing through an input method (pinyin, kana…): one step, from
+        // before it started, not one for each letter on the way to a word.
+        el.addEventListener('compositionstart', () => this.recordEdit('type'));
+        el.addEventListener('compositionend', () => {
+          if (this.editHistory) this.editHistory.at = Date.now();
+        });
         el.addEventListener('paste', (e) => {
           e.preventDefault();
           this.recordEdit('other');
@@ -2661,6 +2667,7 @@
     }
 
     editKey(e, isTitle, body) {
+      if (e.isComposing) return; // the input method's own keys
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
@@ -2726,7 +2733,9 @@
         this.stepEdit(e.inputType === 'historyUndo');
         return;
       }
-      const kind = /^insert(Text|CompositionText)$/.test(e.inputType) ? 'type' : /^delete(Content|Word)/.test(e.inputType) ? 'delete' : 'other';
+      // Mid-composition updates were recorded when it started.
+      if (e.isComposing || /Composition/.test(e.inputType)) return;
+      const kind = e.inputType === 'insertText' ? 'type' : /^delete(Content|Word)/.test(e.inputType) ? 'delete' : 'other';
       this.recordEdit(kind);
     }
 
