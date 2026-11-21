@@ -1379,6 +1379,7 @@
       if (current && !this.notes.some((n) => n.section === current) && !current.renamed) {
         current.title = oneLine(title);
         this.renderSection(current, animate);
+        this.clearParked(current);
         return current;
       }
       const section = { id: `s${++this.sectionCount}`, title: oneLine(title) || 'Notes', start: source?.start ?? 0, el: null, y: 0, order: this.count + 0.5 };
@@ -1386,8 +1387,14 @@
       section.y = this.contentBottom({ auto: true }) + (this.notes.length ? SECTION_GAP : 0);
       if (section.y < TOP) section.y = TOP;
       this.renderSection(section, animate);
-      // Below a note the student put just under the last one (not one parked far
-      // down), now that the heading's real height is known.
+      this.clearParked(section);
+      this.changed();
+      return section;
+    }
+
+    // A heading goes below a note the student put just under the last one (not
+    // one parked far down), at the heading's real height.
+    clearParked(section) {
       const start = section.y;
       for (let guard = 0; guard < 50; guard++) {
         const hit = this.notes.find((n) => n.moved && n.el && n !== this.dragging && n.y < section.y + section.h && n.y + n.h > section.y && n.x < MARGIN + WIDE_W && n.x + n.w > MARGIN);
@@ -1398,8 +1405,6 @@
         section.el.style.top = `${section.y}px`;
         this.resizePage();
       }
-      this.changed();
-      return section;
     }
 
     renderSection(section, animate) {
@@ -1514,9 +1519,10 @@
     }
 
     // Draws (or redraws) a note. `place` finds it a spot; otherwise it stays put.
-    render(note, { animate = false, place = false, skipWritten = 0, after = null } = {}) {
+    render(note, { animate = false, place = false, skipWritten = 0, after = null, fromX } = {}) {
       if (note.el && this.pen.pending(note.el)) this.pen.finishAll();
       const was = note.el ? { x: note.x, y: note.y, w: note.w, h: note.h } : null;
+      if (fromX !== undefined) note.x = fromX;
       const hadFocus = Boolean(note.el?.contains(document.activeElement));
       note.version++;
       const { el, d, width } = drawNote(note);
@@ -1724,7 +1730,8 @@
     // The bottom of everything on the page; `auto`: of what the app placed only.
     contentBottom({ auto = false } = {}) {
       let bottom = 0;
-      for (const n of this.notes) if (n.el && !(auto && n.moved)) bottom = Math.max(bottom, n.y + n.h);
+      // (A note being dragged isn't anywhere yet, as far as placing goes.)
+      for (const n of this.notes) if (n.el && !(auto && (n.moved || n === this.dragging))) bottom = Math.max(bottom, n.y + n.h);
       for (const s of this.sections) if (s.el) bottom = Math.max(bottom, s.y + (s.h || 56));
       return bottom;
     }
@@ -2355,8 +2362,9 @@
         note.data = data;
       } else if (!save && before) {
         note.data = before.data;
+        // Back where it was across; down the page it stays wherever a growing
+        // note pushed it meanwhile.
         note.x = before.x;
-        note.y = before.y;
       }
       delete note.editEls;
       const changed = before && toMarkup(before.data) !== toMarkup(note.data);
@@ -2412,8 +2420,7 @@
         note.data = structuredClone(data);
         // Each preview starts from where the note was, so a box that's added
         // and removed again doesn't leave it shifted.
-        if (note.editBefore) note.x = note.editBefore.x;
-        this.render(note);
+        this.render(note, { fromX: note.editBefore?.x });
         note.el.classList.add('editing');
         this.settle();
         this.resizePage();
