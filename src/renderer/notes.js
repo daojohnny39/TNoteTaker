@@ -2530,6 +2530,8 @@
         this.stepEdit(true);
         return;
       }
+      // Steps undone in the open note can still be redone: it stays open.
+      if (this.editHistory?.redo.length) return;
       // An edit still open (with nothing left to undo in it) is the step
       // undone: it's closed, unchanged (a note of your own never written in
       // goes), and nothing else changes.
@@ -2596,9 +2598,22 @@
       this.toast?.('Note deleted', { action: 'Undo', onAction: () => this.undoIf(note) });
     }
 
+    // The "Note deleted" toast's Undo: that note comes back, whatever else
+    // happened since (an edit still open is kept first).
     undoIf(note) {
-      const top = this.undoStack.at(-1);
-      if (top?.note === note) this.undo();
+      this.finishInline(true);
+      this.finishEdit();
+      const at = this.undoStack.findLastIndex((entry) => entry.note === note && entry.after === null);
+      if (at === -1 || this.notes.includes(note)) return true;
+      if (at === this.undoStack.length - 1) {
+        this.undo();
+        return true;
+      }
+      const [entry] = this.undoStack.splice(at, 1);
+      this.apply(entry, 'before');
+      this.redoStack = [];
+      this.changed();
+      this.announce?.(`Undid: ${entry.label}`);
       return true;
     }
 
@@ -2654,7 +2669,7 @@
         });
       }
       note.editEls = { title: titleEl, body };
-      this.editHistory = { undo: [], redo: [], kind: null, at: 0, pending: null, composing: false, composeFrom: 0 };
+      this.editHistory = { undo: [], redo: [], kind: null, at: 0, pending: null, composing: false, composeFrom: 0, composeRedo: [] };
       this.showPop('edit');
       // The cursor goes where the pointer was, in the title or the text.
       const into = point && [titleEl, body].find((el) => el.contains(point.offsetNode));
@@ -2674,8 +2689,9 @@
     }
 
     editKey(e, isTitle, body) {
-      if (e.isComposing) return; // the input method's own keys
-      if (e.key === 'Escape') {
+      if (e.isComposing) {
+        // The input method's own keys; the note may still grow.
+      } else if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
         this.finishEdit();
@@ -2786,11 +2802,17 @@
       if (on) {
         history.pending = { kind: 'type', snapshot: this.editSnapshot() };
         history.composeFrom = history.undo.length;
+        history.composeRedo = history.redo;
       } else {
         history.at = Date.now();
-        // Called off (Esc, or focus moved away): its step changed nothing.
+        // Called off (Esc, or focus moved away): its step changed nothing, so
+        // it goes, Redo has what it had, and the next typing starts afresh.
         const last = history.undo.at(-1);
-        if (history.undo.length > history.composeFrom && this.editing?.editEls && last.text === editText(this.editing.editEls)) history.undo.pop();
+        if (history.undo.length > history.composeFrom && this.editing?.editEls && last.text === editText(this.editing.editEls)) {
+          history.undo.pop();
+          history.redo = history.composeRedo || [];
+          history.kind = null;
+        }
       }
       this.changed(); // the arrows are off while a word is being composed
     }
@@ -2825,7 +2847,7 @@
       if (this.editHistory?.composing) return { undo: '', redo: '' };
       const editing = Boolean(this.editing || this.inlineEditing);
       return {
-        undo: this.canStepEdit(true) ? 'Change in this note' : editing ? 'Stop editing' : this.undoStack.at(-1)?.label || '',
+        undo: this.canStepEdit(true) ? 'Change in this note' : this.editHistory?.redo.length ? '' : editing ? 'Stop editing' : this.undoStack.at(-1)?.label || '',
         redo: this.canStepEdit(false) ? 'Change in this note' : this.redoStack.at(-1)?.label || '',
       };
     }

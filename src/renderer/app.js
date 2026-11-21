@@ -3120,9 +3120,11 @@ function renderNotesUi() {
   status.title = model && notesActive() ? `Notes by ${model}${state === 'error' ? `\n${cleanRemoteError(message)}` : ''}` : '';
   if (text.textContent !== line) text.textContent = line;
   $('notes-retry').hidden = !(notesActive() && state === 'error');
+  // aria-disabled, not disabled: a click on an arrow that's off still mustn't
+  // take the cursor out of an open note (a disabled button gets no mousedown).
   const history = board.historyLabels();
-  $('notes-undo').disabled = !history.undo;
-  $('notes-redo').disabled = !history.redo;
+  $('notes-undo').setAttribute('aria-disabled', String(!history.undo));
+  $('notes-redo').setAttribute('aria-disabled', String(!history.redo));
   $('notes-undo').title = history.undo ? `Undo: ${history.undo} (${isMac ? '⌘Z' : 'Ctrl+Z'})` : 'Undo';
   $('notes-redo').title = history.redo ? `Redo: ${history.redo} (${isMac ? '⇧⌘Z' : 'Ctrl+Shift+Z'})` : 'Redo';
 
@@ -3162,6 +3164,7 @@ for (const [id, step] of [['notes-undo', () => board.undo()], ['notes-redo', () 
     if (board.editing) e.preventDefault(); // keeps the cursor in the note
   });
   $(id).addEventListener('click', () => {
+    if ($(id).getAttribute('aria-disabled') === 'true') return;
     step();
     if (!board.editing) board.scroller.focus({ preventScroll: true });
   });

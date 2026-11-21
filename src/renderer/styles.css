@@ -189,9 +189,10 @@ button { font: inherit; color: inherit; }
   cursor: pointer;
   transition: background-color 150ms, color 150ms, opacity 150ms, transform 120ms var(--ease-out);
 }
-.icon-btn:hover:not(:disabled) { background: var(--sunken); color: var(--text); }
-.icon-btn:active:not(:disabled) { transform: scale(0.9); }
-.icon-btn:disabled { opacity: 0.35; cursor: default; }
+.icon-btn:hover:not(:disabled, [aria-disabled="true"]) { background: var(--sunken); color: var(--text); }
+.icon-btn:active:not(:disabled, [aria-disabled="true"]) { transform: scale(0.9); }
+.icon-btn:disabled,
+.icon-btn[aria-disabled="true"] { opacity: 0.35; cursor: default; }
 .icon-btn.small { width: 28px; height: 28px; border-radius: 7px; }
 .icon-btn.small .i { width: 16px; height: 16px; }
 
