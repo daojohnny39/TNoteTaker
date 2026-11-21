@@ -338,7 +338,7 @@ var
   Engine: String;
   Code: Integer;
 begin
-  // The folder page checks this, but it's skipped when reinstalling and for /DIR=.
+  // The folder page checks this too, but silent installs (/SILENT, /VERYSILENT) skip it.
   if not IsUsableFolder(ExpandConstant('{app}')) then begin
     Result := UnusableFolderMessage(ExpandConstant('{app}'));
     Exit;

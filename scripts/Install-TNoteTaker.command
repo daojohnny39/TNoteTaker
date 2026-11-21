@@ -398,6 +398,9 @@ use_brew() {
 
 install_homebrew() {
   local installer
+  # Homebrew's installer stops on Intel Macs now.
+  apple_silicon ||
+    die "This Mac has an Intel chip, and Homebrew, which installs what $APP needs on a Mac, no longer installs on Intel Macs. Use $APP on a Mac with Apple silicon, or on a Windows PC."
   id -Gn | tr ' ' '\n' | grep -qx admin ||
     die "Installing Homebrew needs an administrator account on this Mac. Sign in as an administrator (or ask whoever set up this Mac to run this), then run it again."
   [ "$UNATTENDED" = 1 ] && die "Installing Homebrew needs the Mac's password, so it can't run unattended."
@@ -678,10 +681,12 @@ get_code() {
     # A clone made with --single-branch of another branch doesn't fetch main by itself.
     "$GIT" -C "$CLONE" fetch --quiet origin '+refs/heads/main:refs/remotes/origin/main' ||
       die 'git fetch failed. The messages above say why.'
-    # A clone that was stopped part-way has no commit checked out yet, and maybe some of its
-    # files. Finish it from main.
-    if ! "$GIT" -C "$CLONE" rev-parse --verify --quiet HEAD >/dev/null; then
+    # A clone that was stopped part-way has no commit checked out yet, or only some of its
+    # files and no index. Finish it from main.
+    if ! "$GIT" -C "$CLONE" rev-parse --verify --quiet HEAD >/dev/null || [ ! -f "$CLONE/.git/index" ]; then
       info 'This copy was stopped part-way through its download. Finishing it...'
+      # Left by the git that was stopped. Nothing else works in a copy without an index.
+      rm -f "$CLONE/.git/index.lock"
       "$GIT" -C "$CLONE" checkout --force -B main origin/main || die "Couldn't finish the copy. The messages above say why."
     fi
   else

@@ -92,6 +92,8 @@ async function setupServer(build) {
   let exe = existsSync(dir) ? await findFile(dir, 'whisper-server.exe') : null;
 
   if (!exe) {
+    // A fresh clone has no bin/ (it's not in git).
+    await mkdir(BIN_DIR, { recursive: true });
     const zip = path.join(BIN_DIR, asset);
     await download(`https://github.com/ggml-org/whisper.cpp/releases/download/${WHISPER_TAG}/${asset}`, zip, sha256);
     // Unpacked under another name, then renamed, so a run stopped part-way never leaves a
@@ -105,7 +107,7 @@ async function setupServer(build) {
     const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
     execFileSync(tar, ['-xf', asset, '-C', path.basename(part)], { cwd: BIN_DIR, stdio: 'inherit' });
     await rm(dir, { recursive: true, force: true });
-    await rename(part, dir);
+    await renameWithRetries(part, dir);
     await rm(zip);
     exe = await findFile(dir, 'whisper-server.exe');
     if (!exe) throw new Error(`whisper-server.exe not found in ${asset}`);
@@ -113,6 +115,19 @@ async function setupServer(build) {
 
   await writeManifest(path.relative(BIN_DIR, exe), build);
   console.log(`whisper-server (${build} build): ${path.relative(ROOT, exe)}`);
+}
+
+// Antivirus may still be reading a file it just saw unpacked, which makes renaming its
+// folder fail for a moment on Windows.
+async function renameWithRetries(from, to) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await rename(from, to);
+    } catch (err) {
+      if (attempt === 10 || !['EPERM', 'EBUSY', 'EACCES'].includes(err.code)) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  }
 }
 
 // The app reads bin/whisper.json to find the server binary.

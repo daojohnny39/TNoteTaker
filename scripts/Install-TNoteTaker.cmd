@@ -972,9 +972,12 @@ function Get-Code([string]$clone) {
     # A clone made with --single-branch of another branch doesn't fetch main by itself.
     Invoke-Tool $script:Git @('fetch', '--quiet', 'origin', '+refs/heads/main:refs/remotes/origin/main') 'git fetch' $clone
     # A clone that was stopped part-way (Stop in the wizard, or a closed window) has no
-    # commit checked out yet, and maybe some of its files. Finish it from main.
-    if (-not (Test-GitRef $clone 'HEAD')) {
+    # commit checked out yet, or only some of its files and no index. Finish it from main.
+    $gitDir = Join-Path $clone '.git'
+    if (-not (Test-GitRef $clone 'HEAD') -or -not (Test-Path -LiteralPath (Join-Path $gitDir 'index'))) {
       Info 'This copy was stopped part-way through its download. Finishing it...'
+      # Left by the git that was stopped. Nothing else works in a copy without an index.
+      Remove-Item -LiteralPath (Join-Path $gitDir 'index.lock') -Force -ErrorAction SilentlyContinue
       Invoke-Tool $script:Git @('checkout', '--force', '-B', 'main', 'origin/main') 'git checkout' $clone
     }
   } else {

@@ -91,6 +91,12 @@ func defaultFolder() -> URL {
   return candidates.first(where: isOurClone) ?? home.appendingPathComponent(appName)
 }
 
+func isAppleSilicon() -> Bool {
+  var value: Int32 = 0
+  var size = MemoryLayout<Int32>.size
+  return sysctlbyname("hw.optional.arm64", &value, &size, nil, 0) == 0 && value == 1
+}
+
 func mayUseICloud(_ dir: URL) -> Bool {
   let path = dir.path + "/"
   return ["Desktop/", "Documents/", "Library/Mobile Documents/"].contains { path.hasPrefix(home.path + "/" + $0) }
@@ -198,6 +204,8 @@ final class Engine {
   }
 
   private func receive(_ data: Data) {
+    // A read that was under way when the output was given up on.
+    guard !outputClosed else { return }
     if data.isEmpty {
       output.fileHandleForReading.readabilityHandler = nil
       if !buffer.isEmpty { emit(buffer) }
@@ -249,6 +257,7 @@ final class Engine {
     guard let status = exitStatus, outputClosed else { return }
     exitStatus = nil
     try? log?.close()
+    log = nil
     try? input.fileHandleForWriting.close()
     onExit(status)
   }
@@ -304,6 +313,8 @@ final class PasswordBroker {
       guard let input = FileHandle(forReadingAtPath: request) else { return }
       let prompt = String(decoding: input.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
       try? input.close()
+      // Its askpass was stopped before it said anything.
+      guard !prompt.isEmpty else { continue }
       let answered = DispatchSemaphore(value: 0)
       var password: String?
       DispatchQueue.main.async {
@@ -313,9 +324,19 @@ final class PasswordBroker {
         }
       }
       answered.wait()
-      guard let output = FileHandle(forWritingAtPath: reply) else { return }
-      try? output.write(contentsOf: Data(((password.map { "+" + $0 }) ?? "-").utf8 + [10]))
-      try? output.close()
+      // Without waiting: if the askpass script was stopped meanwhile (Stop), nobody reads
+      // the answer, and it's dropped.
+      var fd: Int32 = -1
+      for _ in 0..<20 {
+        fd = open(reply, O_WRONLY | O_NONBLOCK)
+        if fd >= 0 || errno != ENXIO { break }
+        usleep(100_000)
+      }
+      if fd >= 0 {
+        let bytes = Array(((password.map { "+" + $0 }) ?? "-").utf8) + [10]
+        _ = bytes.withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
+        close(fd)
+      }
       password = nil
     }
   }
@@ -377,6 +398,10 @@ final class Installer: NSObject, NSApplicationDelegate, NSWindowDelegate {
   var appAlreadyOpen = false
   var finished = false
   var stoppedByUser = false
+  // The password sheet on screen, and what's waiting for its answer.
+  var passwordSheet: NSAlert?
+  var passwordReply: ((String?) -> Void)?
+  var passwordWasWrong = false
   // Quit once the script has stopped: after closing the window, or after Quit (which then
   // waits for the answer to applicationShouldTerminate).
   var quitWhenStopped = false
@@ -463,6 +488,10 @@ final class Installer: NSObject, NSApplicationDelegate, NSWindowDelegate {
   // MARK: Welcome
 
   func showWelcome() {
+    var notes: [NSView] = []
+    if !isAppleSilicon() && !["/usr/local/bin/brew", "/opt/homebrew/bin/brew"].contains(where: FileManager.default.isExecutableFile) {
+      notes.append(label("This Mac has an Intel chip, and Homebrew, which installs what \(appName) needs on a Mac, no longer installs on Intel Macs. Unless this Mac already has those tools, setup stops early. \(appName) works on Macs with Apple silicon and on Windows PCs.", color: .systemOrange))
+    }
     folderField.stringValue = folder.path
     folderField.lineBreakMode = .byTruncatingMiddle
     folderField.font = .systemFont(ofSize: 13, weight: .medium)
@@ -476,7 +505,7 @@ final class Installer: NSObject, NSApplicationDelegate, NSWindowDelegate {
       label("You'll need:\n•  a GitHub account that \(owner) has added to \(appName) (its code is private)\n•  this Mac's password, if Homebrew isn't installed yet"),
       label("\(appName) goes in this folder and runs from there, so leave the folder where it is:", color: .secondaryLabelColor),
       folderRow,
-    ], buttons: [
+    ] + notes, buttons: [
       button("Quit", NSApp, #selector(NSApplication.terminate(_:)), key: "\u{1b}"),
       button("Install", self, #selector(install), key: "\r"),
     ]))
@@ -628,6 +657,8 @@ final class Installer: NSObject, NSApplicationDelegate, NSWindowDelegate {
   func add(line: String) {
     let text = line.trimmingCharacters(in: .whitespaces)
     guard !text.isEmpty else { return }
+    // sudo says this before it asks again.
+    if text.contains("Sorry, try again") { passwordWasWrong = true }
     statusLabel.stringValue = text
     let atBottom = details.visibleRect.maxY >= details.bounds.maxY - 4
     details.textStorage?.append(NSAttributedString(string: line + "\n", attributes: [
@@ -701,20 +732,32 @@ final class Installer: NSObject, NSApplicationDelegate, NSWindowDelegate {
       return
     }
     let alert = NSAlert()
-    alert.messageText = "Type this Mac's password"
+    alert.messageText = passwordWasWrong ? "That password didn't work. Type it again." : "Type this Mac's password"
+    passwordWasWrong = false
     alert.informativeText = "Homebrew needs it to install the tools \(appName) uses. It's the password you log in to this Mac with."
     let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
     alert.accessoryView = field
     alert.addButton(withTitle: "OK")
     alert.addButton(withTitle: "Cancel")
     alert.window.initialFirstResponder = field
+    passwordSheet = alert
+    passwordReply = reply
     NSApp.requestUserAttention(.criticalRequest)
     window.deminiaturize(nil)
     NSApp.activate(ignoringOtherApps: true)
     alert.beginSheetModal(for: window) { response in
-      reply(response == .alertFirstButtonReturn ? field.stringValue : nil)
+      self.answerPassword(response == .alertFirstButtonReturn ? field.stringValue : nil)
       field.stringValue = ""
     }
+  }
+
+  // Each request gets one answer, from the sheet or from the script ending first.
+  func answerPassword(_ password: String?) {
+    if let sheet = passwordSheet, sheet.window.isVisible { window.endSheet(sheet.window) }
+    passwordSheet = nil
+    let reply = passwordReply
+    passwordReply = nil
+    reply?(password)
   }
 
   @objc func copyCode() {
@@ -751,6 +794,8 @@ final class Installer: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
   func showFinished(status: Int32) {
     engine = nil
+    // A password sheet nobody needs any more (the script was stopped while it was up).
+    answerPassword(nil)
     if terminatePending {
       NSApp.reply(toApplicationShouldTerminate: true)
       return
