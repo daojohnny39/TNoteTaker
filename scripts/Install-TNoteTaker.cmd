@@ -89,6 +89,9 @@ $script:NodeSums = $null
 $StateDir = Join-Path $env:LOCALAPPDATA 'TNoteTaker-setup'
 $Cache = Join-Path $StateDir 'downloads'
 $LastCloneFile = Join-Path $StateDir 'last-clone.txt'
+# Names the folder a clone is going into until it's finished, so a clone that was stopped
+# part-way can be told from someone's own copy that broke.
+$CloningFile = Join-Path $StateDir 'cloning.txt'
 # Scratch space for this run only.
 $Temp = Join-Path $env:TEMP ('TNoteTaker-setup-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 
@@ -972,17 +975,25 @@ function Get-Code([string]$clone) {
     # A clone made with --single-branch of another branch doesn't fetch main by itself.
     Invoke-Tool $script:Git @('fetch', '--quiet', 'origin', '+refs/heads/main:refs/remotes/origin/main') 'git fetch' $clone
     # A clone that was stopped part-way (Stop in the wizard, or a closed window) has no
-    # commit checked out yet, or only some of its files and no index. Finish it from main.
+    # commit checked out yet, or only some of its files and no index. Finish it from main,
+    # but only one this setup was cloning: anyone else's copy may hold their own work.
     $gitDir = Join-Path $clone '.git'
     if (-not (Test-GitRef $clone 'HEAD') -or -not (Test-Path -LiteralPath (Join-Path $gitDir 'index'))) {
+      $cloning = if ([IO.File]::Exists($CloningFile)) { ([IO.File]::ReadAllText($CloningFile)).Trim() } else { '' }
+      if (-not $cloning -or -not (Test-SamePath $cloning $clone)) {
+        throw "git can't tell which files the copy at $clone has (no commit is checked out, or its index is missing). Setup didn't leave it like that, so it won't touch it: it may hold work of your own. Fix it with git, or move it somewhere else and run setup again."
+      }
       Info 'This copy was stopped part-way through its download. Finishing it...'
       # Left by the git that was stopped. Nothing else works in a copy without an index.
       Remove-Item -LiteralPath (Join-Path $gitDir 'index.lock') -Force -ErrorAction SilentlyContinue
       Invoke-Tool $script:Git @('checkout', '--force', '-B', 'main', 'origin/main') 'git checkout' $clone
     }
   } else {
+    New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
+    [IO.File]::WriteAllText($CloningFile, $clone, (New-Object Text.UTF8Encoding $true))
     Invoke-Tool $script:Git @('clone', '--branch', 'main', "https://github.com/$Repo.git", $clone) 'git clone'
   }
+  Remove-Item -LiteralPath $CloningFile -Force -ErrorAction SilentlyContinue
 }
 
 function Test-GitRef([string]$clone, [string]$ref) {

@@ -617,6 +617,7 @@ final class Installer: NSObject, NSApplicationDelegate, NSWindowDelegate {
     appPath = nil
     appAlreadyOpen = false
     finished = false
+    passwordWasWrong = false
     stoppedByUser = false
     details.string = ""
     stepLabel.stringValue = "Getting ready…"
@@ -734,7 +735,9 @@ final class Installer: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let alert = NSAlert()
     alert.messageText = passwordWasWrong ? "That password didn't work. Type it again." : "Type this Mac's password"
     passwordWasWrong = false
-    alert.informativeText = "Homebrew needs it to install the tools \(appName) uses. It's the password you log in to this Mac with."
+    // Homebrew hides sudo's "Sorry, try again", so a wrong password usually just brings
+    // this back.
+    alert.informativeText = "Homebrew needs it to install the tools \(appName) uses. It's the password you log in to this Mac with. If this comes right back, the password wasn't right."
     let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
     alert.accessoryView = field
     alert.addButton(withTitle: "OK")
@@ -746,17 +749,21 @@ final class Installer: NSObject, NSApplicationDelegate, NSWindowDelegate {
     window.deminiaturize(nil)
     NSApp.activate(ignoringOtherApps: true)
     alert.beginSheetModal(for: window) { response in
-      self.answerPassword(response == .alertFirstButtonReturn ? field.stringValue : nil)
+      // Already answered: the script ended while it was up.
+      if self.passwordSheet === alert {
+        self.answerPassword(response == .alertFirstButtonReturn ? field.stringValue : nil)
+      }
       field.stringValue = ""
     }
   }
 
   // Each request gets one answer, from the sheet or from the script ending first.
   func answerPassword(_ password: String?) {
-    if let sheet = passwordSheet, sheet.window.isVisible { window.endSheet(sheet.window) }
-    passwordSheet = nil
+    let sheet = passwordSheet
     let reply = passwordReply
+    passwordSheet = nil
     passwordReply = nil
+    if let sheet, sheet.window.sheetParent != nil { window.endSheet(sheet.window) }
     reply?(password)
   }
 

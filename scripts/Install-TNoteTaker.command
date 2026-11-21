@@ -60,6 +60,9 @@ MIN_MACOS=13
 # Kept between runs: the folder the last run used.
 STATE_DIR="$HOME/Library/Application Support/TNoteTaker-setup"
 LAST_CLONE_FILE="$STATE_DIR/last-clone.txt"
+# Names the folder a clone is going into until it's finished, so a clone that was stopped
+# part-way can be told from someone's own copy that broke.
+CLONING_FILE="$STATE_DIR/cloning.txt"
 # A symlink whose target is the PID of the run that holds it.
 LOCK="$STATE_DIR/install.lock"
 # This file as it was when it started (if it's a plain file). Updating the clone it sits
@@ -487,7 +490,9 @@ setup_tools() {
   BREW=$(find_brew)
   [ -n "$BREW" ] && use_brew "$BREW"
   local need=''
-  have_clt || need='yes'
+  # Homebrew's installer brings Apple's command line tools along. On Intel Macs, where
+  # Homebrew no longer installs, they're installed on their own below.
+  have_clt || ! apple_silicon || need='yes'
   find_node >/dev/null || need='yes'
   find_whisper_server >/dev/null || need='yes'
 
@@ -682,8 +687,11 @@ get_code() {
     "$GIT" -C "$CLONE" fetch --quiet origin '+refs/heads/main:refs/remotes/origin/main' ||
       die 'git fetch failed. The messages above say why.'
     # A clone that was stopped part-way has no commit checked out yet, or only some of its
-    # files and no index. Finish it from main.
+    # files and no index. Finish it from main, but only one this setup was cloning: anyone
+    # else's copy may hold their own work.
     if ! "$GIT" -C "$CLONE" rev-parse --verify --quiet HEAD >/dev/null || [ ! -f "$CLONE/.git/index" ]; then
+      [ "$(cat "$CLONING_FILE" 2>/dev/null)" = "$CLONE" ] ||
+        die "git can't tell which files the copy at $CLONE has (no commit is checked out, or its index is missing). Setup didn't leave it like that, so it won't touch it: it may hold work of your own. Fix it with git, or move it somewhere else and run this again."
       info 'This copy was stopped part-way through its download. Finishing it...'
       # Left by the git that was stopped. Nothing else works in a copy without an index.
       rm -f "$CLONE/.git/index.lock"
@@ -693,8 +701,10 @@ get_code() {
     mkdir -p "$(dirname "$CLONE")" || die "Couldn't create $(dirname "$CLONE")."
     # git clone wants an empty folder; Finder may have left a .DS_Store in it.
     rm -f "$CLONE/.DS_Store"
+    mkdir -p "$STATE_DIR" && printf '%s' "$CLONE" >"$CLONING_FILE"
     "$GIT" clone --branch main "$REPO_URL" "$CLONE" || die 'git clone failed. The messages above say why.'
   fi
+  rm -f "$CLONING_FILE"
 }
 
 # The copy follows main, the latest version: the app updates from whichever branch its
