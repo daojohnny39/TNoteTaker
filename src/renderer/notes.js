@@ -2669,7 +2669,7 @@
         });
       }
       note.editEls = { title: titleEl, body };
-      this.editHistory = { undo: [], redo: [], kind: null, at: 0, pending: null, composing: false, composeFrom: 0, composeRedo: [] };
+      this.editHistory = { undo: [], redo: [], kind: null, at: 0, pending: null, composing: false, compose: null };
       this.showPop('edit');
       // The cursor goes where the pointer was, in the title or the text.
       const into = point && [titleEl, body].find((el) => el.contains(point.offsetNode));
@@ -2747,12 +2747,15 @@
       history.kind = kind;
       history.at = now;
       history.redo = [];
+      let dropped = null;
       if (!joining) {
         history.undo.push(snapshot);
-        if (history.undo.length > 200) history.undo.shift();
+        if (history.undo.length > 200) dropped = history.undo.shift();
       }
       // The Undo and Redo arrows.
       if (!joining || hadRedo) this.changed();
+      // The step it made (and the oldest one that made room for it), if any.
+      return joining ? null : { snapshot, dropped };
     }
 
     // A change made here (a format button, Cmd+B, a paste): one step, if it
@@ -2788,9 +2791,10 @@
     afterEdit(e) {
       const history = this.editHistory;
       if (!history?.pending || !e.isTrusted) return;
-      const { kind, snapshot } = history.pending;
+      const { kind, snapshot, compose } = history.pending;
       history.pending = null;
-      this.recordEdit(kind, snapshot);
+      const step = this.recordEdit(kind, snapshot);
+      if (compose && history.compose) history.compose.step = step;
     }
 
     // Typing through an input method (pinyin, kana…): one step for the word,
@@ -2800,18 +2804,26 @@
       if (!history) return;
       history.composing = on;
       if (on) {
-        history.pending = { kind: 'type', snapshot: this.editSnapshot() };
-        history.composeFrom = history.undo.length;
-        history.composeRedo = history.redo;
+        const snapshot = this.editSnapshot();
+        history.pending = { kind: 'type', snapshot, compose: true };
+        // How things stood, in case it's called off.
+        history.compose = { text: snapshot?.text, redo: history.redo, step: null };
       } else {
+        const compose = history.compose;
+        history.compose = null;
         history.at = Date.now();
-        // Called off (Esc, or focus moved away): its step changed nothing, so
-        // it goes, Redo has what it had, and the next typing starts afresh.
-        const last = history.undo.at(-1);
-        if (history.undo.length > history.composeFrom && this.editing?.editEls && last.text === editText(this.editing.editEls)) {
-          history.undo.pop();
-          history.redo = history.composeRedo || [];
+        if (compose && this.editing?.editEls && compose.text === editText(this.editing.editEls)) {
+          // Called off (Esc, or focus moved away), so nothing changed: its step
+          // goes (and the oldest one it pushed out comes back), Redo has what
+          // it had, and the next typing is a step of its own.
+          const step = compose.step;
+          if (step && history.undo.at(-1) === step.snapshot) {
+            history.undo.pop();
+            if (step.dropped) history.undo.unshift(step.dropped);
+          }
+          history.redo = compose.redo;
           history.kind = null;
+          history.pending = null;
         }
       }
       this.changed(); // the arrows are off while a word is being composed
