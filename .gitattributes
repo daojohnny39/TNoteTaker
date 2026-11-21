@@ -3,3 +3,6 @@
 
 # Fonts are binary.
 *.ttf binary
+
+# The Mac installer is a bash script, which fails on CRLF line endings.
+*.command text eol=lf

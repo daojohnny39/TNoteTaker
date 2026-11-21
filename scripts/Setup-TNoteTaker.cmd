@@ -3,17 +3,26 @@
 rem Double-click this file. These lines start the PowerShell script below them.
 setlocal
 set "TNT_SETUP_SCRIPT=%~f0"
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "& ([ScriptBlock]::Create([IO.File]::ReadAllText($env:TNT_SETUP_SCRIPT)))"
-exit /b %ERRORLEVEL%
+rem The exit is on the same line because cmd reads the next line from the file only after
+rem PowerShell returns, and by then an update may have rewritten this file.
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "& ([ScriptBlock]::Create([IO.File]::ReadAllText($env:TNT_SETUP_SCRIPT)))" & exit /b
 #>
 
-# TNoteTaker setup for a new contributor on Windows.
+# TNoteTaker setup for Windows. One script, two files:
+#   Install-TNoteTaker.cmd  installs the latest version (GitHub's main branch) for someone
+#                           who uses the app. The app then follows main.
+#   Setup-TNoteTaker.cmd    sets up a contributor: the same, plus their own branch to work on.
+# Edit Setup-TNoteTaker.cmd, then run `node scripts/make-installers.mjs`, which writes
+# Install-TNoteTaker.cmd from it with $Role set to 'user'. `npm test` checks they match.
 #
-# Double-click this file. It:
+# Double-click the file. It:
 #   1. asks where to put the code, or offers a copy an earlier run set up
 #   2. finds or installs the Microsoft Visual C++ runtime, Git and Node.js
 #   3. signs in to GitHub and accepts the invite to the repo
-#   4. clones the repo, then creates and pushes your own branch (<github-name>-changes)
+#   4. clones the repo. Install: puts the copy on main and brings it up to date, then
+#      carries on with that version's own Install-TNoteTaker.cmd if it differs from
+#      this file, so an old copy of the installer still installs what main needs.
+#      Setup: creates and pushes your own branch (<github-name>-changes)
 #   5. installs the app: npm packages, Electron, whisper.cpp and the speech model
 #   6. adds TNoteTaker to the Start menu and the desktop, and opens it
 #
@@ -26,9 +35,25 @@ exit /b %ERRORLEVEL%
 # Run it again any time; it picks up where it stopped. New installs of Git and Node.js
 # are for your account only, so no admin rights are needed. Windows asks for permission
 # only to install the Visual C++ runtime, or to upgrade an old all-users Node.js.
+#
+# For a test or a scripted install, set TNT_SETUP_FOLDER to the folder for the code and
+# TNT_SETUP_UNATTENDED=1. It then shows no dialogs, never waits for a key or a GitHub
+# sign-in, stops where it would have asked a question, doesn't remember the folder for
+# next time, and doesn't open the app. TNT_SETUP_SHORTCUT_DIR puts the shortcut in that
+# folder instead of the Start menu and desktop. TNT_SETUP_NO_HANDOFF=1 runs this file to
+# the end instead of main's installer (for testing changes to it).
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+
+# 'contributor' in Setup-TNoteTaker.cmd, 'user' in Install-TNoteTaker.cmd (see the top).
+$Role = 'contributor'
+$Contributor = $Role -eq 'contributor'
+$Unattended = $env:TNT_SETUP_UNATTENDED -eq '1'
+# This file as it was when it started. Updating the clone it sits in can replace it on
+# disk, so the check for a newer installer compares with this copy.
+$OwnText = $null
+if ($env:TNT_SETUP_SCRIPT -and [IO.File]::Exists($env:TNT_SETUP_SCRIPT)) { $OwnText = [IO.File]::ReadAllText($env:TNT_SETUP_SCRIPT) -replace "`r`n", "`n" }
 
 $Repo = 'daojohnny39/TNoteTaker'
 $Owner = 'Johnny'
@@ -40,7 +65,7 @@ $MinVcRuntime = [version]'14.51'
 # Windows 10 1803, the first with curl.exe and tar.exe, which setup and scripts/setup.mjs use.
 $MinWindowsBuild = 17134
 
-$StepCount = 9
+$StepCount = if ($Contributor) { 9 } else { 8 }
 $script:StepNumber = 0
 $script:Warnings = @()
 $script:OtherClones = @()
@@ -74,13 +99,23 @@ function Step([string]$title) {
 
 function Info([string]$text) { Write-Host "  $text" }
 
+# For steps that need someone to click Yes on a Windows (UAC) prompt.
+function Assert-CanAsk([string]$what) {
+  if ($Unattended) { throw "$what needs someone to click Yes on a Windows prompt, so it can't run unattended." }
+}
+
 function Warn([string]$text) {
   Write-Host "  $text" -ForegroundColor Yellow
   $script:Warnings += $text
 }
 
-# A message box that opens on top of the console instead of behind it.
-function Show-Message([string]$text, [string]$buttons = 'OK', [string]$icon = 'Information') {
+# A message box that opens on top of the console instead of behind it. Unattended, it
+# answers $unattendedAnswer instead, or stops setup if there's no safe answer.
+function Show-Message([string]$text, [string]$buttons = 'OK', [string]$icon = 'Information', [string]$unattendedAnswer) {
+  if ($Unattended) {
+    if ($unattendedAnswer) { return $unattendedAnswer }
+    throw "Setup needs an answer, but it's running unattended: $($text -replace '\s*\n+\s*', ' ')"
+  }
   $owner = New-Object System.Windows.Forms.Form -Property @{ TopMost = $true; ShowInTaskbar = $false }
   try { return [System.Windows.Forms.MessageBox]::Show($owner, $text, "$AppName setup", $buttons, $icon) }
   finally { $owner.Dispose() }
@@ -356,8 +391,24 @@ function Get-FreeGB([string]$path) {
   catch { return $null }
 }
 
+function Test-UsableFolder([string]$clone) {
+  return -not ((Test-Path -LiteralPath $clone) -and -not (Test-OurClone $clone) -and (Get-ChildItem -LiteralPath $clone -Force | Select-Object -First 1))
+}
+
 function Select-CloneFolder {
   $existing = @(Find-ExistingClones)
+  # The folder for the code itself (not the one to put it in), for scripted installs.
+  if ($env:TNT_SETUP_FOLDER) {
+    $clone = [IO.Path]::GetFullPath($env:TNT_SETUP_FOLDER)
+    if (-not (Test-UsableFolder $clone)) { throw "$clone (TNT_SETUP_FOLDER) already exists and isn't a copy of $AppName." }
+    if (Test-OneDrive $clone) { Warn "$clone is in OneDrive, which would upload about 1-2 GB and can break git." }
+    $free = Get-FreeGB $clone
+    if ($null -ne $free -and $free -lt 3) { Warn "Only $free GB is free on that drive. Setup needs about 3 GB." }
+    $script:OtherClones = @($existing | Where-Object { -not (Test-SamePath $_ $clone) })
+    return $clone
+  }
+  if ($Unattended) { throw 'Set TNT_SETUP_FOLDER to the folder for the code when TNT_SETUP_UNATTENDED is on.' }
+
   $start = $env:USERPROFILE
   if ($existing.Count) {
     $answer = Show-Message ("Found a copy of $AppName from before:`n$($existing[0])`n`n" +
@@ -377,7 +428,7 @@ function Select-CloneFolder {
     # Picking the TNoteTaker folder itself works too.
     $clone = if (Test-OurClone $picked) { $picked } else { Join-Path $picked $AppName }
 
-    if ((Test-Path -LiteralPath $clone) -and -not (Test-OurClone $clone) -and (Get-ChildItem -LiteralPath $clone -Force | Select-Object -First 1)) {
+    if (-not (Test-UsableFolder $clone)) {
       Show-Message "$clone already exists and isn't a copy of $AppName. Pick a different folder." 'OK' 'Warning' | Out-Null
       continue
     }
@@ -426,6 +477,7 @@ function Install-VcRuntimeIfNeeded {
     return
   }
   if ($have) { Info "Version $have is installed, but whisper.cpp needs $MinVcRuntime or later." }
+  Assert-CanAsk 'Installing the Visual C++ runtime'
   $exe = Get-Download 'https://aka.ms/vc14/vc_redist.x64.exe' 'vc_redist.x64.exe' 'Visual C++ runtime' '' 'Microsoft Corporation'
   Info 'Windows will ask whether to allow the Visual C++ installer. Click Yes.'
   try {
@@ -622,6 +674,7 @@ function Update-Node([string]$manager, [string]$node) {
       Invoke-Tool (Find-Volta) @('install', "node@$version") 'volta install'
     }
     'nvm-windows' {
+      Assert-CanAsk 'Switching Node.js versions with nvm-windows'
       $nvm = Join-Dir (Get-SavedEnv 'NVM_HOME') 'nvm.exe'
       Invoke-Tool $nvm @('install', $version) 'nvm install'
       # nvm-windows may ask Windows for permission to switch versions.
@@ -632,6 +685,7 @@ function Update-Node([string]$manager, [string]$node) {
     }
     default {
       # Installing a newer Node.js MSI upgrades the old one in place.
+      Assert-CanAsk 'Upgrading the Node.js installed for all users'
       $msi = Get-NodeFile "node-$((Get-NodeRelease).version)-x64.msi"
       Info 'Windows will ask whether to allow the Node.js installer. Click Yes.'
       try {
@@ -762,8 +816,8 @@ function Get-HttpStatus($errorRecord) {
   return 0
 }
 
-# Signs in to GitHub and makes sure that account can push to the repo.
-# Returns the GitHub user.
+# Signs in to GitHub and makes sure that account can read the repo (and push to it,
+# for a contributor). Returns the GitHub user.
 function Connect-GitHub {
   Info 'Sign in to GitHub in the window or browser tab that opens. Create a free account there if you need one.'
   Info 'If nothing appears, look for a GitHub window on the taskbar. If you already signed in on this PC, nothing appears.'
@@ -792,14 +846,14 @@ function Connect-GitHub {
   }
 }
 
-# Waits until $login can push to the repo, accepting the invite to it on the way.
-# Returns $false if they'd rather sign in with a different account.
+# Waits until $login can push to the repo (or read it, for the installer), accepting the
+# invite to it on the way. Returns $false if they'd rather sign in with a different account.
 function Wait-RepoAccess([string]$token, [string]$login) {
   while ($true) {
     $repoInfo = $null
     try { $repoInfo = Invoke-GitHub 'GET' "/repos/$Repo" $token }
     catch { if ((Get-HttpStatus $_) -ne 404) { throw } }
-    if ($repoInfo -and $repoInfo.permissions.push) {
+    if ($repoInfo -and ($repoInfo.permissions.push -or -not $Contributor)) {
       Info "$login has access to $Repo."
       return $true
     }
@@ -855,20 +909,26 @@ function Set-GitIdentity($user) {
 
 # An existing clone must push to the repo too, and fetch without a prompt, since the
 # app checks for updates in the background.
+# True if $clone is a copy that fetches over SSH, and that works without a prompt.
+function Test-SshOrigin([string]$clone) {
+  if (-not (Test-OurClone $clone) -or (Get-OriginUrl $clone) -match '^https://') { return $false }
+  $saved = $env:GIT_SSH_COMMAND
+  # The ssh git would use (an ssh with your agent, say), told never to ask anything.
+  $ssh = if ($saved) { $saved } else { Get-ToolOutput $script:Git @('-C', $clone, 'config', 'core.sshCommand') }
+  if (-not $ssh) { $ssh = 'ssh' }
+  $env:GIT_SSH_COMMAND = "$ssh -o BatchMode=yes -o ConnectTimeout=10"
+  try { return [bool](Get-ToolOutput $script:Git @('-C', $clone, 'ls-remote', '--heads', 'origin')) }
+  finally { $env:GIT_SSH_COMMAND = $saved }
+}
+
 function Confirm-Origin([string]$clone) {
   $push = Get-ToolOutput $script:Git @('-C', $clone, 'remote', 'get-url', '--push', 'origin')
   if (-not (Test-RepoUrl "$push")) {
     throw "The copy at $clone pushes to $push instead of $Repo. Pick a different folder, or fix it with: git remote set-url --push origin https://github.com/$Repo.git"
   }
-  if ((Get-OriginUrl $clone) -notmatch '^https://') {
-    $saved = $env:GIT_SSH_COMMAND
-    $env:GIT_SSH_COMMAND = 'ssh -o BatchMode=yes'
-    try { $reachable = Get-ToolOutput $script:Git @('-C', $clone, 'ls-remote', '--heads', 'origin') }
-    finally { $env:GIT_SSH_COMMAND = $saved }
-    if (-not $reachable) {
-      Invoke-Tool $script:Git @('remote', 'set-url', 'origin', "https://github.com/$Repo.git") 'git remote set-url' $clone
-      Info 'Switched this copy from SSH to HTTPS, so it uses your GitHub sign-in.'
-    }
+  if ((Get-OriginUrl $clone) -notmatch '^https://' -and -not (Test-SshOrigin $clone)) {
+    Invoke-Tool $script:Git @('remote', 'set-url', 'origin', "https://github.com/$Repo.git") 'git remote set-url' $clone
+    Info 'Switched this copy from SSH to HTTPS, so it uses your GitHub sign-in.'
   }
 }
 
@@ -877,8 +937,10 @@ function Get-Code([string]$clone) {
     Confirm-Origin $clone
     Info 'Already cloned. Getting the latest from GitHub...'
     Invoke-Tool $script:Git @('fetch', '--prune', 'origin') 'git fetch' $clone
+    # A clone made with --single-branch of another branch doesn't fetch main by itself.
+    Invoke-Tool $script:Git @('fetch', '--quiet', 'origin', '+refs/heads/main:refs/remotes/origin/main') 'git fetch' $clone
   } else {
-    Invoke-Tool $script:Git @('clone', "https://github.com/$Repo.git", $clone) 'git clone'
+    Invoke-Tool $script:Git @('clone', '--branch', 'main', "https://github.com/$Repo.git", $clone) 'git clone'
   }
 }
 
@@ -888,6 +950,89 @@ function Test-GitRef([string]$clone, [string]$ref) {
 
 function Test-Uncommitted([string]$clone) {
   return [bool](Get-ToolOutput $script:Git @('-C', $clone, 'status', '--porcelain', '--untracked-files=no'))
+}
+
+# How many commits the checked-out branch is behind and ahead of GitHub's $branch.
+function Get-BehindAhead([string]$clone, [string]$branch) {
+  $counts = "$(Get-ToolOutput $script:Git @('-C', $clone, 'rev-list', '--left-right', '--count', "origin/$branch...HEAD"))" -split '\s+'
+  if ($counts.Count -lt 2) { throw "Couldn't compare $branch with GitHub's copy." }
+  return [int]$counts[0], [int]$counts[1]
+}
+
+# The installer's copy follows main, the latest version: the app updates from whichever
+# branch its clone has checked out. Puts the copy on main (asking first if it follows
+# another branch) and brings it up to date. Returns the branch it ends up on.
+function Set-LatestVersion([string]$clone) {
+  $git = $script:Git
+  $current = Get-ToolOutput $git @('-C', $clone, 'branch', '--show-current')
+  if ($current -ne 'main') {
+    $where = if ($current) { "the $current branch" } else { 'a detached commit' }
+    if (Test-Uncommitted $clone) {
+      Warn "The copy at $clone is on $where and has uncommitted changes, so it stays there. Commit or stash them, then run this again to switch it to main."
+      return $current
+    }
+    Info "The copy at $clone follows $where, not main (the latest version)."
+    $answer = Show-Message ("The copy at $clone follows $where, not main (the latest version).`n`n" +
+      "Switch it to main? Commits on $where stay in the copy.`n`nNo: keep it on $where.") 'YesNo' 'Question' 'No'
+    if ($answer -ne 'Yes') {
+      Info "Kept it on $where."
+      return $current
+    }
+    # Never overwrite the model or whisper builds (ignored files only on this PC).
+    if (Test-GitRef $clone 'refs/heads/main') {
+      Invoke-Tool $git @('checkout', '--no-overwrite-ignore', 'main') 'git checkout' $clone
+    } else {
+      Invoke-Tool $git @('checkout', '--no-overwrite-ignore', '--no-track', '-b', 'main', 'origin/main') 'git checkout' $clone
+    }
+    if ((Get-ToolOutput $git @('-C', $clone, 'branch', '--show-current')) -ne 'main') { throw "Couldn't check out main." }
+    Info 'Switched it to main.'
+  }
+
+  # Track main explicitly, like the app's updater: git refuses to for a clone that only
+  # fetches another branch (git clone --single-branch).
+  Invoke-Tool $git @('config', 'branch.main.remote', 'origin') 'git config' $clone
+  Invoke-Tool $git @('config', 'branch.main.merge', 'refs/heads/main') 'git config' $clone
+  $behind, $ahead = Get-BehindAhead $clone 'main'
+  if ($ahead) {
+    Warn "This copy's main has $ahead commit(s) that aren't on GitHub, so the app can't update it. Ask $Owner what to do with them."
+  } elseif ($behind -and (Test-Uncommitted $clone)) {
+    Warn "GitHub has $behind newer commit(s), but this copy has uncommitted changes, so it stays on the version it has. Undo the changes (git checkout -- .), then run this again."
+  } elseif ($behind) {
+    Invoke-Tool $git @('merge', '--ff-only', '--no-overwrite-ignore', '--quiet', 'origin/main') 'git merge' $clone
+    Info "Updated it to the latest version ($behind new commit(s))."
+  } else {
+    Info 'It has the latest version.'
+  }
+  return 'main'
+}
+
+# The code just fetched has its own copy of this installer, which knows what that code
+# needs (a newer Node.js, say). Returns its path if it differs from the running file, so
+# setup can carry on with it instead. TNT_SETUP_NO_HANDOFF=1 keeps the running file.
+function Find-NewerInstaller([string]$clone, [string]$branch) {
+  if ($Contributor -or $branch -ne 'main' -or $env:TNT_SETUP_NO_HANDOFF -eq '1' -or -not $OwnText) { return $null }
+  $installer = Join-Path $clone 'scripts\Install-TNoteTaker.cmd'
+  if (-not [IO.File]::Exists($installer)) { return $null }
+  # Only a copy that really is at GitHub's main: one that couldn't be updated may have an
+  # older installer than this file.
+  if ((Get-ToolOutput $script:Git @('-C', $clone, 'rev-parse', 'HEAD')) -ne (Get-ToolOutput $script:Git @('-C', $clone, 'rev-parse', 'origin/main'))) { return $null }
+  if (([IO.File]::ReadAllText($installer) -replace "`r`n", "`n") -eq $OwnText) { return $null }
+  return $installer
+}
+
+# Runs that installer in this window on the same folder, the way the .cmd starts this
+# one, and returns its exit code. It shows its own result and "Press Enter".
+function Invoke-NewerInstaller([string]$installer, [string]$clone) {
+  $env:TNT_SETUP_SCRIPT = $installer
+  $env:TNT_SETUP_FOLDER = $clone
+  $env:TNT_SETUP_NO_HANDOFF = '1'
+  $info = New-Object System.Diagnostics.ProcessStartInfo
+  $info.FileName = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+  $info.Arguments = '-NoProfile -ExecutionPolicy Bypass -Command "& ([ScriptBlock]::Create([IO.File]::ReadAllText($env:TNT_SETUP_SCRIPT)))"'
+  $info.UseShellExecute = $false
+  $process = [System.Diagnostics.Process]::Start($info)
+  $process.WaitForExit()
+  return $process.ExitCode
 }
 
 # Checks out <login>-changes (new ones start from main) and puts it on GitHub.
@@ -927,9 +1072,7 @@ function Set-Branch([string]$clone, [string]$login) {
   }
 
   Invoke-Tool $git @('branch', "--set-upstream-to=origin/$branch") 'git branch' $clone
-  $counts = "$(Get-ToolOutput $git @('-C', $clone, 'rev-list', '--left-right', '--count', "origin/$branch...HEAD"))" -split '\s+'
-  $behind = [int]$counts[0]
-  $ahead = [int]$counts[1]
+  $behind, $ahead = Get-BehindAhead $clone $branch
   if ($behind -and $ahead) {
     Warn "Your $branch and the one on GitHub have both changed. Run git pull, then git push, to bring them together. Until then the app can't update."
   } elseif ($ahead) {
@@ -951,6 +1094,13 @@ function Set-Branch([string]$clone, [string]$login) {
 # whisper.cpp build, copy it instead of downloading it again. npm run setup skips
 # whatever is already there.
 function Copy-EarlierDownloads([string]$clone) {
+  # Copies and downloads cut short by an earlier run; nothing picks them up again.
+  foreach ($folder in 'models', 'bin') {
+    $dir = Join-Path $clone $folder
+    if (Test-Path -LiteralPath $dir) {
+      Get-ChildItem -LiteralPath $dir -Filter '*.part' -Force | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
   foreach ($other in $script:OtherClones) {
     foreach ($folder in 'models', 'bin') {
       $from = Join-Path $other $folder
@@ -962,7 +1112,17 @@ function Copy-EarlierDownloads([string]$clone) {
         if (Test-Path -LiteralPath $to) { continue }
         Info "Copying $folder\$($item.Name) from $other instead of downloading it again..."
         New-Item -ItemType Directory -Force -Path (Join-Path $clone $folder) | Out-Null
-        Copy-Item -LiteralPath $item.FullName -Destination $to -Recurse
+        # Copy under another name first: npm run setup skips files that exist, so a copy
+        # cut short must not end up with the real name.
+        $part = "$to.part"
+        try {
+          if (Test-Path -LiteralPath $part) { Remove-Item -LiteralPath $part -Recurse -Force }
+          Copy-Item -LiteralPath $item.FullName -Destination $part -Recurse
+          Move-Item -LiteralPath $part -Destination $to
+        } catch {
+          Remove-Item -LiteralPath $part -Recurse -Force -ErrorAction SilentlyContinue
+          Warn "Couldn't copy $folder\$($item.Name) from $other ($($_.Exception.Message)), so npm run setup downloads it instead."
+        }
       }
     }
   }
@@ -987,7 +1147,14 @@ function Add-Shortcuts([string]$clone) {
   $electron = Join-Path $clone 'node_modules\electron\dist\electron.exe'
   if (-not (Test-Path -LiteralPath $electron)) { throw "Electron is missing at $electron." }
   $shell = New-Object -ComObject WScript.Shell
-  foreach ($folder in @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'))) {
+  # TNT_SETUP_SHORTCUT_DIR puts the one shortcut there instead, so a test run leaves the
+  # real ones alone.
+  $folders = @([Environment]::GetFolderPath('Programs'), [Environment]::GetFolderPath('Desktop'))
+  if ($env:TNT_SETUP_SHORTCUT_DIR) {
+    $folders = @($env:TNT_SETUP_SHORTCUT_DIR)
+    New-Item -ItemType Directory -Force -Path $env:TNT_SETUP_SHORTCUT_DIR | Out-Null
+  }
+  foreach ($folder in $folders) {
     $link = $shell.CreateShortcut((Join-Path $folder "$AppName.lnk"))
     $link.TargetPath = $electron
     $link.Arguments = "`"$clone`""
@@ -995,7 +1162,8 @@ function Add-Shortcuts([string]$clone) {
     $link.Description = 'Live lecture notes'
     $link.Save()
   }
-  Info 'Added TNoteTaker to the Start menu and the desktop.'
+  if ($env:TNT_SETUP_SHORTCUT_DIR) { Info "Added a $AppName shortcut to $($env:TNT_SETUP_SHORTCUT_DIR)." }
+  else { Info 'Added TNoteTaker to the Start menu and the desktop.' }
   return $electron
 }
 
@@ -1032,15 +1200,49 @@ function Assert-NotElevated {
 
 function Write-Banner {
   Write-Host ''
-  Write-Host "  $AppName setup" -ForegroundColor Green
-  Write-Host ''
-  Write-Host '  This gets your PC ready to run and work on TNoteTaker. It uses what is already'
+  if ($Contributor) {
+    Write-Host "  $AppName setup" -ForegroundColor Green
+    Write-Host ''
+    Write-Host '  This gets your PC ready to run and work on TNoteTaker. It uses what is already'
+  } else {
+    Write-Host "  $AppName installer" -ForegroundColor Green
+    Write-Host ''
+    Write-Host '  This installs the latest version of TNoteTaker. It uses what is already'
+  }
   Write-Host '  installed and downloads the rest (up to 1-2 GB), which can take 10-30 minutes.'
   Write-Host '  You will be asked to:'
-  Write-Host '    - pick a folder for the code'
-  Write-Host '    - sign in to GitHub'
+  Write-Host "    - pick a folder for $AppName"
+  Write-Host "    - sign in to GitHub ($AppName's code is private: $Owner adds you first)"
   Write-Host '    - maybe click Yes on a Windows prompt'
   Write-Host '  Everything else runs on its own.'
+}
+
+function Write-Warnings {
+  if ($script:Warnings.Count) {
+    Write-Host ''
+    Write-Host '  Check these:' -ForegroundColor Yellow
+    foreach ($warning in $script:Warnings) { Write-Host "    - $warning" -ForegroundColor Yellow }
+  }
+}
+
+function Write-InstallSummary([string]$clone, [string]$branch) {
+  Write-Host ''
+  Write-Host 'All set.' -ForegroundColor Green
+  Write-Host ''
+  Write-Host "  $AppName runs from $clone. Don't move or delete that folder."
+  if ($branch -eq 'main') {
+    Write-Host '  It follows main, the latest version.'
+  } elseif ($branch) {
+    Write-Host "  It follows the $branch branch, not main."
+  }
+  Write-Host "  Open $AppName from the Start menu or the desktop."
+  Write-Host ''
+  Write-Host '  It keeps itself up to date: when "Update available" shows in the top-right corner,'
+  Write-Host '  click it, then confirm.'
+  Write-Host ''
+  Write-Host '  If the microphone does nothing, turn on Settings > Privacy & security > Microphone >'
+  Write-Host '  "Let desktop apps access your microphone".'
+  Write-Warnings
 }
 
 function Write-Summary([string]$clone, [string]$branch) {
@@ -1062,25 +1264,28 @@ function Write-Summary([string]$clone, [string]$branch) {
   Write-Host ''
   Write-Host '  If the microphone does nothing, turn on Settings > Privacy & security > Microphone >'
   Write-Host '  "Let desktop apps access your microphone".'
-  if ($script:Warnings.Count) {
-    Write-Host ''
-    Write-Host '  Check these:' -ForegroundColor Yellow
-    foreach ($warning in $script:Warnings) { Write-Host "    - $warning" -ForegroundColor Yellow }
-  }
+  Write-Warnings
 }
 
 function Main {
   Assert-SupportedWindows
   Assert-NotElevated
-  Disable-QuickEdit
-  $Host.UI.RawUI.WindowTitle = "$AppName setup"
+  if ($Unattended) {
+    # Fail instead of waiting for a GitHub sign-in window nobody will see.
+    $env:GCM_INTERACTIVE = 'never'
+    $env:GIT_TERMINAL_PROMPT = '0'
+  } else {
+    Disable-QuickEdit
+    $Host.UI.RawUI.WindowTitle = "$AppName setup"
+  }
   Update-SessionPath
   Write-Banner
 
-  Step 'Pick a folder for the code'
+  Step "Pick a folder for $AppName"
   $clone = Select-CloneFolder
-  Save-LastClone $clone
-  Info "The code goes in $clone"
+  # A scripted or test run isn't the copy to offer next time.
+  if (-not $Unattended) { Save-LastClone $clone }
+  Info "$AppName goes in $clone"
 
   Step 'Microsoft Visual C++ runtime (whisper.cpp needs it)'
   Install-VcRuntimeIfNeeded
@@ -1092,29 +1297,48 @@ function Main {
   Install-NodeIfNeeded
 
   Step 'GitHub'
-  $user = Connect-GitHub
-  Set-GitIdentity $user
+  if (-not $Contributor -and (Test-SshOrigin $clone)) {
+    Info "The copy at $clone already gets $AppName from GitHub over SSH."
+  } else {
+    $user = Connect-GitHub
+    if ($Contributor) { Set-GitIdentity $user }
+  }
 
-  Step 'Get the code'
-  Get-Code $clone
-
-  Step 'Your branch'
-  $branch = Set-Branch $clone $user.login
+  if ($Contributor) {
+    Step 'Get the code'
+    Get-Code $clone
+    Step 'Your branch'
+    $branch = Set-Branch $clone $user.login
+  } else {
+    Step 'Get the latest version'
+    Get-Code $clone
+    $branch = Set-LatestVersion $clone
+    $newer = Find-NewerInstaller $clone $branch
+    if ($newer) {
+      Info 'The latest version comes with a different version of this installer. Carrying on with that one...'
+      $script:Handoff = @{ Installer = $newer; Clone = $clone }
+      return
+    }
+  }
 
   Step 'Install the app (packages, Electron, whisper.cpp, speech model)'
   Install-App $clone
 
   Step 'Start menu, desktop and first launch'
   $electron = Add-Shortcuts $clone
-  Start-App $electron $clone
+  if ($Unattended) { Info "Unattended, so it doesn't open $AppName." }
+  else { Start-App $electron $clone }
 
-  Write-Summary $clone $branch
+  if ($Contributor) { Write-Summary $clone $branch }
+  else { Write-InstallSummary $clone $branch }
 }
 
 # ---------------------------------------------------------------- run
 
 $exitCode = 0
 $succeeded = $false
+$script:Handoff = $null
+$handedOff = $false
 $mutex = New-Object System.Threading.Mutex -ArgumentList $false, 'Local\TNoteTakerSetup'
 $ownsMutex = $false
 try {
@@ -1123,7 +1347,14 @@ try {
   if (-not $ownsMutex) { throw 'Setup is already running in another window. Let that one finish first.' }
   New-Item -ItemType Directory -Force -Path $Temp | Out-Null
   Main
-  $succeeded = $true
+  if ($script:Handoff) {
+    # The other installer takes the lock and finishes setup in this window.
+    $mutex.ReleaseMutex()
+    $ownsMutex = $false
+    $exitCode = Invoke-NewerInstaller $script:Handoff.Installer $script:Handoff.Clone
+    $handedOff = $true
+  }
+  $succeeded = $exitCode -eq 0
 } catch {
   $exitCode = 1
   Write-Host ''
@@ -1138,6 +1369,8 @@ try {
   if ($ownsMutex) { $mutex.ReleaseMutex() }
   $mutex.Dispose()
 }
-Write-Host ''
-Read-Host 'Press Enter to close this window' | Out-Null
+if (-not $Unattended -and -not $handedOff) {
+  Write-Host ''
+  Read-Host 'Press Enter to close this window' | Out-Null
+}
 exit $exitCode
