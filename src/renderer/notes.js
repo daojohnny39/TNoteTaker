@@ -1377,9 +1377,12 @@
       if (current && current.title.toLowerCase() === oneLine(title).toLowerCase()) return current;
       // A section with nothing in it yet just takes the new title.
       if (current && !this.notes.some((n) => n.section === current) && !current.renamed) {
+        const old = { y: current.y, h: current.h || 0 };
         current.title = oneLine(title);
         this.renderSection(current, animate);
-        this.clearParked(current);
+        // Only notes the taller heading now covers; one put on it on purpose stays.
+        if (current.h > old.h) this.clearParked(current, (n) => n.y < old.y + old.h && n.y + n.h > old.y);
+        this.changed();
         return current;
       }
       const section = { id: `s${++this.sectionCount}`, title: oneLine(title) || 'Notes', start: source?.start ?? 0, el: null, y: 0, order: this.count + 0.5 };
@@ -1394,10 +1397,10 @@
 
     // A heading goes below a note the student put just under the last one (not
     // one parked far down), at the heading's real height.
-    clearParked(section) {
+    clearParked(section, skip = () => false) {
       const start = section.y;
       for (let guard = 0; guard < 50; guard++) {
-        const hit = this.notes.find((n) => n.moved && n.el && n !== this.dragging && n.y < section.y + section.h && n.y + n.h > section.y && n.x < MARGIN + WIDE_W && n.x + n.w > MARGIN);
+        const hit = this.notes.find((n) => n.moved && n.el && n !== this.dragging && !skip(n) && n.y < section.y + section.h && n.y + n.h > section.y && n.x < MARGIN + WIDE_W && n.x + n.w > MARGIN);
         if (!hit) break;
         section.y = hit.y + hit.h + SECTION_GAP;
       }
@@ -2198,7 +2201,9 @@
         Object.assign(note, { data: target.data, x: target.x, y: target.y, moved: target.moved, section: target.section, source: target.source });
         this.render(note);
       } else {
-        this.restoreState(note, target);
+        // A moved note keeps where growing notes pushed it down the page since
+        // (the same rule as Cancel); only its content and x go back.
+        this.restoreState(note, note.moved && target.moved ? { ...target, y: note.y } : target);
       }
       this.settle();
       this.compact();
