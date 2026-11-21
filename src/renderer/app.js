@@ -3120,10 +3120,11 @@ function renderNotesUi() {
   status.title = model && notesActive() ? `Notes by ${model}${state === 'error' ? `\n${cleanRemoteError(message)}` : ''}` : '';
   if (text.textContent !== line) text.textContent = line;
   $('notes-retry').hidden = !(notesActive() && state === 'error');
-  $('notes-undo').disabled = !board.undoStack.length;
-  $('notes-redo').disabled = !board.redoStack.length;
-  $('notes-undo').title = board.undoStack.length ? `Undo: ${board.undoStack.at(-1).label} (${isMac ? '⌘Z' : 'Ctrl+Z'})` : 'Undo';
-  $('notes-redo').title = board.redoStack.length ? `Redo: ${board.redoStack.at(-1).label} (${isMac ? '⇧⌘Z' : 'Ctrl+Shift+Z'})` : 'Redo';
+  const history = board.historyLabels();
+  $('notes-undo').disabled = !history.undo;
+  $('notes-redo').disabled = !history.redo;
+  $('notes-undo').title = history.undo ? `Undo: ${history.undo} (${isMac ? '⌘Z' : 'Ctrl+Z'})` : 'Undo';
+  $('notes-redo').title = history.redo ? `Redo: ${history.redo} (${isMac ? '⇧⌘Z' : 'Ctrl+Shift+Z'})` : 'Redo';
 
   const empty = $('notes-empty');
   const hasPage = board.hasNotes || board.sections.length > 0;
@@ -3154,11 +3155,15 @@ $('notes-empty-btn').addEventListener('click', () => {
   else openSettings('ai-group');
 });
 $('notes-retry').addEventListener('click', () => notesEngine.retry());
-// After a click, the keyboard shortcuts keep working: focus goes back to the page.
+// After a click, the keyboard shortcuts keep working: focus goes back to the
+// page, or stays in the note that's open.
 for (const [id, step] of [['notes-undo', () => board.undo()], ['notes-redo', () => board.redo()]]) {
+  $(id).addEventListener('mousedown', (e) => {
+    if (board.editing) e.preventDefault(); // keeps the cursor in the note
+  });
   $(id).addEventListener('click', () => {
     step();
-    board.scroller.focus({ preventScroll: true });
+    if (!board.editing) board.scroller.focus({ preventScroll: true });
   });
 }
 

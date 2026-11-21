@@ -1910,14 +1910,10 @@
       u.remove.addEventListener('click', () => this.remove(this.selected));
       u.done.addEventListener('click', () => this.finishEdit());
       for (const b of [u.bold, u.mark, u.list, u.numbered]) b.addEventListener('mousedown', (e) => e.preventDefault());
-      const format = (fn) => () => {
-        const before = this.editSnapshot();
-        if (fn() !== false) this.recordEdit('other', before);
-      };
-      u.bold.addEventListener('click', format(() => document.execCommand('bold')));
-      u.mark.addEventListener('click', format(() => highlightSelection()));
-      u.list.addEventListener('click', format(() => document.execCommand('insertUnorderedList')));
-      u.numbered.addEventListener('click', format(() => document.execCommand('insertOrderedList')));
+      u.bold.addEventListener('click', () => this.editStep(() => document.execCommand('bold')));
+      u.mark.addEventListener('click', () => this.editStep(() => highlightSelection()));
+      u.list.addEventListener('click', () => this.editStep(() => document.execCommand('insertUnorderedList')));
+      u.numbered.addEventListener('click', () => this.editStep(() => document.execCommand('insertOrderedList')));
       u.askForm.addEventListener('submit', (e) => {
         e.preventDefault();
         const text = u.askInput.value.trim();
@@ -2527,8 +2523,14 @@
     }
 
     undo() {
-      // An edit still open is the step undone: it's dropped (a note of your own
-      // never written in goes with it), and nothing else changes.
+      // In an open note, its own steps come first.
+      if (this.canStepEdit(true)) {
+        this.stepEdit(true);
+        return;
+      }
+      // An edit still open (with nothing left to undo in it) is the step
+      // undone: it's closed, unchanged (a note of your own never written in
+      // goes), and nothing else changes.
       if (this.editing || this.inlineEditing) {
         this.finishInline(false);
         this.finishEdit({ save: false });
@@ -2544,6 +2546,10 @@
     }
 
     redo() {
+      if (this.canStepEdit(false)) {
+        this.stepEdit(false);
+        return;
+      }
       // An edit still open is kept first, as clicking anywhere else would (a
       // saved change ends what Redo had).
       this.finishInline(true);
@@ -2617,6 +2623,7 @@
         this.showPop('edit');
         // A formula that was double-clicked: its field gets the cursor.
         if (formula >= 0) this.panel?.querySelectorAll('.panel-input.mono')[formula]?.focus();
+        this.changed(); // the Undo arrow now stops the edit
         return;
       }
       const title = note.el.querySelector('.note-title');
@@ -2635,20 +2642,16 @@
         el.spellcheck = true;
         el.addEventListener('keydown', (e) => this.editKey(e, el === titleEl, body));
         el.addEventListener('beforeinput', (e) => this.beforeEdit(e));
-        // Typing through an input method (pinyin, kana…): one step, from
-        // before it started, not one for each letter on the way to a word.
-        el.addEventListener('compositionstart', () => this.recordEdit('type'));
-        el.addEventListener('compositionend', () => {
-          if (this.editHistory) this.editHistory.at = Date.now();
-        });
+        el.addEventListener('input', (e) => this.afterEdit(e));
+        el.addEventListener('compositionstart', () => this.composing(true));
+        el.addEventListener('compositionend', () => this.composing(false));
         el.addEventListener('paste', (e) => {
           e.preventDefault();
-          this.recordEdit('other');
-          document.execCommand('insertText', false, e.clipboardData.getData('text/plain'));
+          this.editStep(() => document.execCommand('insertText', false, e.clipboardData.getData('text/plain')));
         });
       }
       note.editEls = { title: titleEl, body };
-      this.editHistory = { undo: [], redo: [], kind: null, at: 0 };
+      this.editHistory = { undo: [], redo: [], kind: null, at: 0, pending: null, composing: false };
       this.showPop('edit');
       // The cursor goes where the pointer was, in the title or the text.
       const into = point && [titleEl, body].find((el) => el.contains(point.offsetNode));
@@ -2664,6 +2667,7 @@
         getSelection().addRange(range);
       }
       this.positionUi();
+      this.changed(); // the Undo arrow now stops the edit
     }
 
     editKey(e, isTitle, body) {
@@ -2677,8 +2681,7 @@
         body.focus();
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b' && !isTitle) {
         e.preventDefault();
-        this.recordEdit('other');
-        document.execCommand('bold');
+        this.editStep(() => document.execCommand('bold'));
       } else if ((e.metaKey || e.ctrlKey) && (e.key.toLowerCase() === 'z' || (e.key.toLowerCase() === 'y' && !e.metaKey))) {
         e.preventDefault();
         this.stepEdit(e.key.toLowerCase() === 'z' && !e.shiftKey);
@@ -2692,69 +2695,127 @@
     }
 
     // --- Undo inside an open note -------------------------------------------
-    // While a note is open for editing, Ctrl/⌘+Z and Shift+Ctrl/⌘+Z step through
-    // its own history (copies of the title and the text, with the cursor), so a
-    // highlight, which the browser's own undo doesn't know about, undoes like
-    // everything else. (Copied nodes, not HTML: the page's CSP would drop
-    // inline styles parsed from HTML.)
+    // While a note is open for editing, Ctrl/⌘+Z and Shift+Ctrl/⌘+Z (and the
+    // Undo and Redo arrows) step through its own history: copies of the title
+    // and the text, with the cursor. So a highlight, which the browser's own
+    // undo doesn't know about, undoes like everything else. (Copied nodes, not
+    // HTML: the page's CSP would drop inline styles parsed from HTML. The cursor
+    // is kept as a path into the copy, which has the same shape.)
 
     editSnapshot() {
       const els = this.editing?.editEls;
       if (!els) return null;
       const selection = getSelection();
-      const inside = [els.title, els.body].find((el) => selection.rangeCount && el.contains(selection.getRangeAt(0).startContainer));
+      const range = selection.rangeCount ? selection.getRangeAt(0) : null;
+      const inside = range && [els.title, els.body].find((el) => el.contains(range.startContainer) && el.contains(range.endContainer));
       return {
-        title: els.title.textContent,
+        text: editText(els),
+        title: [...els.title.childNodes].map((n) => n.cloneNode(true)),
         body: [...els.body.childNodes].map((n) => n.cloneNode(true)),
         at: inside === els.title ? 'title' : 'body',
-        ...(inside ? offsetsIn(inside) : { start: -1, end: -1 }),
+        caret: inside ? [pathTo(inside, range.startContainer), range.startOffset, pathTo(inside, range.endContainer), range.endOffset] : null,
       };
     }
 
-    // Before a change: what Undo goes back to. Typing (or deleting) in a row is
-    // one step.
-    recordEdit(kind = 'other', snapshot = this.editSnapshot()) {
+    // After a change: `snapshot` (from before it) is what Undo goes back to.
+    // Typing (or deleting, or one drag) in a row is one step.
+    recordEdit(kind, snapshot) {
       const history = this.editHistory;
-      if (!history || !snapshot) return;
+      if (!history || !snapshot || !this.editing?.editEls || snapshot.text === editText(this.editing.editEls)) return;
       const now = Date.now();
       const joining = kind !== 'other' && history.kind === kind && now - history.at < 1500;
+      const hadRedo = history.redo.length > 0;
       history.kind = kind;
       history.at = now;
       history.redo = [];
-      if (joining) return;
-      history.undo.push(snapshot);
-      if (history.undo.length > 200) history.undo.shift();
+      if (!joining) {
+        history.undo.push(snapshot);
+        if (history.undo.length > 200) history.undo.shift();
+      }
+      // The Undo and Redo arrows.
+      if (!joining || hadRedo) this.changed();
     }
 
+    // A change made here (a format button, Cmd+B, a paste): one step, if it
+    // changed anything.
+    editStep(fn) {
+      if (!this.editHistory) return fn();
+      this.editHistory.pending = null;
+      const before = this.editSnapshot();
+      const result = fn();
+      this.recordEdit('other', before);
+      return result;
+    }
+
+    // Typing, deleting, Enter, dropping: kept until the change happens (an
+    // input that changes nothing isn't a step).
     beforeEdit(e) {
+      const history = this.editHistory;
+      if (!history) return;
       if (e.inputType === 'historyUndo' || e.inputType === 'historyRedo') {
-        // The Edit menu's Undo and Redo.
+        // The Edit menu's Undo and Redo (left alone while an input method is
+        // composing a word).
         e.preventDefault();
-        this.stepEdit(e.inputType === 'historyUndo');
+        if (!e.isComposing && !history.composing) this.stepEdit(e.inputType === 'historyUndo');
         return;
       }
-      // Mid-composition updates were recorded when it started.
-      if (e.isComposing || /Composition/.test(e.inputType)) return;
-      const kind = e.inputType === 'insertText' ? 'type' : /^delete(Content|Word)/.test(e.inputType) ? 'delete' : 'other';
-      this.recordEdit(kind);
+      // An input method's updates on the way to a word: recorded once, from
+      // before it started (see composing()).
+      if (e.isComposing || history.composing || /Composition/.test(e.inputType)) return;
+      const kind = e.inputType === 'insertText' ? 'type' : /^delete(Content|Word)/.test(e.inputType) ? 'delete' : /^(deleteByDrag|insertFromDrop)$/.test(e.inputType) ? 'drag' : 'other';
+      history.pending = { kind, snapshot: this.editSnapshot() };
+    }
+
+    afterEdit(e) {
+      const history = this.editHistory;
+      if (!history?.pending || !e.isTrusted) return;
+      const { kind, snapshot } = history.pending;
+      history.pending = null;
+      this.recordEdit(kind, snapshot);
+    }
+
+    // Typing through an input method (pinyin, kana…): one step for the word,
+    // however long it takes to pick it.
+    composing(on) {
+      const history = this.editHistory;
+      if (!history) return;
+      history.composing = on;
+      if (on) history.pending = { kind: 'type', snapshot: this.editSnapshot() };
+      else history.at = Date.now();
+    }
+
+    canStepEdit(back) {
+      const history = this.editHistory;
+      return Boolean(history && !history.composing && (back ? history.undo : history.redo).length);
     }
 
     stepEdit(back) {
       const history = this.editHistory;
       const note = this.editing;
-      if (!history || !note?.editEls) return;
+      if (!history || !note?.editEls || history.composing) return;
       const snapshot = (back ? history.undo : history.redo).pop();
       if (!snapshot) return;
       (back ? history.redo : history.undo).push(this.editSnapshot());
       history.kind = null;
+      history.pending = null;
       const { title, body } = note.editEls;
-      title.textContent = snapshot.title;
+      title.replaceChildren(...snapshot.title);
       body.replaceChildren(...snapshot.body);
       const el = snapshot.at === 'title' ? title : body;
       el.focus({ preventScroll: true });
-      if (snapshot.start >= 0) selectOffsets(el, snapshot.start, snapshot.end);
+      placeCaret(el, snapshot.caret);
       note.h = note.el.offsetHeight;
       this.positionUi();
+      this.changed();
+    }
+
+    // What the Undo and Redo arrows would do now: a label, or '' if nothing.
+    historyLabels() {
+      const editing = Boolean(this.editing || this.inlineEditing);
+      return {
+        undo: this.canStepEdit(true) ? 'Change in this note' : editing ? 'Stop editing' : this.undoStack.at(-1)?.label || '',
+        redo: this.canStepEdit(false) ? 'Change in this note' : this.redoStack.at(-1)?.label || '',
+      };
     }
 
     // Saves (or drops) a hand edit, and draws the note fresh.
@@ -3436,8 +3497,9 @@ body{margin:0;background:var(--paper);}
     return true;
   }
 
-  // The selection's start and end in `el`, counted in letters (which survive
-  // the page being rebuilt from HTML), and back.
+  // The selection's start and end in `el`, counted in letters, and back (for
+  // a highlight taken off, which changes the nodes under it). A start at a
+  // line's edge goes to the next line, an end to the line it's on.
   function offsetsIn(el) {
     const selection = getSelection();
     if (!selection.rangeCount) return { start: -1, end: -1 };
@@ -3454,20 +3516,56 @@ body{margin:0;background:var(--paper);}
 
   function selectOffsets(el, start, end) {
     const texts = textNodesIn(el);
-    const at = (n) => {
+    const at = (n, later) => {
       let left = n;
       for (const t of texts) {
-        if (left <= t.length) return [t, left];
+        if (left < t.length || (left === t.length && !later)) return [t, left];
         left -= t.length;
       }
-      return [el, el.childNodes.length];
+      const last = texts.at(-1);
+      return last ? [last, last.length] : [el, el.childNodes.length];
     };
     const range = document.createRange();
-    range.setStart(...at(start));
-    range.setEnd(...at(Math.max(start, end)));
+    range.setStart(...at(start, true));
+    range.setEnd(...at(Math.max(start, end), false));
+    if (range.collapsed && end > start) range.setEnd(...at(end, true));
     getSelection().removeAllRanges();
     getSelection().addRange(range);
   }
+
+  // A node's place under `root` (child indexes), and back.
+  function pathTo(root, node) {
+    const path = [];
+    for (let n = node; n !== root; n = n.parentNode) {
+      if (!n?.parentNode) return null;
+      path.unshift([...n.parentNode.childNodes].indexOf(n));
+    }
+    return path;
+  }
+
+  function nodeAt(root, path) {
+    let node = root;
+    for (const i of path || []) node = node?.childNodes[i];
+    return node || null;
+  }
+
+  // The cursor back where a snapshot had it (or at the end of the text).
+  function placeCaret(el, caret) {
+    const range = document.createRange();
+    try {
+      const [startPath, startOffset, endPath, endOffset] = caret;
+      range.setStart(nodeAt(el, startPath), startOffset);
+      range.setEnd(nodeAt(el, endPath), endOffset);
+    } catch {
+      range.selectNodeContents(el);
+      range.collapse(false);
+    }
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
+  }
+
+  // An open note's title and text, to tell whether something changed.
+  const editText = (els) => `${els.title.textContent}\u0001${els.body.innerHTML}`;
 
   function textNodesIn(root) {
     const out = [];

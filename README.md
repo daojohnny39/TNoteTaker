@@ -8,6 +8,25 @@ It also takes the notes. Every few sentences, a fast model on your own Claude or
 
 Everyone signs in to a TNoteTaker account the first time they open it (Google, or email and password). The account links your computers: a laptop in class can send the audio to a desktop at home, which runs Whisper and sends the text back.
 
+## Install it (Windows and macOS)
+
+Two installers put the latest version (GitHub's `main` branch) on a new computer. Each is one file to double-click:
+
+- **Windows:** `scripts/Install-TNoteTaker.cmd`
+- **macOS:** `scripts/Install-TNoteTaker.command` (macOS 13 Ventura or later)
+
+They never go stale. An installer holds no copy of the app: it clones `main` as it is on GitHub when it runs. The app then follows `main` and updates itself from it (see Updates). So the same file installs whatever is newest, today or in a month.
+
+- **GitHub access first:** the repo is private, so whoever installs needs a GitHub account that's a collaborator (Settings → Collaborators on GitHub). The installer signs them in and accepts the invite. If they haven't been invited yet, it shows their GitHub username and waits while you add them.
+- **Sending it:** send the file from a clone, by Discord, Drive or a USB stick (Gmail blocks `.cmd` attachments). Don't use GitHub's raw download for the Windows file: it has Unix line endings, and batch files need Windows ones (`.gitattributes` gives each file the right ones in a clone).
+- **What they do:** pick a folder for the app (or reuse a copy from before), install whatever's missing, sign in to GitHub, clone `main` (or bring an existing copy up to date), run `npm install` and `npm run setup`, then add the app and open it.
+  - **Windows:** the Start menu and desktop get TNoteTaker. Everything else matches the contributor setup below (Git, Node.js and the Visual C++ runtime, no admin rights).
+  - **macOS:** TNoteTaker goes in Applications, the same app `npm run mac-app` builds. Homebrew installs what's missing: Apple's command line tools (git), Node.js, whisper.cpp, and GitHub CLI for the sign-in if git can't reach GitHub already. If Homebrew itself is missing, installing it asks for the Mac's password and needs an administrator account.
+- **Running one again** is safe. It brings the copy up to date and reuses its downloads. A copy that follows another branch gets a question before it's switched to `main`. A copy with uncommitted changes, or commits that aren't on GitHub, is left as it is, with a warning.
+- **"Windows protected your PC":** click **More info → Run anyway**.
+- **macOS won't open it** ("Apple could not verify…", or a downloaded file that lost its permission to run): open Terminal, type `bash ` (with a space), drag the file into the window, and press Return. Or allow it in System Settings → Privacy & Security → **Open Anyway**.
+- **Scripted runs and tests:** set `TNT_SETUP_FOLDER` (the folder for the code) and `TNT_SETUP_UNATTENDED=1`. On a Mac, `TNT_SETUP_APP_DIR` sets where TNoteTaker.app goes. The installer then shows no dialogs and never waits for an answer. It stops where it would have asked something, and it doesn't open the app.
+
 ## Run it (Windows)
 
 ```
@@ -32,6 +51,8 @@ Run `npm start` from your own terminal. If Windows blocks the mic, check Setting
 - **The app:** runs `npm install` and `npm run setup`, adds TNoteTaker to the Start menu and desktop (it runs the clone's code, like `npm start`), and opens it.
 
 Running it again is safe. It offers the copy it set up before, reuses its downloads (or copies the model and whisper.cpp build into a new folder), keeps installers from a run that stopped part-way, and continues from there. It stops instead of switching branches over uncommitted changes, and only warns (never pushes) when their branch has commits that aren't on GitHub. Don't run it as administrator. If Windows says "Windows protected your PC", click **More info → Run anyway**.
+
+The Windows installer above is this same script with `$Role = 'user'`, which skips the branch and the git identity and follows `main` instead. Edit `Setup-TNoteTaker.cmd`, then run `node scripts/make-installers.mjs` to rewrite `Install-TNoteTaker.cmd` from it. `npm test` fails if the two don't match.
 
 ## Run it (macOS)
 
@@ -94,7 +115,7 @@ Linux: `npm run setup` fetches only the models. Build whisper.cpp yourself and p
   - **What:** for each idea the model picks a format: a summary, a definition (boxed), steps, a formula (written out, the first one boxed), a diagram (laid out by the app, like a flowchart), a chart (bars, a line or a pie, from numbers the instructor gives), a table, code, an example, a tip (in red, with a star) or a student's question and its answer. When the lecture moves to a new topic, it starts a section with a heading. It can also add bullets to a note it already wrote.
   - **Drawing:** a pencil writes each note in: words left to right, boxes and arrows stroke by stroke. A note takes a few seconds at most, and the pencil writes faster when notes are waiting. The page follows the pencil unless you scroll away; **Follow the notes** jumps back. With Reduce motion on (system setting), notes appear at once.
   - **Changing a note:** click it for its toolbar.
-    - **Edit**, or double-click the note: type in it right there, with the cursor where you double-clicked (Bold, Highlight, bullets and numbered lists in the bar above it; Highlight on words that are already highlighted takes it off). While a note is open, Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z undo and redo inside it, highlights included. On a diagram, double-click a box or an arrow's label to retype just that; on a chart, a value or a label. Anywhere else on a diagram, chart or formula opens a small form with each box, arrow, value or formula as a field.
+    - **Edit**, or double-click the note: type in it right there, with the cursor where you double-clicked (Bold, Highlight, bullets and numbered lists in the bar above it; Highlight on words that are already highlighted takes it off). While a note is open, Ctrl/Cmd+Z and Ctrl/Cmd+Shift+Z (and the arrows above the page) undo and redo inside it, highlights included; once there's nothing left to undo in it, Undo closes it. On a diagram, double-click a box or an arrow's label to retype just that; on a chart, a value or a label. Anywhere else on a diagram, chart or formula opens a small form with each box, arrow, value or formula as a field.
     - **Rewrite** has the AI change the note: type what you want ("shorter", "add the example with numbers") or click a suggestion, or **Turn into** bullets, steps, a diagram, a table, a formula or a chart. The AI gets the note and what the instructor said when it was written, and the note is drawn again.
     - **Ask** is for questions about the note ("Explain simply", "Give an example", "Why does it matter?", or your own). The answer is drawn as a Q&A note right below it, from the lecture first. "Quiz me" writes a few practice questions instead, with the answers together at the end.
     - The time button shows that part of the transcript, and hovering a note marks it. **Delete** (or the Delete key) removes it.
