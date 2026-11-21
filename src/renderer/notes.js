@@ -104,7 +104,10 @@
       if (DROP.has(name)) continue;
       const tag = BODY_TAGS[name];
       if (!tag) {
-        if (BLOCKISH.has(name)) {
+        if (BLOCKISH.has(name) && child.querySelector('table, ul, ol, p, eq, pre, div, [data-tex]')) {
+          // A wrapper around blocks (a table's frame, say): just its contents.
+          cleanInto(child, to);
+        } else if (BLOCKISH.has(name)) {
           const p = document.createElement('p');
           cleanInto(child, p);
           if (oneLine(p.textContent)) to.append(p);
@@ -1940,8 +1943,8 @@
       if (this.editing && note === this.editing) return; // clicks inside the text place the cursor
       if (this.editing) this.finishEdit();
       if (sectionEl && !note) {
-        const section = this.sections.find((s) => s.el === sectionEl);
-        if (e.detail >= 2 && section) this.renameSection(section);
+        // A heading isn't a note: nothing stays selected (a double-click renames it).
+        this.select(null);
         return;
       }
       if (!note) {
@@ -2026,7 +2029,14 @@
 
     // Double-click on an empty spot: a new note of your own, there.
     doubleClick(e) {
-      if (this.noteAt(e.target) || e.target.closest?.('.section-head')) return;
+      const head = e.target.closest?.('.section-head');
+      if (head) {
+        // Double-clicking a heading renames it.
+        const section = this.sections.find((s) => s.el === head);
+        if (section && !head.querySelector('[contenteditable="plaintext-only"]')) this.renameSection(section);
+        return;
+      }
+      if (this.noteAt(e.target)) return;
       const page = this.page.getBoundingClientRect();
       const x = clamp((e.clientX - page.left) / this.zoom - 20, 0, PAGE_W - COL_W);
       const y = Math.max(0, (e.clientY - page.top) / this.zoom - 20);
@@ -2123,7 +2133,8 @@
       u.askForm.hidden = mode !== 'ask';
       u.chips.hidden = mode !== 'ask';
       u.busyRow.hidden = mode !== 'busy';
-      const editable = note.data.type !== 'diagram' && note.data.type !== 'chart';
+      // Formatting is for notes edited in place, not the ones with a form.
+      const editable = !['diagram', 'chart', 'equation'].includes(note.data.type);
       u.bold.hidden = u.mark.hidden = u.list.hidden = !(mode === 'edit' && editable && note.data.type !== 'code');
       u.source.hidden = !note.source;
       if (note.source) u.source.querySelector('span').textContent = Core.formatTime(note.source.start);
@@ -2917,9 +2928,11 @@ body{margin:0;background:var(--paper);}
       inMark.replaceWith(...inMark.childNodes);
       return;
     }
-    const text = range.toString();
-    if (!text.trim()) return;
-    document.execCommand('insertHTML', false, `<mark>${Core.escapeText(text)}</mark>`);
+    if (!range.toString().trim()) return;
+    // Keeps what's inside (bold, a formula); it's all cleaned when the edit is saved.
+    const inside = document.createElement('div');
+    inside.append(range.cloneContents());
+    document.execCommand('insertHTML', false, `<mark>${inside.innerHTML}</mark>`);
   }
 
   function cleanError(err) {

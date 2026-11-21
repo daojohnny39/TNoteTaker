@@ -278,6 +278,8 @@
 .code-box { position: relative; margin: 8px 2px 4px; padding: 10px 14px; border-radius: 8px; background: var(--code-tint); }
 .code-box pre { margin: 0; overflow-x: auto; font: 15.5px/1.5 var(--hand-mono); white-space: pre; }
 .code-box .box-svg { top: -4px; left: -4px; }
+/* While the code is edited its box would lag behind; it's drawn again on Done. */
+.note.editing .code-box .box-svg { display: none; }
 .code-box .box-svg path { stroke: var(--pen-soft); stroke-width: 1.6; }
 .code-lang { position: absolute; top: -14px; right: 10px; z-index: 1; padding: 0 6px; background: var(--paper); color: var(--pen-soft); font: 18px/22px var(--hand); }
 
@@ -389,7 +391,10 @@
   font: 13px/1.4 var(--font);
   animation: pop-in 180ms var(--ease-out);
 }
-.panel-content { display: grid; gap: 8px; overflow-x: hidden; overflow-y: auto; padding: 14px 14px 8px; }
+/* One column that may be narrower than its widest row's natural size, so a row
+   of dropdowns shrinks to fit instead of widening (and clipping) every row. */
+.panel-content { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; overflow-x: hidden; overflow-y: auto; padding: 14px 14px 8px; }
+.panel-row > * { min-width: 0; }
 .panel-field { display: grid; gap: 4px; }
 .panel-label { color: var(--muted); font-size: 12.5px; font-weight: 550; }
 .panel-head { margin: 8px 0 0; color: var(--muted); font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
