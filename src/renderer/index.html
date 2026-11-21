@@ -7,7 +7,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>TNoteTaker</title>
   <link rel="stylesheet" href="styles.css">
+  <link rel="stylesheet" href="notes.css">
   <script src="voices.js" defer></script>
+  <script src="notes-core.js" defer></script>
+  <script src="notes.js" defer></script>
   <script src="recording.js" defer></script>
   <script src="remote.js" defer></script>
   <script src="app.js" defer></script>
@@ -29,6 +32,10 @@
     <symbol id="i-audio" viewBox="0 0 24 24"><path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/></symbol>
     <symbol id="i-play" viewBox="0 0 24 24"><polygon points="6 3 20 12 6 21 6 3"/></symbol>
     <symbol id="i-pause" viewBox="0 0 24 24"><rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/></symbol>
+    <symbol id="i-pen" viewBox="0 0 24 24"><path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z"/><path d="m15 5 4 4"/></symbol>
+    <symbol id="i-spark" viewBox="0 0 24 24"><path d="M9.937 15.5A2 2 0 0 0 8.5 14.063l-6.135-1.582a.5.5 0 0 1 0-.962L8.5 9.936A2 2 0 0 0 9.937 8.5l1.582-6.135a.5.5 0 0 1 .963 0L14.063 8.5A2 2 0 0 0 15.5 9.937l6.135 1.581a.5.5 0 0 1 0 .964L15.5 14.063a2 2 0 0 0-1.437 1.437l-1.582 6.135a.5.5 0 0 1-.963 0z"/><path d="M20 3v4"/><path d="M22 5h-4"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></symbol>
+    <symbol id="i-panel" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></symbol>
   </svg>
 
   <!-- Sign-in screen: covers the app until the TNoteTaker account is signed in. -->
@@ -90,22 +97,16 @@
   <div class="app" id="app">
     <header class="topbar">
       <div class="brand">
+        <button id="transcript-toggle" class="icon-btn" title="Hide the transcript" aria-label="Show the transcript"
+                aria-controls="transcript-pane" aria-expanded="true">
+          <svg class="i" aria-hidden="true"><use href="#i-panel"/></svg>
+        </button>
         <span class="wordmark">TNoteTaker</span>
         <button id="branch-badge" class="branch-badge" hidden></button>
       </div>
       <div class="toolbar">
-        <button id="copy-btn" class="icon-btn swap" title="Copy transcript" aria-label="Copy transcript" disabled>
-          <svg class="i i-main" aria-hidden="true"><use href="#i-copy"/></svg>
-          <svg class="i i-alt" aria-hidden="true"><use href="#i-check"/></svg>
-        </button>
-        <button id="save-btn" class="icon-btn" title="Save as a text file" aria-label="Save transcript as a text file" disabled>
-          <svg class="i" aria-hidden="true"><use href="#i-save"/></svg>
-        </button>
-        <button id="save-audio-btn" class="icon-btn" title="Save the recording as a WAV file"
-                aria-label="Save recording as a WAV file" disabled>
-          <svg class="i" aria-hidden="true"><use href="#i-audio"/></svg>
-        </button>
-        <button id="clear-btn" class="icon-btn" title="Clear transcript and recording" aria-label="Clear transcript and recording" disabled>
+        <button id="clear-btn" class="icon-btn" title="Clear the transcript, recording and notes"
+                aria-label="Clear the transcript, recording and notes" disabled>
           <svg class="i" aria-hidden="true"><use href="#i-trash"/></svg>
         </button>
         <span class="divider" aria-hidden="true"></span>
@@ -128,15 +129,75 @@
       </button>
     </div>
 
-    <main class="transcript" id="transcript">
-      <article class="doc" id="doc" aria-label="Transcript">
-        <div class="empty" id="empty" data-state="starting">
-          <div class="empty-mark" aria-hidden="true"><svg class="i"><use href="#i-mic"/></svg></div>
-          <h1 class="empty-title" id="empty-title">Getting ready</h1>
-          <p class="empty-text" id="empty-text">Loading the speech model.</p>
+    <!-- The transcript on the left, the notes it turns into on the right. -->
+    <div class="workspace" id="workspace">
+      <section class="pane transcript-pane" id="transcript-pane" aria-labelledby="transcript-heading">
+        <header class="pane-head">
+          <h2 class="pane-title" id="transcript-heading">Transcript</h2>
+          <span class="pane-actions">
+            <button id="copy-btn" class="icon-btn small swap" title="Copy transcript" aria-label="Copy transcript" disabled>
+              <svg class="i i-main" aria-hidden="true"><use href="#i-copy"/></svg>
+              <svg class="i i-alt" aria-hidden="true"><use href="#i-check"/></svg>
+            </button>
+            <button id="save-btn" class="icon-btn small" title="Save as a text file" aria-label="Save transcript as a text file" disabled>
+              <svg class="i" aria-hidden="true"><use href="#i-save"/></svg>
+            </button>
+            <button id="save-audio-btn" class="icon-btn small" title="Save the recording as a WAV file"
+                    aria-label="Save recording as a WAV file" disabled>
+              <svg class="i" aria-hidden="true"><use href="#i-audio"/></svg>
+            </button>
+          </span>
+        </header>
+        <main class="transcript" id="transcript">
+          <article class="doc" id="doc" aria-label="Transcript">
+            <div class="empty" id="empty" data-state="starting">
+              <div class="empty-mark" aria-hidden="true"><svg class="i"><use href="#i-mic"/></svg></div>
+              <h1 class="empty-title" id="empty-title">Getting ready</h1>
+              <p class="empty-text" id="empty-text">Loading the speech model.</p>
+            </div>
+          </article>
+        </main>
+        <div class="pane-float">
+          <button id="jump-btn" class="jump" hidden>
+            <svg class="i" aria-hidden="true"><use href="#i-down"/></svg>Back to live
+          </button>
         </div>
-      </article>
-    </main>
+      </section>
+      <div class="splitter" id="splitter" role="separator" tabindex="0" aria-orientation="vertical"
+           aria-controls="transcript-pane" aria-label="Transcript width" aria-valuemin="240" aria-valuemax="640"></div>
+
+      <section class="pane notes-pane" id="notes-pane" aria-labelledby="notes-heading">
+        <header class="pane-head">
+          <h2 class="pane-title" id="notes-heading">Notes</h2>
+          <span class="notes-status" id="notes-status" role="status"><i class="status-dot" aria-hidden="true"></i><span id="notes-status-text"></span></span>
+          <button id="notes-retry" class="btn ghost small-btn" hidden>Try again</button>
+          <span class="pane-actions">
+            <button id="copy-notes-btn" class="icon-btn small swap" title="Copy notes as text" aria-label="Copy notes as text" disabled>
+              <svg class="i i-main" aria-hidden="true"><use href="#i-copy"/></svg>
+              <svg class="i i-alt" aria-hidden="true"><use href="#i-check"/></svg>
+            </button>
+            <button id="save-notes-btn" class="icon-btn small" title="Save notes as a web page" aria-label="Save notes as a web page" disabled>
+              <svg class="i" aria-hidden="true"><use href="#i-save"/></svg>
+            </button>
+          </span>
+        </header>
+        <div class="notes-scroll" id="notes-scroll" tabindex="-1" aria-label="Notes page">
+          <div class="page" id="page"></div>
+          <div class="notes-empty" id="notes-empty">
+            <div class="notes-empty-card">
+              <p class="notes-empty-title" id="notes-empty-title">Your notes go here</p>
+              <p class="notes-empty-text" id="notes-empty-text"></p>
+              <button class="btn primary" id="notes-empty-btn" hidden></button>
+            </div>
+          </div>
+        </div>
+        <div class="pane-float">
+          <button id="follow-btn" class="jump" hidden>
+            <svg class="i" aria-hidden="true"><use href="#i-down"/></svg>Follow the notes
+          </button>
+        </div>
+      </section>
+    </div>
 
     <div class="bottom">
       <div class="float-stack">
@@ -144,9 +205,6 @@
           <span id="toast-text"></span>
           <button class="toast-action" id="toast-action" hidden></button>
         </div>
-        <button id="jump-btn" class="jump" hidden>
-          <svg class="i" aria-hidden="true"><use href="#i-down"/></svg>Back to live
-        </button>
       </div>
 
       <section class="dock" aria-label="Recording">
@@ -180,10 +238,11 @@
         <p class="dock-status" id="dock-status" hidden></p>
 
         <span class="dock-divider" aria-hidden="true"></span>
-        <button id="file-btn" class="icon-btn" title="Transcribe a recording" aria-label="Transcribe a recording" disabled>
+        <button id="file-btn" class="icon-btn" title="Transcribe a recording, or open a transcript (.txt)"
+                aria-label="Transcribe a recording, or open a transcript" disabled>
           <svg class="i" aria-hidden="true"><use href="#i-file"/></svg>
         </button>
-        <input type="file" id="file-input" accept="audio/*,video/*" hidden>
+        <input type="file" id="file-input" accept="audio/*,video/*,.txt,text/plain" hidden>
       </section>
 
       <footer class="stats" id="stats" hidden>
@@ -195,7 +254,7 @@
   </div>
 
   <div class="drop-overlay" id="drop-overlay" aria-hidden="true">
-    <div class="drop-box"><svg class="i" aria-hidden="true"><use href="#i-file"/></svg><span id="drop-text">Drop to transcribe</span></div>
+    <div class="drop-box"><svg class="i" aria-hidden="true"><use href="#i-file"/></svg><span id="drop-text">Drop a recording or a transcript</span></div>
   </div>
 
   <p class="sr-only" id="announcer" aria-live="polite"></p>
@@ -290,12 +349,27 @@
       </section>
 
       <section class="group" id="ai-group" aria-labelledby="ai-heading">
-        <h3 id="ai-heading">AI accounts</h3>
+        <h3 id="ai-heading">Notes and AI accounts</h3>
         <p class="help intro">
-          Notes will be written by a fast model on your own Claude or ChatGPT plan. Sign in on Claude's or OpenAI's own
-          page; there's nothing else to install.
+          A fast model on your own Claude or ChatGPT plan writes the notes. Sign in on Claude's or OpenAI's own page;
+          there's nothing else to install.
         </p>
         <div class="accounts" id="accounts"></div>
+        <label class="row notes-row">
+          <span>
+            <span class="label">Take notes during lectures</span>
+            <span class="help">Draws notes next to the transcript as the lecture goes.</span>
+          </span>
+          <input type="checkbox" id="notes-toggle" class="switch" role="switch">
+        </label>
+        <div class="row notes-row" id="notes-provider-row" hidden>
+          <span class="label" id="notes-provider-label">Notes by</span>
+          <div class="segmented two" role="radiogroup" aria-labelledby="notes-provider-label">
+            <span class="seg-thumb" aria-hidden="true"></span>
+            <label><input type="radio" name="notes-provider" value="claude"><span>Claude</span></label>
+            <label><input type="radio" name="notes-provider" value="openai"><span>ChatGPT</span></label>
+          </div>
+        </div>
       </section>
 
       <section class="group" id="updates-group" aria-labelledby="updates-heading">

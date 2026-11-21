@@ -20,6 +20,10 @@
 //
 // Passes go to `engine`: this computer's Whisper, or another of the student's
 // computers that's signed in to the same account (remote.js).
+//
+// The kept transcript also feeds the notes: every few sentences, NotesEngine
+// (notes-core.js) asks the AI account for notes on them, and the Board
+// (notes.js) draws those on the page to the right of the transcript.
 
 const SAMPLE_RATE = 16000;
 const FRAME = 1600; // 100 ms
@@ -911,15 +915,47 @@ const transcript = {
       this.lastEnd = end;
     });
     renderToolbar();
+    notesEngine.poke();
+  },
+
+  // A transcript from a text file: paragraphs of [{ start, end, text, speaker }],
+  // shown at once, solid and editable. Each sentence becomes an utterance with a
+  // time spread over its paragraph, so notes can point back at it.
+  importText(paragraphs, name) {
+    for (const { start, end, text } of paragraphs) {
+      this.newParagraph(start, null);
+      const paragraph = this.paragraphs.at(-1);
+      const sentences = text.match(/[^.?!]+[.?!]+["')\]]*\s*|[^.?!]+$/g) || [text];
+      let offset = 0;
+      for (const sentence of sentences) {
+        const clean = sentence.trim();
+        const from = start + ((end - start) * offset) / text.length;
+        offset += sentence.length;
+        if (!clean) continue;
+        const span = document.createElement('span');
+        span.textContent = clean;
+        if (paragraph.words.textContent) paragraph.words.append(' ');
+        paragraph.words.append(span);
+        paragraph.parts.push({ el: span, start: from, end: start + ((end - start) * offset) / text.length });
+      }
+      paragraph.heard = true;
+      this.settle(paragraph, null);
+      this.syncText(paragraph);
+      this.lastEnd = end;
+    }
+    this.source = name;
+    this.placedStart = null;
+    this.previewEl.textContent = '';
+    renderToolbar();
   },
 
   // Moves an utterance that has turned solid into the paragraph's editable words,
   // along with any committed before it, so the words stay in order.
   settle(paragraph, span) {
-    const i = paragraph.settling.findIndex((s) => s.span === span);
-    if (i === -1) return;
+    const i = span === null ? -1 : paragraph.settling.findIndex((s) => s.span === span);
+    if (i === -1 && span !== null) return;
     const { words } = paragraph;
-    for (const done of paragraph.settling.splice(0, i + 1)) {
+    for (const done of i === -1 ? [] : paragraph.settling.splice(0, i + 1)) {
       done.space?.remove();
       // A space only after other words; the user may have deleted them, or typed one.
       if (/\S$/.test(words.textContent)) words.append(' ');
@@ -1056,6 +1092,8 @@ const transcript = {
   idle() {
     this.finishVoices();
     refreshControls();
+    // Input stopped: the last few sentences get notes too.
+    notesEngine.finish();
   },
 };
 
@@ -1137,7 +1175,20 @@ let fileName = '';
 let level = 0;
 let startupFile = null;
 let lastPass = null; // { ms, seconds, where } of the latest Whisper pass; where: the other computer's name, or ''
-let prefs = { theme: 'system', showStats: false, micId: '', filterVoices: true, engineDevice: '', engineDeviceName: '', shareEngine: true, advancedSettings: false };
+let prefs = {
+  theme: 'system',
+  showStats: false,
+  micId: '',
+  filterVoices: true,
+  engineDevice: '',
+  engineDeviceName: '',
+  shareEngine: true,
+  advancedSettings: false,
+  notesEnabled: true,
+  notesProvider: '',
+  transcriptOpen: true,
+  transcriptWidth: 340,
+};
 
 // Settings start in a simple view: plain words, without the technical details.
 // The Advanced settings switch at the bottom shows everything.
@@ -1205,6 +1256,7 @@ function refreshControls() {
   renderStats();
   renderUpdate();
   renderLoginSettings();
+  renderNotesUi();
 }
 
 // One line of state next to the record button when it isn't recording.
@@ -1243,14 +1295,18 @@ let savingRecording = false;
 
 function renderToolbar() {
   const hasAudio = transcriber.recording.length > 0;
-  const hasAny = transcript.hasText || hasAudio;
+  const hasAny = transcript.hasText || hasAudio || board.hasNotes;
   const busy = mode !== 'idle' || transcriber.busy;
   copyBtn.disabled = !transcript.hasKeptText;
   saveBtn.disabled = !transcript.hasKeptText;
   saveAudioBtn.disabled = !hasAudio || savingRecording;
   clearBtn.disabled = !hasAny || busy;
-  clearBtn.title = hasAny && busy ? 'Stop transcribing to clear' : 'Clear transcript and recording';
+  clearBtn.title = hasAny && busy ? 'Stop transcribing to clear' : 'Clear the transcript, recording and notes';
   toolbarHasAudio = hasAudio;
+  // Timestamps play the recording only when there is one (a transcript opened from a file has none).
+  document.body.classList.toggle('has-audio', hasAudio);
+  $('copy-notes-btn').disabled = !board.hasNotes;
+  $('save-notes-btn').disabled = !board.hasNotes;
 }
 
 // What the page says before there's any text.
@@ -1258,7 +1314,7 @@ function renderEmpty() {
   if (transcript.paragraphs.length) return;
   let state = status.state;
   let title = 'Ready when the lecture starts';
-  let text = 'Press Record, or drop a lecture recording into this window.';
+  let text = 'Press Record, or drop a lecture recording or a transcript (.txt) into this window.';
   if (mode !== 'idle') {
     state = 'listening';
     title = mode === 'file' ? `Playing ${fileName}` : 'Listening';
@@ -1405,6 +1461,12 @@ async function refreshMics() {
 }
 
 function playStartupFile() {
+  if (startupFile?.text !== undefined && signedIn()) {
+    const { name, text } = startupFile;
+    startupFile = null;
+    openTranscript(name, text);
+    return;
+  }
   if (!startupFile || !engineReady() || !signedIn()) return;
   const { name, data, muted } = startupFile;
   startupFile = null;
@@ -1429,8 +1491,65 @@ micSelect.addEventListener('change', async () => {
 fileInput.addEventListener('change', async () => {
   const file = fileInput.files[0];
   fileInput.value = '';
-  if (file) startFile(file.name, await file.arrayBuffer());
+  if (!file) return;
+  if (isTextFile(file)) openTranscript(file.name, await file.text());
+  else startFile(file.name, await file.arrayBuffer());
 });
+
+const isTextFile = (file) => /\.(txt|md)$/i.test(file.name) || file.type === 'text/plain';
+
+// A transcript saved by this app ("[mm:ss] text", one paragraph each), or any
+// text: paragraphs split at blank lines, with times guessed at 150 words a minute.
+function parseTranscript(text) {
+  const blocks = String(text).replace(/\r\n?/g, '\n').split(/\n\s*\n/).map((b) => b.trim()).filter(Boolean);
+  const paragraphs = [];
+  let guess = 0;
+  for (const block of blocks) {
+    const stamp = /^\[(?:(\d+):)?(\d{1,2}):(\d{2})\]\s*/.exec(block);
+    let body = stamp ? block.slice(stamp[0].length) : block;
+    const start = stamp ? Number(stamp[1] || 0) * 3600 + Number(stamp[2]) * 60 + Number(stamp[3]) : guess;
+    // Other voices are named in saved transcripts ("Voice 2: …").
+    const voice = /^(Voice \d+):\s*/.exec(body);
+    if (voice) body = body.slice(voice[0].length);
+    body = body.replace(/\s+/g, ' ').trim();
+    if (!body) continue;
+    paragraphs.push({ start, end: start, text: body, speaker: voice ? voice[1] : '' });
+    guess = start + (body.split(' ').length / 150) * 60;
+  }
+  paragraphs.sort((a, b) => a.start - b.start);
+  paragraphs.forEach((p, i) => {
+    const next = paragraphs[i + 1]?.start;
+    p.end = next !== undefined && next > p.start ? next : p.start + Math.max(5, (p.text.split(' ').length / 150) * 60);
+  });
+  return paragraphs;
+}
+
+// Opens a transcript file in place of what's on screen, and takes notes on it.
+function openTranscript(name, text) {
+  if (isTranscribing() || codeLocked() || !signedIn()) return;
+  const paragraphs = parseTranscript(text);
+  if (!paragraphs.length) {
+    showNotice(`${name} has no text in it.`);
+    return;
+  }
+  if ((transcript.hasText || transcriber.recording.length || board.hasNotes) && !window.confirm(`Open ${name}? It replaces the transcript, recording and notes on screen.`)) return;
+  forgetUndo();
+  showNotice('');
+  player.reset();
+  transcript.clear();
+  transcriber.reset();
+  board.clear();
+  notesEngine.reset();
+  lastPass = null;
+  transcript.importText(paragraphs, name);
+  scroller.scrollTop = 0;
+  renderStats();
+  renderPlayer();
+  refreshControls();
+  if (!notesActive()) toast(notesOffReason() || 'Transcript opened');
+  // Everything is new, so the notes engine works through it from the start.
+  notesEngine.finish();
+}
 
 // ---------------------------------------------------------------------------
 // Transcript actions: copy, save, clear (with undo).
@@ -1500,15 +1619,23 @@ let undoClear = null; // what Clear removed, while its Undo is still offered
 
 clearBtn.addEventListener('click', (event) => {
   if (clearBtn.disabled) return;
-  const saved = { transcript: transcript.snapshot(), transcriber: transcriber.snapshot(), lastPass };
+  const saved = {
+    transcript: transcript.snapshot(),
+    transcriber: transcriber.snapshot(),
+    lastPass,
+    notes: board.snapshot(),
+    notesDone: notesEngine.doneUntil,
+  };
   player.reset();
   transcript.clear();
   transcriber.reset();
+  board.clear();
+  notesEngine.reset();
   lastPass = null;
   renderStats();
   renderPlayer();
   undoClear = saved;
-  toast('Transcript and recording cleared', {
+  toast('Transcript, recording and notes cleared', {
     action: 'Undo',
     duration: 8000,
     onAction: () => {
@@ -1517,10 +1644,15 @@ clearBtn.addEventListener('click', (event) => {
       undoClear = null;
       transcriber.restore(saved.transcriber);
       transcript.restore(saved.transcript);
+      board.restore(saved.notes);
+      notesEngine.reset();
+      notesEngine.skipTo(saved.notesDone);
       lastPass = saved.lastPass;
       renderStats();
       renderPlayer();
-      announce('Transcript and recording restored');
+      renderToolbar();
+      announce('Transcript, recording and notes restored');
+      notesEngine.poke();
       return true;
     },
     onClose: () => {
@@ -1766,7 +1898,13 @@ window.addEventListener('drop', async (event) => {
   event.preventDefault();
   document.body.classList.remove('dragging');
   const file = event.dataTransfer.files[0];
-  if (!file || !engineReady() || !signedIn()) return;
+  if (!file || !signedIn()) return;
+  if (isTextFile(file)) {
+    closeSettings();
+    openTranscript(file.name, await file.text());
+    return;
+  }
+  if (!engineReady()) return;
   closeSettings();
   startFile(file.name, await file.arrayBuffer());
 });
@@ -2142,6 +2280,9 @@ function renderPrefs() {
   $('voices-toggle').checked = prefs.filterVoices !== false;
   $('share-toggle').checked = prefs.shareEngine !== false;
   $('advanced-toggle').checked = advanced();
+  $('notes-toggle').checked = prefs.notesEnabled !== false;
+  applyTranscriptLayout();
+  syncNotes();
   if (voices.enabled !== (prefs.filterVoices !== false)) transcript.renderTurns(voices.setEnabled(prefs.filterVoices !== false));
   // The other view: styles.css shows or hides whole parts; these rewrite their text.
   if (shownAdvanced !== advanced()) {
@@ -2175,6 +2316,10 @@ for (const input of themeInputs) {
 }
 $('stats-toggle').addEventListener('change', (event) => setPrefs({ showStats: event.target.checked }));
 $('advanced-toggle').addEventListener('change', (event) => setPrefs({ advancedSettings: event.target.checked }));
+$('notes-toggle').addEventListener('change', (event) => setPrefs({ notesEnabled: event.target.checked }));
+for (const input of document.querySelectorAll('input[name="notes-provider"]')) {
+  input.addEventListener('change', () => setPrefs({ notesProvider: input.value }));
+}
 $('voices-toggle').addEventListener('change', (event) => setPrefs({ filterVoices: event.target.checked }));
 $('share-toggle').addEventListener('change', (event) => {
   setPrefs({ shareEngine: event.target.checked });
@@ -2318,7 +2463,9 @@ function renderAccount(account) {
 }
 
 function applyAccounts(accounts) {
+  if (accounts) aiAccounts = accounts;
   for (const id of ACCOUNT_IDS) if (accounts?.[id]) renderAccount(accounts[id]);
+  syncNotes();
 }
 
 function refreshAccounts() {
@@ -2492,6 +2639,7 @@ function applyLogin(next) {
   }
   renderGate();
   syncLink();
+  syncNotes();
   playStartupFile();
 }
 
@@ -2825,6 +2973,311 @@ function renderEngine() {
 }
 
 // ---------------------------------------------------------------------------
+// Notes. NotesEngine (notes-core.js) decides when there's enough new transcript
+// to ask the AI account for notes, and the Board (notes.js) draws what comes
+// back. Requests go through the main process (ai.js), which streams the answer
+// back as it's written.
+
+let aiAccounts = null; // the AI accounts' latest status, from the main process
+let notesRequests = 0;
+const notesStreams = new Map(); // request id → onText
+window.tnt.onNotesText(({ id, text }) => notesStreams.get(id)?.(text));
+
+const cleanRemoteError = (err) => String(err?.message || err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+
+async function askNotesModel({ prompt, onText, signal }) {
+  const id = ++notesRequests;
+  notesStreams.set(id, onText);
+  const stop = () => window.tnt.cancelNotes(id).catch(() => {});
+  signal?.addEventListener('abort', stop, { once: true });
+  try {
+    return (await window.tnt.writeNotes(id, prompt)).text;
+  } catch (err) {
+    throw new Error(cleanRemoteError(err));
+  } finally {
+    notesStreams.delete(id);
+    signal?.removeEventListener('abort', stop);
+  }
+}
+
+// Every stretch of the transcript that's kept, oldest first, edits included.
+function notesItems() {
+  const items = [];
+  for (const paragraph of transcript.paragraphs) {
+    if (!paragraph.text || transcript.isIgnored(paragraph)) continue;
+    const view = transcript.viewOf(paragraph);
+    const speaker = view?.role === 'other' ? `${view.label} (not the instructor)` : '';
+    for (const part of paragraph.parts) {
+      if (!part.el.isConnected) continue;
+      const text = part.el.textContent.replace(/\s+/g, ' ').trim();
+      if (text) items.push({ start: part.start, end: part.end, text, speaker });
+    }
+  }
+  return items;
+}
+
+// Which AI account writes the notes: the one picked in Settings if it's signed
+// in, or else whichever is (the main process decides the same way).
+function notesAccount() {
+  const ready = ACCOUNT_IDS.filter((id) => aiAccounts?.[id]?.state === 'signed-in');
+  return ready.includes(prefs.notesProvider) ? prefs.notesProvider : ready[0] || null;
+}
+const notesActive = () => prefs.notesEnabled !== false && signedIn() && Boolean(notesAccount());
+function notesOffReason() {
+  if (prefs.notesEnabled === false) return 'Notes are turned off in Settings.';
+  if (aiAccounts && !notesAccount()) return 'Sign in to Claude or ChatGPT in Settings to have notes drawn.';
+  return '';
+}
+
+const board = new Notes.Board({
+  scroller: $('notes-scroll'),
+  page: $('page'),
+  layer: $('notes-pane'),
+  onChange: () => {
+    renderNotesUi();
+    renderToolbar();
+    renderFollow();
+  },
+  onShowSource: (note) => showSource(note),
+  onHoverSource: (note) => markSource(note),
+  requestEdit: (request) => {
+    if (!notesAccount()) return Promise.reject(new Error('sign in to Claude or ChatGPT in Settings first.'));
+    return askNotesModel(request);
+  },
+  toast: (message, options) => toast(message, { duration: 6000, ...options }),
+  announce: (message) => announce(message),
+  onFollowChange: () => renderFollow(),
+});
+
+const notesEngine = new NotesCore.NotesEngine({
+  request: askNotesModel,
+  getItems: notesItems,
+  getOutline: () => board.outline(),
+  onBlock: (block, source) => board.addBlock(block, source),
+  timers: window,
+});
+// Set after it exists: the engine reports its first state while it's being made.
+notesEngine.onState = () => {
+  renderNotesUi();
+  renderFollow();
+};
+
+function syncNotes() {
+  notesEngine.setEnabled(notesActive());
+  renderNotesProvider();
+  renderNotesUi();
+}
+
+// "Notes by Claude / ChatGPT" in Settings, when both are signed in.
+function renderNotesProvider() {
+  const both = ACCOUNT_IDS.every((id) => aiAccounts?.[id]?.state === 'signed-in');
+  $('notes-provider-row').hidden = !both;
+  const current = notesAccount();
+  for (const input of document.querySelectorAll('input[name="notes-provider"]')) input.checked = input.value === current;
+}
+
+// The line next to the Notes heading, and what the page says while empty.
+function renderNotesUi() {
+  const status = $('notes-status');
+  const text = $('notes-status-text');
+  const account = notesAccount();
+  const model = account ? aiAccounts[account].modelName : '';
+  const { state, message } = notesEngine;
+  let line = '';
+  let kind = state;
+  if (!notesActive()) {
+    line = prefs.notesEnabled === false ? 'Off' : '';
+    kind = 'off';
+  } else if (state === 'writing') {
+    line = 'Writing…';
+  } else if (state === 'error') {
+    line = say(`Couldn’t reach ${aiAccounts[account].name}. Trying again shortly.`, `${cleanRemoteError(message)} Trying again shortly.`);
+  } else if (mode !== 'idle') {
+    line = 'Listening';
+  }
+  status.dataset.state = kind;
+  status.title = model && notesActive() ? `Notes by ${model}${state === 'error' ? `\n${cleanRemoteError(message)}` : ''}` : '';
+  if (text.textContent !== line) text.textContent = line;
+  $('notes-retry').hidden = !(notesActive() && state === 'error');
+
+  const empty = $('notes-empty');
+  const hasPage = board.hasNotes || board.sections.length > 0;
+  empty.hidden = hasPage;
+  if (hasPage) return;
+  const button = $('notes-empty-btn');
+  let title = 'Your notes go here';
+  let body = 'Press Record, or drop in a recording or a transcript. Notes are drawn here as the lecture goes.';
+  let action = '';
+  if (prefs.notesEnabled === false) {
+    body = 'Notes are turned off. The transcript still works.';
+    action = 'Turn on notes';
+  } else if (aiAccounts && !account) {
+    body = 'Sign in to Claude or ChatGPT, on your own plan, and notes are drawn here as the lecture goes.';
+    action = 'Sign in';
+  } else if (mode !== 'idle' || transcript.hasText) {
+    title = 'Listening…';
+    body = 'The first notes appear after the first few sentences.';
+  }
+  $('notes-empty-title').textContent = title;
+  $('notes-empty-text').textContent = body;
+  button.hidden = !action;
+  button.textContent = action;
+}
+
+$('notes-empty-btn').addEventListener('click', () => {
+  if (prefs.notesEnabled === false) setPrefs({ notesEnabled: true });
+  else openSettings('ai-group');
+});
+$('notes-retry').addEventListener('click', () => notesEngine.retry());
+
+// "Follow the notes": the page stopped following the pen because the student scrolled away.
+function renderFollow() {
+  // Only while notes are being written: otherwise there's nothing to follow.
+  const writing = notesEngine.state === 'writing' || board.pen.busy;
+  $('follow-btn').hidden = board.following || !board.hasNotes || !writing;
+}
+$('follow-btn').addEventListener('click', () => board.jumpToLatest());
+
+// The transcript a note came from: marked while the note is hovered, and
+// scrolled to (with a flash) from the note's time button.
+let sourceMarked = [];
+const paragraphEnd = (paragraph) => paragraph.parts.at(-1)?.end ?? paragraph.start;
+function sourceParagraphs(note) {
+  if (!note?.source) return [];
+  const { start, end } = note.source;
+  return transcript.paragraphs.filter((p) => p.text && p.start < end - 0.01 && paragraphEnd(p) > start + 0.01);
+}
+
+function markSource(note) {
+  for (const p of sourceMarked) p.row.classList.remove('source');
+  sourceMarked = sourceParagraphs(note);
+  for (const p of sourceMarked) p.row.classList.add('source');
+}
+
+function showSource(note) {
+  const paragraphs = sourceParagraphs(note);
+  if (!paragraphs.length) {
+    toast('That part of the transcript isn’t here anymore.');
+    return;
+  }
+  if (!transcriptOpen()) setTranscriptOpen(true);
+  paragraphs[0].row.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
+  for (const p of paragraphs) {
+    p.row.classList.remove('flash');
+    void p.row.offsetWidth;
+    p.row.classList.add('flash');
+    setTimeout(() => p.row.classList.remove('flash'), 1700);
+  }
+}
+
+// Copying and saving the notes.
+let copyNotesTimer = null;
+$('copy-notes-btn').addEventListener('click', async () => {
+  const button = $('copy-notes-btn');
+  try {
+    await navigator.clipboard.writeText(board.plainText());
+  } catch (err) {
+    showNotice(`Couldn't copy the notes: ${err.message}`);
+    return;
+  }
+  button.classList.add('done');
+  announce('Notes copied');
+  clearTimeout(copyNotesTimer);
+  copyNotesTimer = setTimeout(() => button.classList.remove('done'), 1500);
+});
+
+// The notes styles, so a saved page looks like the app's.
+function notesCss() {
+  const sheet = [...document.styleSheets].find((s) => /notes\.css$/.test(s.href || ''));
+  try {
+    return [...(sheet?.cssRules || [])].map((rule) => rule.cssText).filter((text) => !text.startsWith('@font-face')).join('\n');
+  } catch {
+    return '';
+  }
+}
+
+$('save-notes-btn').addEventListener('click', async () => {
+  let result;
+  try {
+    const fonts = await window.tnt.getNoteFonts();
+    const html = board.toHTML({ title: transcript.title('notes'), css: notesCss(), fonts });
+    result = await window.tnt.saveNotes(html, transcript.title('notes'));
+  } catch (err) {
+    result = { ok: false, message: cleanRemoteError(err) };
+  }
+  if (result.ok) toast(`Saved ${result.name}`);
+  else if (!result.canceled) showNotice(`Couldn't save the notes: ${result.message}`);
+});
+
+// The transcript column: shown or hidden (the button at the top left), and how
+// wide (drag its edge). In a narrow window it slides over the notes instead, and
+// starts hidden.
+const workspace = $('workspace');
+const narrowWindow = matchMedia('(max-width: 820px)');
+let narrowOpen = false;
+const transcriptOpen = () => (narrowWindow.matches ? narrowOpen : prefs.transcriptOpen !== false);
+
+function setTranscriptOpen(open) {
+  if (narrowWindow.matches) {
+    narrowOpen = open;
+    applyTranscriptLayout();
+  } else {
+    setPrefs({ transcriptOpen: open });
+  }
+}
+
+function applyTranscriptLayout(width = prefs.transcriptWidth || 340) {
+  document.documentElement.style.setProperty('--transcript-w', `${width}px`);
+  const open = transcriptOpen();
+  document.body.classList.toggle('transcript-closed', !open);
+  const toggle = $('transcript-toggle');
+  toggle.setAttribute('aria-expanded', String(open));
+  toggle.title = open ? 'Hide the transcript' : 'Show the transcript';
+  $('transcript-pane').inert = !open;
+  $('splitter').setAttribute('aria-valuenow', String(width));
+}
+
+$('transcript-toggle').addEventListener('click', () => setTranscriptOpen(!transcriptOpen()));
+narrowWindow.addEventListener('change', () => {
+  narrowOpen = false;
+  applyTranscriptLayout();
+});
+
+const widthLimits = () => [240, Math.max(240, Math.min(640, workspace.clientWidth - 380))];
+let dragWidth = null;
+$('splitter').addEventListener('pointerdown', (event) => {
+  if (event.button !== 0) return;
+  event.preventDefault();
+  const splitter = $('splitter');
+  splitter.setPointerCapture(event.pointerId);
+  workspace.classList.add('resizing');
+  const left = workspace.getBoundingClientRect().left;
+  const move = (e) => {
+    const [min, max] = widthLimits();
+    dragWidth = Math.round(Math.min(max, Math.max(min, e.clientX - left)));
+    applyTranscriptLayout(dragWidth);
+  };
+  const up = () => {
+    splitter.removeEventListener('pointermove', move);
+    splitter.removeEventListener('pointerup', up);
+    splitter.removeEventListener('pointercancel', up);
+    workspace.classList.remove('resizing');
+    if (dragWidth !== null) setPrefs({ transcriptWidth: dragWidth });
+    dragWidth = null;
+  };
+  splitter.addEventListener('pointermove', move);
+  splitter.addEventListener('pointerup', up);
+  splitter.addEventListener('pointercancel', up);
+});
+$('splitter').addEventListener('keydown', (event) => {
+  if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+  event.preventDefault();
+  const [min, max] = widthLimits();
+  const width = Math.min(max, Math.max(min, (prefs.transcriptWidth || 340) + (event.key === 'ArrowRight' ? 20 : -20)));
+  setPrefs({ transcriptWidth: width });
+});
+
+// ---------------------------------------------------------------------------
 // Live readouts: level bars, timer, file progress, lag and playback, a few times a second.
 
 const WAVE_BARS = 24;
@@ -2858,6 +3311,7 @@ setInterval(() => {
   if ((transcriber.recording.length > 0) !== toolbarHasAudio) renderToolbar();
   renderPlayer();
   renderJump();
+  renderFollow();
 }, 150);
 
 window.tnt.onStatus(applyStatus);

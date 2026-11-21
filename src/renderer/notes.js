@@ -1,0 +1,2662 @@
+'use strict';
+
+// The notes page: the canvas to the right of the transcript, where notes are
+// drawn in handwriting as the lecture goes.
+//
+// Notes come in as blocks from NotesEngine (notes-core.js): a <section> starts a
+// new topic, a <note> is one note, an <add> continues an earlier note. Each note
+// is turned into ordinary HTML (and SVG for diagrams, charts and boxes), laid out
+// in its section, and then drawn by the Pen: words appear left to right as if
+// written, and lines are drawn stroke by stroke, with a small pencil following
+// along.
+//
+// The student can click a note to edit it by hand or ask the AI to redo it, drag
+// it anywhere on the page, delete it, and undo any of that (Ctrl/Cmd+Z while the
+// page has focus).
+
+(function (root) {
+  const Core = root.NotesCore;
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  // The page is laid out at this width and scaled to fit the pane, so a note stays
+  // where it was put whatever the window size.
+  const PAGE_W = 960;
+  const MARGIN = 44;
+  const COL_GAP = 36;
+  const COL_W = (PAGE_W - MARGIN * 2 - COL_GAP) / 2;
+  const WIDE_W = PAGE_W - MARGIN * 2;
+  const NOTE_GAP = 30;
+  const SECTION_GAP = 44;
+  const TOP = 36;
+  const PAGE_PAD = 260; // room under the last note, to scroll and drag into
+
+  const HAND = '"TNT Hand", "Segoe Print", "Bradley Hand", cursive';
+  const PRINT = '"TNT Print", "Segoe Print", "Bradley Hand", cursive';
+  const LABEL_FONT = `20px ${PRINT}`;
+  const EDGE_FONT = `17px ${PRINT}`;
+  const LABEL_LINE = 24;
+  const LABEL_MAX = 160;
+
+  // How fast the pen writes, and how long one note may take at most.
+  const MS_PER_CHAR = 30;
+  const WORD_MIN = 70;
+  const WORD_MAX = 420;
+  const WORD_GAP = 26;
+  const STROKE_MS_PER_PX = 1.6;
+  const STROKE_MIN = 110;
+  const STROKE_MAX = 800;
+  const BUDGET = { section: 1300, text: 4200, diagram: 6500, chart: 4500, table: 4500, code: 4000 };
+
+  const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+  const PLACEHOLDER = '…'; // the text a new note of your own starts with
+  const oneLine = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
+  const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
+  const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
+
+  function h(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+
+  function svg(tag, attrs = {}) {
+    const el = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v);
+    return el;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Reading a note. The model's markup is parsed by the browser into an inert
+  // document, and only known tags with no attributes are kept, so nothing it
+  // writes can run, load anything or style the page.
+
+  const BODY_TAGS = {
+    P: 'p', UL: 'ul', OL: 'ol', LI: 'li', B: 'b', STRONG: 'b', I: 'i', EM: 'i', U: 'u', MARK: 'mark', CODE: 'code',
+    M: 'm', EQ: 'eq', BR: 'br', TABLE: 'table', THEAD: 'thead', TBODY: 'tbody', TR: 'tr', TH: 'th', TD: 'td',
+    SUB: 'sub', SUP: 'sup',
+  };
+  const BLOCKISH = new Set(['DIV', 'SECTION', 'ARTICLE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE', 'HEADER', 'FOOTER', 'DL', 'DT', 'DD']);
+  const DROP = new Set([
+    'SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'SVG', 'MATH', 'TEMPLATE', 'NOSCRIPT', 'TEXTAREA', 'SELECT',
+    'BUTTON', 'INPUT', 'IMG', 'VIDEO', 'AUDIO', 'CANVAS', 'LINK', 'META', 'NODE', 'EDGE', 'POINT', 'TITLE', 'HEAD',
+  ]);
+  const SHAPES = ['box', 'round', 'diamond', 'circle'];
+  const CHART_KINDS = ['bar', 'line', 'pie'];
+
+  // Copies `from`'s children into `to`, keeping only what notes may contain.
+  // Rendered formulas (data-tex) go back to their LaTeX.
+  function cleanInto(from, to) {
+    for (const child of [...from.childNodes]) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        to.append(child.textContent.replace(/\u00a0/g, ' '));
+        continue;
+      }
+      if (child.nodeType !== Node.ELEMENT_NODE) continue;
+      if (child.dataset?.tex !== undefined) {
+        const tag = child.classList.contains('mx-display') ? 'eq' : 'm';
+        to.append(Object.assign(document.createElement(tag), { textContent: child.dataset.tex }));
+        continue;
+      }
+      if (child.dataset?.deco !== undefined) continue; // bullets, numbers and other drawn marks
+      const name = child.tagName.toUpperCase();
+      if (DROP.has(name)) continue;
+      const tag = BODY_TAGS[name];
+      if (!tag) {
+        if (BLOCKISH.has(name)) {
+          const p = document.createElement('p');
+          cleanInto(child, p);
+          if (oneLine(p.textContent)) to.append(p);
+        } else {
+          cleanInto(child, to);
+        }
+        continue;
+      }
+      const el = document.createElement(tag);
+      if (tag === 'td' || tag === 'th') {
+        for (const a of ['colspan', 'rowspan']) {
+          const n = parseInt(child.getAttribute(a), 10);
+          if (n > 1 && n <= 12) el.setAttribute(a, String(n));
+        }
+      }
+      if (tag === 'm' || tag === 'eq') el.textContent = child.textContent;
+      else cleanInto(child, el);
+      to.append(el);
+    }
+    return to;
+  }
+
+  // A note's data: { type, title, html, diagram, chart, code }. `html` is the
+  // cleaned body (text, lists, formulas, tables, a caption).
+  function parseNote(markup) {
+    const doc = new DOMParser().parseFromString(`<body>${Core.prepareMarkup(markup)}</body>`, 'text/html');
+    const noteEl = doc.querySelector('note') || doc.body;
+    const type = Core.NOTE_TYPES.includes(noteEl.getAttribute?.('type')) ? noteEl.getAttribute('type') : 'summary';
+    const data = { type, title: clip(oneLine(noteEl.getAttribute?.('title') || ''), 90), html: '' };
+    if (type === 'diagram') {
+      const nodes = [];
+      const seen = new Set();
+      [...noteEl.querySelectorAll('node')].forEach((n, i) => {
+        let id = oneLine(n.getAttribute('id')) || `n${i + 1}`;
+        while (seen.has(id)) id += "'";
+        seen.add(id);
+        const shape = SHAPES.includes(n.getAttribute('shape')) ? n.getAttribute('shape') : 'box';
+        nodes.push({ id, label: clip(oneLine(n.textContent) || oneLine(n.getAttribute('label')) || id, 80), shape });
+      });
+      const edges = [...noteEl.querySelectorAll('edge')].map((e) => ({
+        from: oneLine(e.getAttribute('from')),
+        to: oneLine(e.getAttribute('to')),
+        label: clip(oneLine(e.getAttribute('label') || e.textContent), 40),
+      }));
+      for (const edge of edges) {
+        for (const id of [edge.from, edge.to]) {
+          if (id && !seen.has(id)) {
+            seen.add(id);
+            nodes.push({ id, label: id, shape: 'box' });
+          }
+        }
+      }
+      data.diagram = {
+        direction: noteEl.getAttribute('direction') === 'right' ? 'right' : 'down',
+        nodes: nodes.slice(0, 24),
+        edges: edges.filter((e) => e.from && e.to).slice(0, 48),
+      };
+    }
+    if (type === 'chart') {
+      const points = [...noteEl.querySelectorAll('point')]
+        .map((p) => ({ label: clip(oneLine(p.getAttribute('label') || p.textContent), 30), value: parseFloat(String(p.getAttribute('value')).replace(/[^0-9.eE+-]/g, '')) }))
+        .filter((p) => Number.isFinite(p.value))
+        .slice(0, 16);
+      data.chart = {
+        kind: CHART_KINDS.includes(noteEl.getAttribute('kind')) ? noteEl.getAttribute('kind') : 'bar',
+        x: clip(oneLine(noteEl.getAttribute('x')), 40),
+        y: clip(oneLine(noteEl.getAttribute('y')), 40),
+        points,
+      };
+    }
+    if (type === 'code') {
+      const pre = noteEl.querySelector('pre');
+      data.code = {
+        lang: clip(oneLine(noteEl.getAttribute('lang')), 20),
+        text: (pre ? pre.textContent : noteEl.textContent).replace(/^\n+/, '').replace(/\s+$/, '').replace(/\t/g, '    ').slice(0, 4000),
+      };
+    }
+    for (const el of noteEl.querySelectorAll('node, edge, point, pre')) el.remove();
+    const body = cleanInto(noteEl, document.createElement('div'));
+    // Loose text at the top level becomes a paragraph.
+    tidyBlocks(body);
+    data.html = body.innerHTML;
+    return data;
+  }
+
+  const INLINE = new Set(['B', 'I', 'U', 'MARK', 'CODE', 'M', 'BR', 'SUB', 'SUP']);
+  function tidyBlocks(body) {
+    let p = null;
+    for (const child of [...body.childNodes]) {
+      const inline = child.nodeType === Node.TEXT_NODE || INLINE.has(child.tagName);
+      if (inline) {
+        if (child.nodeType === Node.TEXT_NODE && !child.textContent.trim() && !p) {
+          child.remove();
+          continue;
+        }
+        if (!p) {
+          p = document.createElement('p');
+          body.insertBefore(p, child);
+        }
+        p.append(child);
+      } else {
+        p = null;
+        if (child.tagName === 'LI') {
+          const ul = document.createElement('ul');
+          body.insertBefore(ul, child);
+          ul.append(child);
+        }
+      }
+    }
+    for (const el of body.querySelectorAll('p, li')) if (!oneLine(el.textContent) && !el.querySelector('m, eq')) el.remove();
+  }
+
+  const escapeAttr = (text) => String(text).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+
+  // Back to the model's markup, for prompts (asking for changes, and the outline).
+  function toMarkup(data) {
+    const attrs = [`type="${data.type}"`, `title="${escapeAttr(data.title)}"`];
+    let inner = '';
+    if (data.diagram) {
+      attrs.push(`direction="${data.diagram.direction}"`);
+      inner += data.diagram.nodes.map((n) => `<node id="${escapeAttr(n.id)}" shape="${n.shape}">${Core.escapeText(n.label)}</node>`).join('');
+      inner += data.diagram.edges.map((e) => `<edge from="${escapeAttr(e.from)}" to="${escapeAttr(e.to)}"${e.label ? ` label="${escapeAttr(e.label)}"` : ''}/>`).join('');
+    }
+    if (data.chart) {
+      attrs.push(`kind="${data.chart.kind}"`);
+      if (data.chart.x) attrs.push(`x="${escapeAttr(data.chart.x)}"`);
+      if (data.chart.y) attrs.push(`y="${escapeAttr(data.chart.y)}"`);
+      inner += data.chart.points.map((p) => `<point label="${escapeAttr(p.label)}" value="${p.value}"/>`).join('');
+    }
+    if (data.code) {
+      if (data.code.lang) attrs.push(`lang="${escapeAttr(data.code.lang)}"`);
+      inner += `<pre>${Core.escapeText(data.code.text)}</pre>`;
+    }
+    inner += data.html;
+    return `<note ${attrs.join(' ')}>${inner}</note>`;
+  }
+
+  // What a note says, in one line, for the outline the model gets.
+  function gist(data) {
+    const parts = [];
+    if (data.diagram) parts.push(data.diagram.edges.length ? data.diagram.edges.map((e) => `${labelOf(data, e.from)} → ${labelOf(data, e.to)}`).join('; ') : data.diagram.nodes.map((n) => n.label).join(', '));
+    if (data.chart) parts.push(data.chart.points.map((p) => `${p.label} ${p.value}`).join(', '));
+    if (data.code) parts.push(data.code.text.split('\n').slice(0, 3).join(' / '));
+    const t = document.createElement('template');
+    t.innerHTML = data.html;
+    for (const li of t.content.querySelectorAll('li')) li.prepend('• ');
+    for (const m of t.content.querySelectorAll('m, eq')) m.textContent = ` ${m.textContent} `;
+    parts.push(t.content.textContent);
+    return oneLine(parts.join(' '));
+  }
+  const labelOf = (data, id) => data.diagram.nodes.find((n) => n.id === id)?.label || id;
+
+  // A note as plain text, for copying: one line per bullet, formulas written
+  // out, tables as rows.
+  function plainText(data) {
+    const lines = [];
+    if (data.title) lines.push(data.type === 'tip' ? `! ${data.title}` : data.type === 'example' ? `Example: ${data.title}` : data.title);
+    if (data.diagram) {
+      for (const e of data.diagram.edges) lines.push(`${labelOf(data, e.from)} → ${labelOf(data, e.to)}${e.label ? ` (${e.label})` : ''}`);
+      if (!data.diagram.edges.length) lines.push(data.diagram.nodes.map((n) => n.label).join(', '));
+    }
+    if (data.chart) for (const p of data.chart.points) lines.push(`${p.label}: ${p.value}`);
+    if (data.code) lines.push(data.code.text);
+    const t = document.createElement('template');
+    t.innerHTML = data.html;
+    const inline = (node) => {
+      let out = '';
+      for (const child of node.childNodes) {
+        if (child.nodeType === Node.TEXT_NODE) out += child.textContent;
+        else if (child.tagName === 'M' || child.tagName === 'EQ') out += Core.texToText(Core.parseTex(child.textContent)).replace(/\s+/g, ' ').trim();
+        else if (child.tagName === 'BR') out += ' ';
+        else if (child.tagName !== 'UL' && child.tagName !== 'OL') out += inline(child);
+      }
+      return oneLine(out);
+    };
+    const walk = (node, depth) => {
+      for (const child of node.childNodes) {
+        if (child.nodeType === Node.TEXT_NODE) {
+          if (child.textContent.trim()) lines.push(oneLine(child.textContent));
+        } else if (child.tagName === 'UL' || child.tagName === 'OL') {
+          [...child.children].forEach((li, i) => {
+            lines.push(`${'  '.repeat(depth)}${child.tagName === 'OL' ? `${i + 1}.` : '•'} ${inline(li)}`);
+            walk({ childNodes: [...li.children].filter((c) => c.tagName === 'UL' || c.tagName === 'OL') }, depth + 1);
+          });
+        } else if (child.tagName === 'TABLE') {
+          for (const tr of child.querySelectorAll('tr')) lines.push([...tr.children].map(inline).join(' | '));
+        } else if (child.tagName === 'EQ') {
+          lines.push(`  ${inline({ childNodes: [child] })}`);
+        } else {
+          const text = inline(child);
+          if (text) lines.push(text);
+        }
+      }
+    };
+    walk(t.content, 0);
+    return lines.join('\n');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Turning a note into handwriting. Every word is its own span (.w) so the pen
+  // can write it; everything drawn (bullets, boxes, lines) goes into `ops` in
+  // the order the pen should draw it.
+
+  class Drawing {
+    constructor(seed) {
+      this.ops = [];
+      this.after = []; // run once the note is on the page and laid out
+      this.rand = Core.createRandom(seed);
+    }
+
+    // Adds `text` to `parent` as word spans.
+    words(parent, text, { className = 'w' } = {}) {
+      for (const part of String(text).split(/(\s+)/)) {
+        if (!part) continue;
+        if (/^\s+$/.test(part)) {
+          parent.append(' ');
+          continue;
+        }
+        const span = h('span', className, part);
+        parent.append(span);
+        this.ops.push({ kind: 'wipe', el: span, chars: part.length });
+      }
+    }
+
+    // A mark drawn as one stroke (a bullet, an underline), as an SVG in the flow.
+    mark(parent, className, path, w, h2) {
+      const s = svg('svg', { class: className, width: w, height: h2, viewBox: `0 0 ${w} ${h2}`, 'aria-hidden': 'true' });
+      s.dataset.deco = '';
+      const p = svg('path', { d: path });
+      s.append(p);
+      parent.append(s);
+      this.ops.push({ kind: 'stroke', el: p });
+      return s;
+    }
+  }
+
+  // Inline content (text, bold, highlights, formulas) from cleaned DOM.
+  function drawInline(from, to, d) {
+    for (const child of from.childNodes) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        d.words(to, child.textContent);
+        continue;
+      }
+      const tag = child.tagName;
+      if (tag === 'M') {
+        to.append(drawMath(child.textContent, false, d));
+        continue;
+      }
+      if (tag === 'EQ') {
+        to.append(drawMath(child.textContent, true, d));
+        continue;
+      }
+      if (tag === 'BR') {
+        to.append(document.createElement('br'));
+        continue;
+      }
+      const el = document.createElement(tag.toLowerCase());
+      to.append(el);
+      if (tag === 'MARK') {
+        // The highlighter goes over the words after they're written.
+        const before = d.ops.length;
+        drawInline(child, el, d);
+        el.classList.add('marker');
+        d.ops.splice(d.ops.length, 0, { kind: 'marker', el, chars: Math.max(4, d.ops.length - before) });
+        continue;
+      }
+      drawInline(child, el, d);
+    }
+  }
+
+  // Block content: paragraphs, lists, formulas, tables.
+  function drawBlocks(html, to, d) {
+    const t = document.createElement('template');
+    t.innerHTML = html;
+    for (const child of t.content.childNodes) {
+      if (child.nodeType === Node.TEXT_NODE) {
+        if (child.textContent.trim()) {
+          const p = h('p');
+          d.words(p, child.textContent);
+          to.append(p);
+        }
+        continue;
+      }
+      const tag = child.tagName;
+      if (tag === 'UL' || tag === 'OL') to.append(drawList(child, tag === 'OL', d));
+      else if (tag === 'EQ') to.append(drawMath(child.textContent, true, d));
+      else if (tag === 'TABLE') to.append(drawTable(child, d));
+      else {
+        const p = h('p');
+        drawInline(child.tagName === 'P' ? child : wrapIn(child), p, d);
+        to.append(p);
+      }
+    }
+  }
+
+  const wrapIn = (node) => {
+    const span = document.createElement('span');
+    span.append(node.cloneNode(true));
+    return span;
+  };
+
+  function drawList(list, numbered, d, start = 1) {
+    const out = h(numbered ? 'ol' : 'ul', 'hand-list');
+    let n = start;
+    for (const li of list.children) {
+      if (li.tagName !== 'LI') continue;
+      out.append(drawItem(li, numbered ? n++ : null, d));
+    }
+    return out;
+  }
+
+  function drawItem(li, number, d) {
+    const item = h('li');
+    if (number === null) {
+      // A short dash-like stroke for a bullet.
+      const r = d.rand;
+      const y = 7 + (r() - 0.5) * 1.5;
+      d.mark(item, 'bullet', Core.roughLine(r, 2, y, 9 + r() * 2, y - 0.6 + r(), { wobble: 0.6 }), 14, 14);
+    } else {
+      const num = h('span', 'num');
+      num.dataset.deco = '';
+      d.words(num, `${number}.`, { className: 'w num-w' });
+      item.append(num);
+    }
+    const text = h('span', 'li-text');
+    // Nested lists inside an item.
+    const inline = document.createElement('span');
+    const nested = [];
+    for (const child of li.childNodes) {
+      if (child.nodeType === Node.ELEMENT_NODE && (child.tagName === 'UL' || child.tagName === 'OL')) nested.push(child);
+      else inline.append(child.cloneNode(true));
+    }
+    drawInline(inline, text, d);
+    item.append(text);
+    for (const sub of nested) item.append(drawList(sub, sub.tagName === 'OL', d));
+    return item;
+  }
+
+  // A table, with its grid drawn by hand once the cells are laid out.
+  function drawTable(table, d) {
+    const wrap = h('div', 'hand-table');
+    const out = h('table');
+    wrap.append(out);
+    const rows = [...table.querySelectorAll('tr')].slice(0, 20);
+    const gridAt = d.ops.length; // the grid is drawn before the cells are written
+    for (const tr of rows) {
+      const row = h('tr');
+      for (const cell of [...tr.children].slice(0, 8)) {
+        if (cell.tagName !== 'TD' && cell.tagName !== 'TH') continue;
+        const c = h(cell.tagName.toLowerCase());
+        for (const a of ['colspan', 'rowspan']) if (cell.getAttribute(a)) c.setAttribute(a, cell.getAttribute(a));
+        drawInline(cell, c, d);
+        row.append(c);
+      }
+      out.append(row);
+    }
+    d.after.push(() => {
+      const s = svg('svg', { class: 'grid', 'aria-hidden': 'true' });
+      s.dataset.deco = '';
+      const box = out.getBoundingClientRect();
+      const zoom = box.width / Math.max(1, out.offsetWidth) || 1;
+      const W = out.offsetWidth;
+      const H = out.offsetHeight;
+      s.setAttribute('width', W + 8);
+      s.setAttribute('height', H + 8);
+      s.setAttribute('viewBox', `-4 -4 ${W + 8} ${H + 8}`);
+      const strokes = [];
+      const r = d.rand;
+      const rowsEls = [...out.rows];
+      // A line under each row but the last, and between columns of the first row.
+      rowsEls.forEach((rowEl, i) => {
+        if (i === rowsEls.length - 1) return;
+        const y = (rowEl.getBoundingClientRect().bottom - box.top) / zoom;
+        strokes.push(svg('path', { d: Core.roughLine(r, 0, y, W, y), class: i === 0 ? 'strong' : '' }));
+      });
+      const first = rowsEls[0];
+      if (first) {
+        [...first.cells].slice(0, -1).forEach((cell) => {
+          const x = (cell.getBoundingClientRect().right - box.left) / zoom;
+          strokes.push(svg('path', { d: Core.roughLine(r, x, 0, x, H) }));
+        });
+      }
+      strokes.push(svg('path', { d: Core.roughRect(r, 0, 0, W, H), class: 'strong' }));
+      s.append(...strokes);
+      wrap.append(s);
+      d.ops.splice(gridAt, 0, ...strokes.map((el) => ({ kind: 'stroke', el })));
+    });
+    return wrap;
+  }
+
+  // A formula, from LaTeX. `display` puts it on its own line.
+  function drawMath(tex, display, d) {
+    const el = h('span', display ? 'mx mx-display' : 'mx');
+    el.dataset.tex = tex;
+    let ast;
+    try {
+      ast = Core.parseTex(tex);
+    } catch {
+      ast = { t: 'row', items: [{ t: 'sym', v: tex, kind: 'text' }] };
+    }
+    el.append(drawTex(ast, d));
+    return el;
+  }
+
+  const ACCENT_MARKS = { bar: '‾', hat: '^', vec: '→', dot: '˙', ddot: '¨', tilde: '~', under: '_' };
+
+  function drawTex(node, d) {
+    switch (node.t) {
+      case 'row': {
+        const span = h('span', 'mx-row');
+        for (const item of node.items) span.append(drawTex(item, d));
+        return span;
+      }
+      case 'sym': {
+        const span = h('span', `w mx-${node.kind}`, node.v);
+        d.ops.push({ kind: 'wipe', el: span, chars: node.v.length });
+        return span;
+      }
+      case 'space': {
+        const span = h('span', 'mx-space');
+        span.style.width = `${node.w}em`;
+        return span;
+      }
+      case 'br':
+        return h('span', 'mx-br');
+      case 'frac': {
+        const span = h('span', 'mx-frac');
+        const num = h('span', 'mx-num-part');
+        num.append(drawTex(node.num, d));
+        span.append(num);
+        if (!node.noBar) {
+          const bar = h('span', 'w mx-bar');
+          d.ops.push({ kind: 'wipe', el: bar, chars: 3 });
+          span.append(bar);
+        }
+        const den = h('span', 'mx-den-part');
+        den.append(drawTex(node.den, d));
+        span.append(den);
+        return span;
+      }
+      case 'scripts': {
+        const span = h('span', 'mx-scripts');
+        span.append(drawTex(node.base, d));
+        const stack = h('span', node.sup && node.sub ? 'mx-both' : node.sup ? 'mx-sup' : 'mx-sub');
+        if (node.sup) {
+          const sup = h('span', 'mx-sup-part');
+          sup.append(drawTex(node.sup, d));
+          stack.append(sup);
+        }
+        if (node.sub) {
+          const sub = h('span', 'mx-sub-part');
+          sub.append(drawTex(node.sub, d));
+          stack.append(sub);
+        }
+        span.append(stack);
+        return span;
+      }
+      case 'big':
+      case 'limits': {
+        const span = h('span', node.t === 'big' ? 'mx-big' : 'mx-big mx-lim');
+        if (node.sup) {
+          const up = h('span', 'mx-limit');
+          up.append(drawTex(node.sup, d));
+          span.append(up);
+        }
+        const op = h('span', `w ${node.t === 'big' ? 'mx-bigop' : 'mx-fn'}`, node.v);
+        d.ops.push({ kind: 'wipe', el: op, chars: 2 });
+        span.append(op);
+        if (node.sub) {
+          const down = h('span', 'mx-limit');
+          down.append(drawTex(node.sub, d));
+          span.append(down);
+        }
+        return span;
+      }
+      case 'sqrt': {
+        const span = h('span', 'mx-sqrt');
+        if (node.index) {
+          const index = h('span', 'mx-index');
+          index.append(drawTex(node.index, d));
+          span.append(index);
+        }
+        const radical = h('span', 'w mx-radical', '√');
+        d.ops.push({ kind: 'wipe', el: radical, chars: 1 });
+        const body = h('span', 'mx-sqrt-body');
+        const line = h('span', 'w mx-vinculum');
+        d.ops.push({ kind: 'wipe', el: line, chars: 3 });
+        body.append(line, drawTex(node.body, d));
+        span.append(radical, body);
+        return span;
+      }
+      case 'accent': {
+        const span = h('span', `mx-accent mx-accent-${node.kind}`);
+        const body = drawTex(node.body, d);
+        const mark = h('span', 'w mx-accent-mark', ACCENT_MARKS[node.kind] || '');
+        d.ops.push({ kind: 'wipe', el: mark, chars: 1 });
+        span.append(body, mark);
+        return span;
+      }
+      case 'fence': {
+        const span = h('span', 'mx-fence');
+        const open = h('span', 'w mx-delim', node.open);
+        d.ops.push({ kind: 'wipe', el: open, chars: 1 });
+        const body = drawTex(node.body, d);
+        const close = h('span', 'w mx-delim', node.close);
+        d.ops.push({ kind: 'wipe', el: close, chars: 1 });
+        span.append(open, body, close);
+        d.after.push(() => stretchDelimiters(span, body, [open, close]));
+        return span;
+      }
+      case 'matrix': {
+        const span = h('span', 'mx-fence');
+        const open = h('span', 'w mx-delim', node.open);
+        if (node.open) d.ops.push({ kind: 'wipe', el: open, chars: 1 });
+        const grid = h('span', `mx-matrix${node.align === 'left' ? ' mx-left' : ''}`);
+        const columns = Math.max(1, ...node.rows.map((r) => r.length));
+        grid.style.gridTemplateColumns = `repeat(${columns}, auto)`;
+        for (const r of node.rows) {
+          for (let c = 0; c < columns; c++) {
+            const cell = h('span', 'mx-cell');
+            if (r[c]) cell.append(drawTex(r[c], d));
+            grid.append(cell);
+          }
+        }
+        const close = h('span', 'w mx-delim', node.close);
+        if (node.close) d.ops.push({ kind: 'wipe', el: close, chars: 1 });
+        span.append(open, grid, close);
+        d.after.push(() => stretchDelimiters(span, grid, [open, close]));
+        return span;
+      }
+      default:
+        return h('span');
+    }
+  }
+
+  // Tall brackets around tall content: scaled to its height.
+  function stretchDelimiters(span, body, delims) {
+    const height = body.offsetHeight;
+    for (const delim of delims) {
+      if (!delim.textContent) continue;
+      const own = delim.offsetHeight || 1;
+      const scale = height / own;
+      if (scale > 1.25) {
+        delim.style.transform = `scaleY(${Math.min(scale, 6).toFixed(2)})`;
+        delim.classList.add('stretched');
+      }
+    }
+  }
+
+  // --- Diagrams ---------------------------------------------------------------
+
+  let measurer = null;
+  function measureText(text, font = LABEL_FONT) {
+    measurer ??= document.createElement('canvas').getContext('2d');
+    measurer.font = font;
+    return measurer.measureText(text).width;
+  }
+
+  // Lays out and draws a diagram. Labels are HTML on top of the SVG so the pen
+  // writes them like any other words.
+  function drawDiagram(data, d) {
+    const { nodes, edges, direction } = data.diagram;
+    const box = h('div', 'diagram');
+    const sized = nodes.map((n) => {
+      const lines = Core.wrapText(n.label, n.shape === 'circle' ? 70 : LABEL_MAX, (t) => measureText(t));
+      const textW = Math.max(16, ...lines.map((l) => measureText(l)));
+      const textH = lines.length * LABEL_LINE;
+      let w = textW + 26;
+      let hh = textH + 16;
+      if (n.shape === 'diamond') {
+        w = textW * 1.45 + 30;
+        hh = textH * 1.5 + 26;
+      } else if (n.shape === 'circle') {
+        w = hh = Math.max(textW + 18, textH + 14, 40);
+      } else if (n.shape === 'round') {
+        w = textW + 36;
+      }
+      return { ...n, lines, w, h: hh };
+    });
+    // Arrow labels need room between the rows (or columns) they sit between.
+    const labelW = Math.max(0, ...edges.map((e) => (e.label ? measureText(e.label, EDGE_FONT) : 0)));
+    const lay = (dir) => Core.layoutGraph({ nodes: sized, edges, direction: dir, layerGap: dir === 'right' ? Math.max(46, labelW + 26) : labelW ? 54 : 46 });
+    // Too wide for the page: the other way round, if that fits better.
+    let layout = lay(direction);
+    if (layout.width > WIDE_W - 30) {
+      const other = lay(direction === 'right' ? 'down' : 'right');
+      const fit = (l) => Math.min(1, (WIDE_W - 30) / Math.max(1, l.width)) * (l.height > 900 ? 900 / l.height : 1);
+      if (fit(other) > fit(layout)) layout = other;
+    }
+    const PAD = 14;
+    const labelRoom = edges.some((e) => e.label) ? 16 : 0;
+    const width = Math.ceil(layout.width + PAD * 2 + labelRoom);
+    const height = Math.ceil(layout.height + PAD * 2);
+    const s = svg('svg', { class: 'ink-svg', width, height, viewBox: `${-PAD} ${-PAD} ${width} ${height}`, 'aria-hidden': 'true' });
+    s.dataset.deco = '';
+    box.style.width = `${width}px`;
+    box.style.height = `${height}px`;
+    box.append(s);
+
+    // Draw in reading order: from the first node down its arrows; each arrow
+    // just before the node it points to.
+    const byId = new Map(sized.map((n) => [n.id, n]));
+    const order = [];
+    const seen = new Set();
+    const queue = [];
+    const starts = sized.filter((n) => !edges.some((e) => e.to === n.id && e.from !== n.id));
+    for (const start of (starts.length ? starts : sized.slice(0, 1))) queue.push(start.id);
+    while (queue.length || order.length < sized.length) {
+      if (!queue.length) queue.push(sized.find((n) => !seen.has(n.id)).id);
+      const id = queue.shift();
+      if (seen.has(id)) continue;
+      seen.add(id);
+      order.push(id);
+      for (const e of edges) if (e.from === id && !seen.has(e.to)) queue.push(e.to);
+    }
+    const drawnEdges = new Set();
+    const r = d.rand;
+
+    const drawEdge = (edge) => {
+      const g = svg('g', { class: 'edge' });
+      const pts = edge.points;
+      const path = svg('path', { d: Core.roughConnector(r, pts, { curved: edge.back || edge.self }) });
+      const tipFrom = pts.at(-2);
+      const tip = pts.at(-1);
+      const head = svg('path', { d: Core.arrowHead(r, tipFrom, tip) });
+      g.append(path, head);
+      s.append(g);
+      d.ops.push({ kind: 'stroke', el: path }, { kind: 'stroke', el: head, fast: true });
+      if (edge.label) {
+        const at = Core.pointAlong(pts, edge.back ? 0.5 : 0.42);
+        const label = h('div', 'diagram-edge-label');
+        const horizontal = Math.abs(Math.cos(at.angle)) > 0.7;
+        label.style.left = `${at.x + PAD + (horizontal ? 0 : 6)}px`;
+        label.style.top = `${at.y + PAD - (horizontal ? 18 : 10)}px`;
+        d.words(label, edge.label);
+        box.append(label);
+      }
+    };
+
+    for (const id of order) {
+      const n = byId.get(id);
+      for (const edge of layout.edges) {
+        if (edge.to === id && !edge.back && !edge.self && !drawnEdges.has(edge) && seen.has(edge.from) && order.indexOf(edge.from) < order.indexOf(id)) {
+          drawnEdges.add(edge);
+          drawEdge(edge);
+        }
+      }
+      const b = layout.nodes.get(id);
+      let outline;
+      if (n.shape === 'diamond') outline = Core.roughDiamond(r, b.x, b.y, b.w, b.h);
+      else if (n.shape === 'circle' || n.shape === 'round') outline = Core.roughEllipse(r, b.x + b.w / 2, b.y + b.h / 2, b.w / 2, b.h / 2);
+      else outline = Core.roughRect(r, b.x, b.y, b.w, b.h, 6);
+      const shape = svg('path', { d: outline, class: 'node' });
+      s.append(shape);
+      d.ops.push({ kind: 'stroke', el: shape });
+      const label = h('div', `diagram-label shape-${n.shape}`);
+      label.style.left = `${b.x + PAD}px`;
+      label.style.top = `${b.y + PAD}px`;
+      label.style.width = `${b.w}px`;
+      label.style.height = `${b.h}px`;
+      const inner = h('span');
+      n.lines.forEach((line, i) => {
+        if (i) inner.append(document.createElement('br'));
+        d.words(inner, line);
+      });
+      label.append(inner);
+      box.append(label);
+    }
+    for (const edge of layout.edges) if (!drawnEdges.has(edge)) drawEdge(edge);
+    return { el: box, width, height };
+  }
+
+  // --- Charts -----------------------------------------------------------------
+
+  function niceMax(value) {
+    if (value <= 0) return 1;
+    const exp = Math.pow(10, Math.floor(Math.log10(value)));
+    const n = value / exp;
+    return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10) * exp;
+  }
+  const formatValue = (v) => (Math.abs(v) >= 100 || Number.isInteger(v) ? String(Math.round(v * 100) / 100) : String(Math.round(v * 100) / 100));
+
+  function drawChart(data, d) {
+    const { kind, points, x: xTitle, y: yTitle } = data.chart;
+    const box = h('div', 'chart');
+    const r = d.rand;
+    if (!points.length) return { el: box, width: 0, height: 0 };
+    if (kind === 'pie') return drawPie(points, box, d);
+    const W = clamp(points.length * 74 + 90, 320, WIDE_W);
+    const H = 250;
+    const left = 52;
+    const bottom = 46;
+    const top = 18;
+    const right = 16;
+    const plotW = W - left - right;
+    const plotH = H - top - bottom;
+    const maxV = niceMax(Math.max(...points.map((p) => p.value), 0));
+    const minV = Math.min(0, ...points.map((p) => p.value));
+    const yOf = (v) => top + plotH - ((v - minV) / (maxV - minV || 1)) * plotH;
+    const s = svg('svg', { class: 'ink-svg', width: W, height: H, viewBox: `0 0 ${W} ${H}`, 'aria-hidden': 'true' });
+    s.dataset.deco = '';
+    box.style.width = `${W}px`;
+    box.style.height = `${H}px`;
+    box.append(s);
+    const axis = (path) => {
+      const p = svg('path', { d: path, class: 'axis' });
+      s.append(p);
+      d.ops.push({ kind: 'stroke', el: p });
+    };
+    axis(Core.roughLine(r, left, top - 6, left, top + plotH + 2));
+    axis(Core.roughLine(r, left - 2, yOf(0), left + plotW + 6, yOf(0)));
+    axis(Core.arrowHead(r, { x: left, y: top + 20 }, { x: left, y: top - 8 }, 7));
+    // A few values up the side.
+    for (const v of [maxV / 2, maxV]) {
+      const y = yOf(v);
+      axis(Core.roughLine(r, left - 4, y, left + 4, y, { wobble: 0.3 }));
+      const label = h('div', 'chart-tick');
+      label.style.left = '0px';
+      label.style.width = `${left - 8}px`;
+      label.style.top = `${y - 12}px`;
+      d.words(label, formatValue(v));
+      box.append(label);
+    }
+    const step = plotW / points.length;
+    const centers = points.map((_, i) => left + step * (i + 0.5));
+    if (kind === 'line') {
+      const pts = points.map((p, i) => ({ x: centers[i], y: yOf(p.value) }));
+      const line = svg('path', { d: Core.roughConnector(r, pts, { curved: false }), class: 'series' });
+      s.append(line);
+      d.ops.push({ kind: 'stroke', el: line });
+      for (const p of pts) {
+        const dot = svg('path', { d: Core.roughEllipse(r, p.x, p.y, 3.5, 3.5), class: 'dot' });
+        s.append(dot);
+        d.ops.push({ kind: 'stroke', el: dot, fast: true });
+      }
+    } else {
+      const barW = Math.min(46, step * 0.6);
+      points.forEach((p, i) => {
+        const x = centers[i] - barW / 2;
+        const y = Math.min(yOf(p.value), yOf(0));
+        const hh = Math.abs(yOf(p.value) - yOf(0));
+        const outline = svg('path', { d: Core.roughRect(r, x, y, barW, Math.max(1, hh)), class: 'bar' });
+        const shade = svg('path', { d: Core.hatch(r, x + 2, y + 2, barW - 4, Math.max(0, hh - 4), 7), class: 'hatch' });
+        s.append(shade, outline);
+        d.ops.push({ kind: 'stroke', el: outline }, { kind: 'stroke', el: shade, fast: true });
+      });
+    }
+    points.forEach((p, i) => {
+      const value = h('div', 'chart-value');
+      value.style.left = `${centers[i] - 40}px`;
+      value.style.top = `${yOf(p.value) - 26}px`;
+      d.words(value, formatValue(p.value));
+      const label = h('div', 'chart-label');
+      label.style.left = `${centers[i] - step / 2}px`;
+      label.style.width = `${step}px`;
+      label.style.top = `${top + plotH + 6}px`;
+      d.words(label, p.label);
+      box.append(value, label);
+    });
+    if (yTitle) {
+      const t = h('div', 'chart-axis-title chart-y-title');
+      d.words(t, yTitle);
+      box.append(t);
+    }
+    if (xTitle) {
+      const t = h('div', 'chart-axis-title chart-x-title');
+      t.style.top = `${H - 22}px`;
+      d.words(t, xTitle);
+      box.append(t);
+    }
+    return { el: box, width: W, height: H };
+  }
+
+  function drawPie(points, box, d) {
+    const r = d.rand;
+    const total = points.reduce((sum, p) => sum + Math.max(0, p.value), 0) || 1;
+    const W = 440;
+    const H = 260;
+    const cx = 130;
+    const cy = 130;
+    const R = 100;
+    const s = svg('svg', { class: 'ink-svg', width: W, height: H, viewBox: `0 0 ${W} ${H}`, 'aria-hidden': 'true' });
+    s.dataset.deco = '';
+    box.style.width = `${W}px`;
+    box.style.height = `${H}px`;
+    box.append(s);
+    const circle = svg('path', { d: Core.roughEllipse(r, cx, cy, R, R), class: 'axis' });
+    s.append(circle);
+    d.ops.push({ kind: 'stroke', el: circle });
+    let angle = -Math.PI / 2;
+    points.forEach((p, i) => {
+      const share = Math.max(0, p.value) / total;
+      const edge = svg('path', { d: Core.roughLine(r, cx, cy, cx + Math.cos(angle) * R, cy + Math.sin(angle) * R), class: 'axis' });
+      s.append(edge);
+      d.ops.push({ kind: 'stroke', el: edge, fast: true });
+      const mid = angle + share * Math.PI;
+      const label = h('div', 'chart-legend');
+      label.style.left = `${cx + R + 30}px`;
+      label.style.top = `${24 + i * 28}px`;
+      const num = h('span', 'chart-legend-num');
+      d.words(num, `${i + 1}`);
+      label.append(num, ' ');
+      d.words(label, `${p.label}: ${Math.round(share * 100)}%`);
+      box.append(label);
+      if (share > 0.04) {
+        const tag = h('div', 'chart-pie-num');
+        tag.style.left = `${cx + Math.cos(mid) * R * 0.62 - 10}px`;
+        tag.style.top = `${cy + Math.sin(mid) * R * 0.62 - 13}px`;
+        d.words(tag, `${i + 1}`);
+        box.append(tag);
+      }
+      angle += share * Math.PI * 2;
+    });
+    return { el: box, width: W, height: H };
+  }
+
+  // --- Code -------------------------------------------------------------------
+
+  function drawCode(data, d) {
+    const wrap = h('div', 'code-box');
+    if (data.code.lang) {
+      const lang = h('span', 'code-lang');
+      d.words(lang, data.code.lang);
+      wrap.append(lang);
+    }
+    const pre = h('pre');
+    const boxAt = d.ops.length;
+    for (const line of data.code.text.split('\n')) {
+      const row = h('span', 'code-line');
+      const indent = /^ */.exec(line)[0];
+      if (indent) row.append(indent);
+      const rest = line.slice(indent.length);
+      if (rest) {
+        // A line is written in one go, tokens at a time.
+        for (const part of rest.split(/(\s+)/)) {
+          if (!part) continue;
+          if (/^\s+$/.test(part)) row.append(part);
+          else {
+            const w = h('span', 'w', part);
+            row.append(w);
+            d.ops.push({ kind: 'wipe', el: w, chars: part.length, quick: true });
+          }
+        }
+      }
+      pre.append(row, '\n');
+    }
+    wrap.append(pre);
+    d.after.push(() => {
+      const W = wrap.offsetWidth;
+      const H = wrap.offsetHeight;
+      const s = svg('svg', { class: 'box-svg', width: W + 8, height: H + 8, viewBox: `-4 -4 ${W + 8} ${H + 8}`, 'aria-hidden': 'true' });
+      s.dataset.deco = '';
+      const p = svg('path', { d: Core.roughRect(d.rand, 0, 0, W, H, 8) });
+      s.append(p);
+      wrap.append(s);
+      d.ops.splice(boxAt, 0, { kind: 'stroke', el: p });
+    });
+    return wrap;
+  }
+
+  // The whole note: title, body by type, and its decorations.
+  function drawNote(note) {
+    const data = note.data;
+    const d = new Drawing(`${note.id}:${note.version}`);
+    const el = h('div', 'note');
+    el.dataset.type = data.type;
+    el.dataset.id = note.id;
+    el.tabIndex = -1;
+    el.setAttribute('role', 'group');
+    el.setAttribute('aria-label', data.title ? `Note: ${data.title}` : 'Note');
+    const inner = h('div', 'note-inner');
+    el.append(inner);
+
+    if (data.type === 'tip') {
+      // A star in the margin, drawn first.
+      const r = d.rand;
+      const star = [];
+      for (let i = 0; i < 5; i++) {
+        const a = -Math.PI / 2 + (i * 4 * Math.PI) / 5;
+        star.push({ x: 11 + Math.cos(a) * 9, y: 12 + Math.sin(a) * 9 });
+      }
+      d.mark(el, 'tip-star', Core.roughPolygon(r, star), 24, 24);
+    }
+    const title = h('h3', 'note-title');
+    if (data.title) {
+      if (data.type === 'example') {
+        const tag = h('span', 'note-tag');
+        d.words(tag, 'Ex:');
+        title.append(tag, ' ');
+      }
+      d.words(title, data.title);
+      inner.append(title);
+    }
+    const body = h('div', 'note-body');
+    inner.append(body);
+    let width = COL_W;
+    if (data.type === 'diagram' && data.diagram.nodes.length) {
+      const drawn = drawDiagram(data, d);
+      body.append(drawn.el);
+      // At least a column wide, so the title has room; the drawing sits in the middle.
+      width = clamp(drawn.width + 24, COL_W, WIDE_W);
+      if (drawn.width + 24 > WIDE_W) drawn.el.style.zoom = String((WIDE_W - 24) / drawn.width);
+    } else if (data.type === 'chart' && data.chart.points.length) {
+      const drawn = drawChart(data, d);
+      body.append(drawn.el);
+      width = clamp(drawn.width + 8, COL_W, WIDE_W);
+    } else if (data.type === 'code' && data.code) {
+      body.append(drawCode(data, d));
+      const longest = Math.max(10, ...data.code.text.split('\n').map((l) => l.length));
+      width = clamp(longest * 10.2 + 48, COL_W, WIDE_W);
+    }
+    const extra = h('div', data.type === 'diagram' || data.type === 'chart' || data.type === 'code' ? 'note-caption' : 'note-text');
+    drawBlocks(data.html, extra, d);
+    if (extra.childNodes.length) body.append(extra);
+    if (data.type === 'equation' || /<table/i.test(data.html)) width = Math.max(width, estimateWidth(data));
+
+    if (data.type === 'definition' || data.type === 'equation') {
+      // A box around a definition, or around the first formula, after the words.
+      d.after.push(() => {
+        const target = data.type === 'definition' ? inner : el.querySelector('.mx-display');
+        if (!target) return;
+        const pad = data.type === 'definition' ? 10 : 8;
+        // Handwriting leans right, so its last letter sticks out past its box.
+        const lean = data.type === 'definition' ? 0 : 10;
+        const W = target.offsetWidth + pad * 2 + lean;
+        const H = target.offsetHeight + pad * 2;
+        const s = svg('svg', { class: 'box-svg', width: W + 8, height: H + 8, viewBox: `-4 -4 ${W + 8} ${H + 8}`, 'aria-hidden': 'true' });
+        s.dataset.deco = '';
+        s.style.left = `${target.offsetLeft - pad - 4}px`;
+        s.style.top = `${target.offsetTop - pad - 4}px`;
+        const p = svg('path', { d: Core.roughRect(d.rand, 0, 0, W, H, data.type === 'definition' ? 10 : 6) });
+        s.append(p);
+        el.append(s);
+        d.ops.push({ kind: 'stroke', el: p });
+      });
+    }
+    if (data.title && data.type !== 'example' && data.type !== 'tip') {
+      // A quick underline under the title.
+      d.after.push(() => {
+        const W = Math.min(title.scrollWidth, title.offsetWidth);
+        const s = svg('svg', { class: 'underline-svg', width: W + 6, height: 10, viewBox: `-3 0 ${W + 6} 10`, 'aria-hidden': 'true' });
+        s.dataset.deco = '';
+        s.style.left = `${title.offsetLeft - 3}px`;
+        s.style.top = `${title.offsetTop + title.offsetHeight - 6}px`;
+        const p = svg('path', { d: Core.roughLine(d.rand, 0, 5, W * (0.55 + d.rand() * 0.15), 4 + d.rand() * 2, { wobble: 0.6 }) });
+        s.append(p);
+        inner.append(s);
+        const at = d.ops.findIndex((op) => !title.contains(op.el));
+        d.ops.splice(at === -1 ? d.ops.length : at, 0, { kind: 'stroke', el: p, fast: true });
+      });
+    }
+    return { el, d, width };
+  }
+
+  function estimateWidth(data) {
+    const t = document.createElement('template');
+    t.innerHTML = data.html;
+    let w = COL_W;
+    for (const eq of t.content.querySelectorAll('eq')) w = Math.max(w, Math.min(WIDE_W, eq.textContent.length * 13 + 40));
+    for (const table of t.content.querySelectorAll('table')) {
+      const columns = Math.max(...[...table.querySelectorAll('tr')].map((tr) => tr.children.length));
+      const chars = Math.max(...[...table.querySelectorAll('tr')].map((tr) => tr.textContent.length));
+      w = Math.max(w, Math.min(WIDE_W, Math.max(columns * 150, chars * 9.5 + columns * 26)));
+    }
+    return w;
+  }
+
+  // ---------------------------------------------------------------------------
+  // The pen. It runs drawing jobs one after another, one op at a time, and moves
+  // a small pencil along whatever it's drawing.
+
+  class Pen {
+    constructor(page, { onMove } = {}) {
+      this.page = page;
+      this.onMove = onMove;
+      this.queue = []; // jobs: { ops, budget, resolve, started }
+      this.job = null;
+      this.op = null;
+      this.frame = 0;
+      this.nib = h('div', 'pen');
+      this.nib.setAttribute('aria-hidden', 'true');
+      const s = svg('svg', { width: 26, height: 26, viewBox: '0 0 26 26' });
+      s.append(
+        svg('path', { d: 'M3.2 22.8 5 16.6 18.6 3a2.3 2.3 0 0 1 3.2 0l1.2 1.2a2.3 2.3 0 0 1 0 3.2L9.4 21 3.2 22.8Z', class: 'pen-body' }),
+        svg('path', { d: 'M3.2 22.8 5 16.6l4.4 4.4-6.2 1.8Z', class: 'pen-tip' }),
+        svg('path', { d: 'M15.6 6l4.4 4.4', class: 'pen-band' }),
+      );
+      this.nib.append(s);
+      page.append(this.nib);
+      this.hideTimer = null;
+    }
+
+    get busy() {
+      return Boolean(this.job) || this.queue.length > 0;
+    }
+
+    // Draws `ops`, taking about `budget` ms at most. Resolves when done.
+    draw(ops, budget) {
+      return new Promise((resolve) => {
+        for (const op of ops) this.hide(op);
+        this.queue.push({ ops, budget, resolve });
+        if (reducedMotion.matches) this.finishAll();
+        else this.tick();
+      });
+    }
+
+    hide(op) {
+      if (op.kind === 'wipe') op.el.classList.add('unwritten');
+      else if (op.kind === 'marker') op.el.classList.add('unmarked');
+      else if (op.kind === 'stroke') {
+        const length = safeLength(op.el);
+        op.length = length;
+        op.el.style.strokeDasharray = `${length} ${length + 2}`;
+        op.el.style.strokeDashoffset = String(length + 1);
+      }
+    }
+
+    show(op) {
+      if (op.kind === 'wipe') {
+        op.el.classList.remove('unwritten');
+        op.el.style.clipPath = '';
+      } else if (op.kind === 'marker') {
+        op.el.classList.remove('unmarked');
+        op.el.style.backgroundSize = '';
+      } else if (op.kind === 'stroke') {
+        op.el.style.strokeDasharray = '';
+        op.el.style.strokeDashoffset = '';
+      }
+    }
+
+    duration(op) {
+      if (op.kind === 'wipe') return clamp(op.chars * MS_PER_CHAR * (op.quick ? 0.6 : 1), WORD_MIN * (op.quick ? 0.6 : 1), WORD_MAX);
+      if (op.kind === 'marker') return clamp(op.chars * 40, 180, 520);
+      if (op.kind === 'stroke') return clamp((op.length || 40) * STROKE_MS_PER_PX * (op.fast ? 0.5 : 1), op.fast ? 70 : STROKE_MIN, STROKE_MAX);
+      return 150;
+    }
+
+    tick() {
+      if (this.frame) return;
+      this.frame = requestAnimationFrame((now) => this.step(now));
+    }
+
+    startJob(now) {
+      const job = this.queue.shift();
+      if (!job) return null;
+      const total = job.ops.reduce((sum, op) => sum + this.duration(op) + (op.kind === 'wipe' ? WORD_GAP : 40), 0);
+      // Behind (more notes waiting): write faster.
+      const hurry = 1 + this.queue.length * 0.7;
+      job.speed = Math.max(1, total / Math.max(400, job.budget)) * hurry;
+      job.index = 0;
+      job.wait = now;
+      this.job = job;
+      return job;
+    }
+
+    step(now) {
+      this.frame = 0;
+      let budgetLeft = 12; // ms of work per frame, so a fast-forward doesn't freeze the page
+      const frameStart = performance.now();
+      while (performance.now() - frameStart < budgetLeft) {
+        const job = this.job || this.startJob(now);
+        if (!job) {
+          this.idle();
+          return;
+        }
+        if (!this.op) {
+          if (now < job.wait) break;
+          const op = job.ops[job.index];
+          if (!op) {
+            this.job = null;
+            job.resolve();
+            continue;
+          }
+          if (!op.el.isConnected) {
+            job.index++;
+            continue;
+          }
+          this.op = { op, start: now, ms: this.duration(op) / job.speed, geometry: this.geometry(op) };
+          if (op.kind === 'wipe') {
+            op.el.classList.remove('unwritten');
+            op.el.style.clipPath = 'inset(-40% 100% -40% -12%)';
+          } else if (op.kind === 'marker') {
+            op.el.classList.remove('unmarked');
+            op.el.style.backgroundSize = '0% 100%';
+          }
+        }
+        const { op, start, ms, geometry } = this.op;
+        const p = ms <= 0 ? 1 : clamp((now - start) / ms, 0, 1);
+        this.apply(op, p, geometry);
+        if (p < 1) break;
+        this.show(op);
+        this.op = null;
+        job.index++;
+        job.wait = now + (op.kind === 'wipe' ? WORD_GAP : 30) / job.speed;
+      }
+      this.tick();
+    }
+
+    // Where an op is on the page, for the pencil.
+    geometry(op) {
+      const page = this.page.getBoundingClientRect();
+      const zoom = page.width / PAGE_W || 1;
+      if (op.kind === 'stroke') {
+        let matrix = null;
+        try {
+          matrix = op.el.getScreenCTM();
+        } catch {
+          // Not rendered.
+        }
+        return { page, zoom, matrix, length: op.length || safeLength(op.el) };
+      }
+      const box = op.el.getBoundingClientRect();
+      return { page, zoom, box };
+    }
+
+    apply(op, p, g) {
+      const eased = 1 - Math.pow(1 - p, 1.6);
+      let x = 0;
+      let y = 0;
+      if (op.kind === 'wipe') {
+        op.el.style.clipPath = `inset(-40% ${((1 - eased) * 112 - 12).toFixed(1)}% -40% -12%)`;
+        x = g.box.left + g.box.width * eased;
+        y = g.box.top + g.box.height * 0.8;
+      } else if (op.kind === 'marker') {
+        op.el.style.backgroundSize = `${(eased * 100).toFixed(1)}% 100%`;
+        x = g.box.left + g.box.width * eased;
+        y = g.box.top + g.box.height * 0.7;
+      } else if (op.kind === 'stroke') {
+        op.el.style.strokeDashoffset = String((g.length + 1) * (1 - eased));
+        if (g.matrix) {
+          let pt = { x: 0, y: 0 };
+          try {
+            pt = op.el.getPointAtLength(g.length * eased);
+          } catch {
+            // Empty path.
+          }
+          const screen = new DOMPoint(pt.x, pt.y).matrixTransform(g.matrix);
+          x = screen.x;
+          y = screen.y;
+        }
+      }
+      this.moveNib((x - g.page.left) / g.zoom, (y - g.page.top) / g.zoom);
+    }
+
+    moveNib(x, y) {
+      clearTimeout(this.hideTimer);
+      this.nib.classList.add('on');
+      this.nib.style.transform = `translate(${(x - 3).toFixed(1)}px, ${(y - 23).toFixed(1)}px)`;
+      this.onMove?.(x, y);
+    }
+
+    idle() {
+      clearTimeout(this.hideTimer);
+      this.hideTimer = setTimeout(() => this.nib.classList.remove('on'), 500);
+    }
+
+    // Everything waiting is drawn at once (Reduce motion, editing, saving, clearing).
+    finishAll() {
+      cancelAnimationFrame(this.frame);
+      this.frame = 0;
+      const jobs = this.job ? [this.job, ...this.queue] : [...this.queue];
+      if (this.op) this.show(this.op.op);
+      this.op = null;
+      this.job = null;
+      this.queue = [];
+      for (const job of jobs) {
+        for (const op of job.ops) this.show(op);
+        job.resolve();
+      }
+      this.idle();
+    }
+
+    // Whether `el` still has anything waiting to be drawn.
+    pending(el) {
+      const jobs = this.job ? [this.job, ...this.queue] : this.queue;
+      return jobs.some((job) => job.ops.some((op) => el.contains(op.el)));
+    }
+  }
+
+  function safeLength(path) {
+    try {
+      return Math.max(1, path.getTotalLength());
+    } catch {
+      return 1;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // The board: sections and notes on the page.
+
+  class Board {
+    constructor({ scroller, page, layer, onChange, onShowSource, onHoverSource, requestEdit, toast, announce, onFollowChange }) {
+      this.scroller = scroller;
+      this.page = page;
+      this.layer = layer || document.body;
+      this.onChange = onChange;
+      this.onShowSource = onShowSource;
+      this.onHoverSource = onHoverSource;
+      this.requestEdit = requestEdit;
+      this.toast = toast;
+      this.announce = announce;
+      this.onFollowChange = onFollowChange;
+      this.sections = [];
+      this.notes = [];
+      this.count = 0;
+      this.undoStack = [];
+      this.redoStack = [];
+      this.selected = null;
+      this.editing = null;
+      this.following = true;
+      this.autoScrolling = false;
+      this.zoom = 1;
+      this.generation = 0;
+      this.chain = Promise.resolve();
+      this.pen = new Pen(page, { onMove: (x, y) => this.follow(y) });
+      this.ready = Promise.all([
+        document.fonts.load(`26px ${HAND}`),
+        document.fonts.load(LABEL_FONT),
+        document.fonts.load('16px "TNT Mono"'),
+      ]).catch(() => {});
+      this.buildUi();
+      this.fit();
+      new ResizeObserver(() => this.fit()).observe(scroller);
+    }
+
+    get hasNotes() {
+      return this.notes.length > 0;
+    }
+
+    // --- Model ------------------------------------------------------------
+
+    // What's on the page, for the model's prompt.
+    outline() {
+      return this.sections.map((section, i) => ({
+        title: section.title,
+        current: i === this.sections.length - 1,
+        notes: this.notes.filter((n) => n.section === section).map((n) => ({ id: n.id, type: n.data.type, title: n.data.title, gist: gist(n.data) })),
+      }));
+    }
+
+    plainText() {
+      return this.sections
+        .map((section) => [`# ${section.title}`, ...this.notes.filter((n) => n.section === section).map((n) => plainText(n.data))].join('\n\n'))
+        .join('\n\n');
+    }
+
+    // A block from the notes model. `source` is the stretch of transcript it's about.
+    addBlock(block, source) {
+      const generation = this.generation;
+      this.chain = this.chain.then(() => this.ready).then(() => {
+        // The page was cleared while this block waited.
+        if (generation !== this.generation) return;
+        try {
+          if (block.kind === 'section') this.startSection(block.title, source);
+          else if (block.kind === 'add') this.continueNote(block, source);
+          else this.newNote(block.markup, source);
+        } catch (err) {
+          console.error('Couldn’t draw a note:', err);
+        }
+      });
+      return this.chain;
+    }
+
+    startSection(title, source, { animate = true } = {}) {
+      const current = this.sections.at(-1);
+      if (current && current.title.toLowerCase() === oneLine(title).toLowerCase()) return current;
+      // A section with nothing in it yet just takes the new title.
+      if (current && !this.notes.some((n) => n.section === current) && !current.renamed) {
+        current.title = oneLine(title);
+        this.renderSection(current, animate);
+        return current;
+      }
+      const section = { id: `s${this.sections.length + 1}`, title: oneLine(title) || 'Notes', start: source?.start ?? 0, el: null, y: 0 };
+      this.sections.push(section);
+      section.y = this.contentBottom() + (this.notes.length ? SECTION_GAP : 0);
+      if (section.y < TOP) section.y = TOP;
+      this.renderSection(section, animate);
+      this.changed();
+      return section;
+    }
+
+    renderSection(section, animate) {
+      const d = new Drawing(`${section.id}:${section.title}`);
+      const el = h('div', 'section-head');
+      el.dataset.id = section.id;
+      el.tabIndex = -1;
+      const title = h('h2', 'section-title');
+      d.words(title, section.title);
+      el.append(title);
+      el.style.top = `${section.y}px`;
+      el.style.left = `${MARGIN}px`;
+      el.style.width = `${WIDE_W}px`;
+      if (section.el) section.el.replaceWith(el);
+      else this.page.append(el);
+      section.el = el;
+      const W = Math.min(title.scrollWidth + 16, WIDE_W);
+      const s = svg('svg', { class: 'section-rule', width: W + 10, height: 14, viewBox: `-5 0 ${W + 10} 14`, 'aria-hidden': 'true' });
+      s.dataset.deco = '';
+      const p = svg('path', { d: Core.roughLine(d.rand, 0, 7, W, 6 + d.rand() * 2, { wobble: 0.8 }) });
+      s.append(p);
+      el.append(s);
+      d.ops.push({ kind: 'stroke', el: p });
+      section.h = el.offsetHeight;
+      if (animate) this.pen.draw(d.ops, BUDGET.section);
+      this.resizePage();
+    }
+
+    currentSection(source) {
+      return this.sections.at(-1) || this.startSection('Notes', source, { animate: true });
+    }
+
+    newNote(markup, source, { after = null, animate = true, section = null } = {}) {
+      const data = parseNote(markup);
+      if (!hasContent(data)) return null;
+      const note = {
+        id: `n${++this.count}`,
+        data,
+        section: section || this.currentSection(source),
+        source: source ? { ...source } : null,
+        x: 0,
+        y: 0,
+        w: COL_W,
+        h: 0,
+        moved: false,
+        version: 0,
+        el: null,
+        order: this.count,
+      };
+      const index = after ? this.notes.indexOf(after) + 1 : this.notes.length;
+      this.notes.splice(index, 0, note);
+      this.render(note, { animate, place: true, after });
+      this.changed();
+      if (!animate) return note;
+      this.announce?.(data.title ? `New note: ${data.title}` : 'New note');
+      return note;
+    }
+
+    // An <add> block: more bullets, steps, formulas or a paragraph for an earlier
+    // note. Without that note, it becomes a note of its own.
+    continueNote(block, source) {
+      const target = this.notes.find((n) => n.id === block.to);
+      const inner = block.markup.replace(/^<add\b[^>]*>/i, '').replace(/<\/add\s*>$/i, '');
+      if (!target) {
+        this.newNote(`<note type="summary" title="">${/<li\b/i.test(inner) ? `<ul>${inner}</ul>` : inner}</note>`, source);
+        return;
+      }
+      const extra = parseNote(`<note type="summary">${inner}</note>`);
+      const t = document.createElement('template');
+      t.innerHTML = target.data.html;
+      const e = document.createElement('template');
+      e.innerHTML = extra.html;
+      const items = [...e.content.querySelectorAll('li')];
+      const list = t.content.querySelector('ul, ol');
+      if (items.length && list) {
+        for (const li of items) list.append(li);
+      } else if (items.length) {
+        const ul = document.createElement(target.data.type === 'steps' ? 'ol' : 'ul');
+        ul.append(...items);
+        t.content.append(ul);
+      } else {
+        t.content.append(...e.content.childNodes);
+      }
+      const before = this.state(target);
+      target.data = { ...target.data, html: wrapHtml(t.content) };
+      if (source && target.source) target.source = { start: Math.min(target.source.start, source.start), end: Math.max(target.source.end, source.end), text: `${target.source.text} ${source.text}` };
+      // Redraw it with the old parts already written; only the new ones are drawn.
+      const oldCount = target.el.querySelectorAll('.w').length;
+      this.render(target, { animate: true, skipWritten: oldCount });
+      this.pushUndo('Added to note', target, before);
+      this.changed();
+    }
+
+    // Draws (or redraws) a note. `place` finds it a spot; otherwise it stays put.
+    render(note, { animate = false, place = false, skipWritten = 0, after = null } = {}) {
+      if (note.el && this.pen.pending(note.el)) this.pen.finishAll();
+      note.version++;
+      const { el, d, width } = drawNote(note);
+      note.w = width;
+      el.style.width = `${width}px`;
+      el.style.left = `${note.x}px`;
+      el.style.top = `${note.y}px`;
+      if (note.el) {
+        el.classList.toggle('selected', note === this.selected);
+        note.el.replaceWith(el);
+      } else {
+        el.style.visibility = 'hidden';
+        this.page.append(el);
+      }
+      if (place) el.classList.add('placing');
+      note.el = el;
+      this.wire(note);
+      for (const fn of d.after) fn();
+      note.h = el.offsetHeight;
+      if (place) {
+        this.place(note, after);
+        void el.offsetTop;
+        el.classList.remove('placing');
+      }
+      el.style.visibility = '';
+      this.settle();
+      this.resizePage();
+      if (animate) {
+        // Only the parts that weren't there before.
+        let ops = d.ops;
+        if (skipWritten) {
+          let words = 0;
+          ops = d.ops.filter((op) => {
+            if (op.kind !== 'wipe') return words >= skipWritten || !isDecoOf(op.el, el);
+            words++;
+            return words > skipWritten;
+          });
+        }
+        const budget = BUDGET[{ diagram: 'diagram', chart: 'chart', code: 'code' }[note.data.type] || 'text'];
+        el.classList.add('drawing');
+        this.pen.draw(ops, budget).then(() => el.classList.remove('drawing'));
+      }
+    }
+
+    // Where a new note goes: in its section, in the column that ends highest
+    // (wide notes span both), and clear of anything already on the page.
+    place(note, after) {
+      const section = note.section;
+      const top = section.y + (section.h || 56) + 8;
+      const others = this.notes.filter((n) => n !== note && n.el);
+      const inSection = others.filter((n) => n.section === section);
+      const wide = note.w > COL_W + 4;
+      const columns = [MARGIN, MARGIN + COL_W + COL_GAP];
+      const bottomOf = (x0, x1) => Math.max(top, ...inSection.filter((n) => n.x < x1 && n.x + n.w > x0 && !n.moved).map((n) => n.y + n.h + NOTE_GAP));
+      let x;
+      let y;
+      if (after && after.section === section) {
+        // Right after the note it came from (a note split by the AI).
+        x = after.x;
+        y = after.y + after.h + NOTE_GAP;
+      } else if (wide) {
+        x = MARGIN;
+        y = bottomOf(MARGIN, MARGIN + WIDE_W);
+      } else {
+        const bottoms = columns.map((cx) => bottomOf(cx, cx + COL_W));
+        // Reading order: left unless the right column ends clearly higher.
+        const col = bottoms[1] < bottoms[0] - 24 ? 1 : 0;
+        x = columns[col];
+        y = bottoms[col];
+      }
+      // Clear of everything (notes the student moved, headings).
+      const blockers = [...others, ...this.sections.filter((s) => s.el).map((s) => ({ x: MARGIN, y: s.y, w: WIDE_W, h: s.h || 56 }))];
+      for (let guard = 0; guard < 200; guard++) {
+        const hit = blockers.find((b) => b.x < x + note.w && b.x + b.w > x && b.y < y + note.h && b.y + b.h > y);
+        if (!hit) break;
+        y = hit.y + hit.h + NOTE_GAP;
+      }
+      note.x = x;
+      note.y = y;
+      note.el.style.left = `${x}px`;
+      note.el.style.top = `${y}px`;
+    }
+
+    // After a note grew: push down whatever it now overlaps (notes placed after
+    // it, and later sections), so nothing sits on top of anything else.
+    settle() {
+      const items = [];
+      for (const section of this.sections) items.push({ kind: 'section', ref: section, order: sectionOrder(this, section) });
+      for (const note of this.notes) if (note.el) items.push({ kind: 'note', ref: note, order: note.order });
+      items.sort((a, b) => a.order - b.order);
+      const placed = [];
+      for (const item of items) {
+        const r = rectOf(item);
+        if (!(item.kind === 'note' && item.ref.moved)) {
+          for (let guard = 0; guard < 100; guard++) {
+            const hit = placed.find((p) => p.x < r.x + r.w && p.x + p.w > r.x && p.y < r.y + r.h && p.y + p.h > r.y);
+            if (!hit) break;
+            r.y = hit.y + hit.h + (item.kind === 'section' ? SECTION_GAP : NOTE_GAP);
+          }
+          if (r.y !== item.ref.y) {
+            item.ref.y = r.y;
+            this.glide(item.ref.el);
+            item.ref.el.style.top = `${r.y}px`;
+          }
+        }
+        if (!(item.kind === 'note' && item.ref.moved)) placed.push(r);
+      }
+    }
+
+    // After the student deletes or shrinks something: notes the app placed move
+    // up into the room it left, keeping their columns and order. (While notes are
+    // being written, settle() only ever pushes things down, so nothing jumps.)
+    compact() {
+      const items = [];
+      for (const section of this.sections) if (section.el) items.push({ kind: 'section', ref: section, order: sectionOrder(this, section) });
+      for (const note of this.notes) if (note.el) items.push({ kind: 'note', ref: note, order: note.order });
+      items.sort((a, b) => a.order - b.order);
+      const fixed = this.notes.filter((n) => n.moved && n.el).map((n) => ({ x: n.x, y: n.y, w: n.w, h: n.h }));
+      const placed = [];
+      let sectionTop = TOP;
+      for (const item of items) {
+        if (item.kind === 'note' && item.ref.moved) continue;
+        const r = rectOf(item);
+        if (item.kind === 'section') {
+          r.y = placed.length ? Math.max(...placed.map((p) => p.y + p.h)) + SECTION_GAP : TOP;
+        } else {
+          const section = item.ref.section;
+          const top = (section?.el ? section.y + (section.h || 56) + 8 : sectionTop);
+          // Below its heading, and below the notes above it in its column.
+          r.y = Math.max(top, ...placed.filter((p) => !p.section && p.x < r.x + r.w && p.x + p.w > r.x).map((p) => p.y + p.h + NOTE_GAP));
+        }
+        // Clear of notes the student put somewhere themselves.
+        for (let guard = 0; guard < 100; guard++) {
+          const hit = fixed.find((p) => p.x < r.x + r.w && p.x + p.w > r.x && p.y < r.y + r.h && p.y + p.h > r.y);
+          if (!hit) break;
+          r.y = hit.y + hit.h + NOTE_GAP;
+        }
+        if (item.kind === 'section') {
+          sectionTop = r.y + (item.ref.h || 56) + 8;
+          r.section = true;
+        }
+        if (Math.abs(r.y - item.ref.y) > 0.5) {
+          item.ref.y = r.y;
+          this.glide(item.ref.el);
+          item.ref.el.style.top = `${r.y}px`;
+        }
+        placed.push(r);
+      }
+      this.resizePage();
+      this.positionUi();
+    }
+
+    // Moves to a new spot slide there instead of jumping.
+    glide(el) {
+      if (reducedMotion.matches || !el) return;
+      el.classList.add('gliding');
+      clearTimeout(el.glideTimer);
+      el.glideTimer = setTimeout(() => el.classList.remove('gliding'), 340);
+    }
+
+    contentBottom() {
+      let bottom = 0;
+      for (const n of this.notes) if (n.el) bottom = Math.max(bottom, n.y + n.h);
+      for (const s of this.sections) if (s.el) bottom = Math.max(bottom, s.y + (s.h || 56));
+      return bottom;
+    }
+
+    resizePage() {
+      const height = Math.max(this.contentBottom() + PAGE_PAD, this.scroller.clientHeight / this.zoom);
+      this.page.style.height = `${Math.ceil(height)}px`;
+    }
+
+    fit() {
+      const available = this.scroller.clientWidth;
+      const zoom = clamp(available / PAGE_W, 0.5, 1.5);
+      if (Math.abs(zoom - this.zoom) < 0.002) return;
+      this.zoom = zoom;
+      this.page.style.zoom = String(zoom);
+      this.resizePage();
+      this.positionUi();
+    }
+
+    changed() {
+      this.onChange?.();
+    }
+
+    // --- Following the pen ------------------------------------------------
+
+    // Keeps what's being written on screen, unless the student scrolled away.
+    follow(pageY) {
+      if (!this.following || this.dragging || this.autoScrolling || this.editing) return;
+      const y = pageY * this.zoom;
+      const view = this.scroller;
+      const below = y - (view.scrollTop + view.clientHeight);
+      if (below > -90 || y < view.scrollTop + 20) this.scrollToY(Math.max(0, y - view.clientHeight * 0.55));
+    }
+
+    scrollToY(top) {
+      this.autoScrolling = true;
+      clearTimeout(this.autoTimer);
+      // scrollend says when it's done; the timer is a backstop.
+      this.autoTimer = setTimeout(() => (this.autoScrolling = false), 1200);
+      this.scroller.scrollTo({ top, behavior: reducedMotion.matches ? 'auto' : 'smooth' });
+    }
+
+    setFollowing(on) {
+      if (this.following === on) return;
+      this.following = on;
+      this.onFollowChange?.(on);
+    }
+
+    jumpToLatest() {
+      const last = this.notes.at(-1) || this.sections.at(-1);
+      this.setFollowing(true);
+      if (!last) return;
+      const y = (last.y + (last.h || 0)) * this.zoom;
+      this.scrollToY(Math.max(0, y - this.scroller.clientHeight * 0.6));
+    }
+
+    // --- Interaction ------------------------------------------------------
+
+    buildUi() {
+      const pop = h('div', 'note-pop');
+      pop.hidden = true;
+      pop.setAttribute('role', 'toolbar');
+      pop.setAttribute('aria-label', 'Note');
+      const button = (label, icon, title) => {
+        const b = h('button', 'pop-btn');
+        b.type = 'button';
+        b.title = title || label;
+        if (icon) {
+          const s = svg('svg', { class: 'i', 'aria-hidden': 'true' });
+          s.append(svg('use', { href: `#${icon}` }));
+          b.append(s);
+        }
+        b.append(h('span', '', label));
+        return b;
+      };
+      this.ui = {
+        pop,
+        edit: button('Edit', 'i-pen', 'Edit this note yourself (Enter)'),
+        ask: button('Ask AI', 'i-spark', 'Ask the AI to change this note'),
+        source: button('', 'i-clock', 'Show what the instructor said'),
+        remove: button('', 'i-trash', 'Delete this note (Delete)'),
+        done: button('Done', 'i-check', 'Finish editing (Esc)'),
+        bold: button('Bold', null, 'Bold (Ctrl+B)'),
+        mark: button('Highlight', null, 'Highlight the selected words'),
+        list: button('List', null, 'Bullet list'),
+        cancelAsk: button('Cancel', null, 'Stop'),
+        main: h('div', 'pop-row'),
+        editRow: h('div', 'pop-row'),
+        askForm: h('form', 'pop-ask'),
+        askInput: h('input', 'pop-input'),
+        chips: h('div', 'pop-chips'),
+        busyRow: h('div', 'pop-row pop-busy'),
+        busyText: h('span', 'pop-busy-text'),
+      };
+      const u = this.ui;
+      u.remove.setAttribute('aria-label', 'Delete note');
+      u.bold.classList.add('fmt-b');
+      u.mark.classList.add('fmt-mark');
+      u.main.append(u.edit, u.ask, u.source, u.remove);
+      u.editRow.append(u.bold, u.mark, u.list, h('span', 'pop-spacer'), u.done);
+      u.askInput.type = 'text';
+      u.askInput.placeholder = 'What should change?';
+      u.askInput.maxLength = 300;
+      u.askInput.setAttribute('aria-label', 'What should the AI change?');
+      const send = button('Redo', 'i-spark', 'Redo this note with the AI');
+      send.type = 'submit';
+      send.classList.add('primary');
+      u.askForm.append(u.askInput, send);
+      for (const chip of ['Shorter', 'More detail', 'Make it a diagram', 'Simpler words', 'Fix mistakes']) {
+        const c = h('button', 'chip', chip);
+        c.type = 'button';
+        c.addEventListener('click', () => this.ask(chip));
+        u.chips.append(c);
+      }
+      const spinner = h('i', 'spinner');
+      u.busyRow.append(spinner, u.busyText, h('span', 'pop-spacer'), u.cancelAsk);
+      pop.append(u.main, u.editRow, u.askForm, u.chips, u.busyRow);
+      this.layer.append(pop);
+
+      u.edit.addEventListener('click', () => this.startEdit(this.selected));
+      u.ask.addEventListener('click', () => this.showAsk());
+      u.source.addEventListener('click', () => this.selected?.source && this.onShowSource?.(this.selected));
+      u.remove.addEventListener('click', () => this.remove(this.selected));
+      u.done.addEventListener('click', () => this.finishEdit());
+      u.bold.addEventListener('mousedown', (e) => e.preventDefault());
+      u.mark.addEventListener('mousedown', (e) => e.preventDefault());
+      u.list.addEventListener('mousedown', (e) => e.preventDefault());
+      u.bold.addEventListener('click', () => document.execCommand('bold'));
+      u.mark.addEventListener('click', () => highlightSelection());
+      u.list.addEventListener('click', () => document.execCommand('insertUnorderedList'));
+      u.askForm.addEventListener('submit', (e) => {
+        e.preventDefault();
+        if (u.askInput.value.trim()) this.ask(u.askInput.value.trim());
+      });
+      u.cancelAsk.addEventListener('click', () => this.asking?.abort.abort());
+      pop.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          if (this.editing) this.finishEdit();
+          else this.select(null, { focus: true });
+        }
+      });
+
+      this.page.addEventListener('pointerdown', (e) => this.pointerDown(e));
+      this.page.addEventListener('dblclick', (e) => this.doubleClick(e));
+      this.scroller.addEventListener('scroll', () => {
+        this.positionUi();
+        if (this.autoScrolling) return;
+        // Scrolled away from the newest note: stop following until asked.
+        const last = this.notes.at(-1) || this.sections.at(-1);
+        if (!last) return;
+        const bottom = (last.y + (last.h || 0)) * this.zoom;
+        const view = this.scroller;
+        this.setFollowing(bottom > view.scrollTop - 40 && bottom < view.scrollTop + view.clientHeight + 140);
+      }, { passive: true });
+      this.scroller.addEventListener('scrollend', () => {
+        clearTimeout(this.autoTimer);
+        this.autoScrolling = false;
+      });
+      this.scroller.addEventListener('keydown', (e) => this.keyDown(e));
+      window.addEventListener('resize', () => this.positionUi());
+      document.addEventListener('pointerdown', (e) => {
+        if (pop.contains(e.target) || this.page.contains(e.target) || this.panel?.contains(e.target)) return;
+        if (this.editing) this.finishEdit();
+        if (this.selected && !this.asking) this.select(null);
+      });
+    }
+
+    wire(note) {
+      const el = note.el;
+      el.addEventListener('mouseenter', () => this.onHoverSource?.(note));
+      el.addEventListener('mouseleave', () => this.onHoverSource?.(null));
+    }
+
+    noteAt(target) {
+      const el = target.closest?.('.note');
+      return el ? this.notes.find((n) => n.el === el) || null : null;
+    }
+
+    pointerDown(e) {
+      if (e.button !== 0) return;
+      const note = this.noteAt(e.target);
+      const sectionEl = e.target.closest?.('.section-head');
+      if (this.editing && note === this.editing) return; // clicks inside the text place the cursor
+      if (this.editing) this.finishEdit();
+      if (sectionEl && !note) {
+        const section = this.sections.find((s) => s.el === sectionEl);
+        if (e.detail >= 2 && section) this.renameSection(section);
+        return;
+      }
+      if (!note) {
+        this.select(null);
+        return;
+      }
+      e.preventDefault();
+      const start = { x: e.clientX, y: e.clientY, nx: note.x, ny: note.y };
+      let moved = false;
+      const move = (ev) => {
+        const dx = (ev.clientX - start.x) / this.zoom;
+        const dy = (ev.clientY - start.y) / this.zoom;
+        if (!moved && Math.hypot(dx, dy) < 4) return;
+        if (!moved) {
+          moved = true;
+          this.dragging = note;
+          this.pen.finishAll();
+          note.el.classList.add('dragging');
+          this.select(note, { quiet: true });
+          this.ui.pop.hidden = true;
+        }
+        note.x = clamp(start.nx + dx, 0, PAGE_W - Math.min(note.w, PAGE_W));
+        note.y = Math.max(0, start.ny + dy);
+        note.el.style.left = `${note.x}px`;
+        note.el.style.top = `${note.y}px`;
+        this.resizePage();
+        this.edgeScroll(ev.clientY);
+      };
+      const up = () => {
+        window.removeEventListener('pointermove', move);
+        window.removeEventListener('pointerup', up);
+        window.removeEventListener('pointercancel', up);
+        if (moved) {
+          note.el.classList.remove('dragging');
+          this.dragging = null;
+          const before = { ...this.state(note), x: start.nx, y: start.ny, moved: note.moved };
+          note.moved = true;
+          this.pushUndo('Moved note', note, before);
+          this.select(note);
+          this.resizePage();
+        } else {
+          this.select(note);
+        }
+      };
+      window.addEventListener('pointermove', move);
+      window.addEventListener('pointerup', up);
+      window.addEventListener('pointercancel', up);
+    }
+
+    // Dragging near the top or bottom edge scrolls the page.
+    edgeScroll(clientY) {
+      const box = this.scroller.getBoundingClientRect();
+      const zone = 48;
+      if (clientY > box.bottom - zone) this.scroller.scrollTop += 14;
+      else if (clientY < box.top + zone) this.scroller.scrollTop -= 14;
+    }
+
+    // Double-click on an empty spot: a new note of your own, there.
+    doubleClick(e) {
+      if (this.noteAt(e.target) || e.target.closest?.('.section-head')) return;
+      const page = this.page.getBoundingClientRect();
+      const x = clamp((e.clientX - page.left) / this.zoom - 20, 0, PAGE_W - COL_W);
+      const y = Math.max(0, (e.clientY - page.top) / this.zoom - 20);
+      const section = [...this.sections].reverse().find((s) => s.y <= y) || this.currentSection(null);
+      const note = this.newNote(`<note type="summary" title=""><p>${PLACEHOLDER}</p></note>`, null, { animate: false, section });
+      if (!note) return;
+      note.fresh = true; // dropped again if nothing gets written in it
+      note.x = x;
+      note.y = y;
+      note.moved = true;
+      note.el.style.left = `${x}px`;
+      note.el.style.top = `${y}px`;
+      this.pushUndo('Added note', note, null);
+      this.select(note);
+      this.startEdit(note, { selectAll: true });
+    }
+
+    keyDown(e) {
+      if (this.editing) return;
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        if (e.shiftKey) this.redo();
+        else this.undo();
+        return;
+      }
+      if (mod && e.key.toLowerCase() === 'y') {
+        e.preventDefault();
+        this.redo();
+        return;
+      }
+      if (!this.selected) return;
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        e.preventDefault();
+        this.remove(this.selected);
+      } else if (e.key === 'Enter') {
+        e.preventDefault();
+        this.startEdit(this.selected);
+      } else if (e.key === 'Escape') {
+        this.select(null, { focus: true });
+      }
+    }
+
+    select(note, { quiet = false, focus = false } = {}) {
+      if (this.selected && this.selected !== note) this.selected.el?.classList.remove('selected');
+      this.selected = note;
+      this.hideAsk();
+      if (!note) {
+        this.ui.pop.hidden = true;
+        if (focus) this.scroller.focus({ preventScroll: true });
+        return;
+      }
+      note.el.classList.add('selected');
+      if (!quiet) {
+        this.showPop('main');
+        note.el.focus({ preventScroll: true });
+      }
+    }
+
+    showPop(mode) {
+      const u = this.ui;
+      const note = this.selected;
+      if (!note) return;
+      u.main.hidden = mode !== 'main' && mode !== 'ask';
+      u.editRow.hidden = mode !== 'edit';
+      u.askForm.hidden = mode !== 'ask';
+      u.chips.hidden = mode !== 'ask';
+      u.busyRow.hidden = mode !== 'busy';
+      const editable = note.data.type !== 'diagram' && note.data.type !== 'chart';
+      u.bold.hidden = u.mark.hidden = u.list.hidden = !(mode === 'edit' && editable && note.data.type !== 'code');
+      u.source.hidden = !note.source;
+      if (note.source) u.source.querySelector('span').textContent = Core.formatTime(note.source.start);
+      u.ask.hidden = !this.requestEdit;
+      u.pop.hidden = false;
+      u.pop.dataset.mode = mode;
+      this.positionUi();
+    }
+
+    positionUi() {
+      const pop = this.ui?.pop;
+      const note = this.selected;
+      if (!pop || pop.hidden || !note?.el) return;
+      const box = note.el.getBoundingClientRect();
+      const view = this.scroller.getBoundingClientRect();
+      const height = pop.offsetHeight;
+      const width = pop.offsetWidth;
+      let top = box.top - height - 8;
+      if (top < view.top + 4) top = Math.min(box.bottom + 8, view.bottom - height - 4);
+      const left = clamp(box.left, view.left + 6, Math.max(view.left + 6, view.right - width - 6));
+      pop.style.top = `${Math.round(top)}px`;
+      pop.style.left = `${Math.round(left)}px`;
+      const offscreen = box.bottom < view.top || box.top > view.bottom;
+      pop.classList.toggle('away', offscreen);
+      if (this.panel) this.positionPanel();
+    }
+
+    showAsk() {
+      this.showPop('ask');
+      this.ui.askInput.value = '';
+      this.ui.askInput.focus();
+    }
+
+    hideAsk() {
+      if (this.ui) this.ui.askInput.value = '';
+    }
+
+    // --- Undo ---------------------------------------------------------------
+
+    // Everything about a note that an action can change.
+    state(note) {
+      return { data: note.data, x: note.x, y: note.y, moved: note.moved, section: note.section, source: note.source };
+    }
+
+    restoreState(note, s) {
+      Object.assign(note, { data: s.data, x: s.x, y: s.y, moved: s.moved, section: s.section, source: s.source });
+      this.render(note);
+    }
+
+    // `before` is the note's state before the action, or null if it was added.
+    pushUndo(label, note, before, { removed = false, index = -1 } = {}) {
+      const after = removed ? null : this.state(note);
+      this.undoStack.push({ label, note, before, after, index });
+      if (this.undoStack.length > 100) this.undoStack.shift();
+      this.redoStack = [];
+    }
+
+    apply(entry, to) {
+      const { note } = entry;
+      const target = to === 'before' ? entry.before : entry.after;
+      const present = this.notes.includes(note);
+      if (!target) {
+        if (present) this.detach(note);
+      } else if (!present) {
+        const at = entry.index >= 0 ? Math.min(entry.index, this.notes.length) : this.notes.length;
+        this.notes.splice(at, 0, note);
+        note.el = null;
+        Object.assign(note, { data: target.data, x: target.x, y: target.y, moved: target.moved, section: target.section, source: target.source });
+        this.render(note);
+      } else {
+        this.restoreState(note, target);
+      }
+      this.settle();
+      this.compact();
+      this.changed();
+    }
+
+    undo() {
+      const entry = this.undoStack.pop();
+      if (!entry) return;
+      this.finishEdit({ save: false });
+      this.apply(entry, 'before');
+      this.redoStack.push(entry);
+      this.announce?.(`Undid: ${entry.label}`);
+    }
+
+    redo() {
+      const entry = this.redoStack.pop();
+      if (!entry) return;
+      this.apply(entry, 'after');
+      this.undoStack.push(entry);
+      this.announce?.(`Redid: ${entry.label}`);
+    }
+
+    detach(note) {
+      const i = this.notes.indexOf(note);
+      if (i !== -1) this.notes.splice(i, 1);
+      if (this.selected === note) this.select(null);
+      note.el?.remove();
+      note.el = null;
+    }
+
+    remove(note) {
+      if (!note) return;
+      if (this.editing === note) this.finishEdit({ save: false });
+      const index = this.notes.indexOf(note);
+      const before = this.state(note);
+      this.select(null, { focus: true });
+      const el = note.el;
+      el.classList.add('erasing');
+      // Out of the model right away; the element fades, then goes.
+      this.notes.splice(index, 1);
+      note.el = null;
+      setTimeout(() => el.remove(), reducedMotion.matches ? 0 : 220);
+      this.compact();
+      this.undoStack.push({ label: 'Deleted note', note, before, after: null, index });
+      this.redoStack = [];
+      this.changed();
+      this.toast?.('Note deleted', { action: 'Undo', onAction: () => this.undoIf(note) });
+    }
+
+    undoIf(note) {
+      const top = this.undoStack.at(-1);
+      if (top?.note === note) this.undo();
+      return true;
+    }
+
+    // --- Editing by hand ----------------------------------------------------
+
+    startEdit(note, { selectAll = false } = {}) {
+      if (!note || this.editing === note) return;
+      if (this.editing) this.finishEdit();
+      this.pen.finishAll();
+      this.select(note, { quiet: true });
+      this.editing = note;
+      note.editBefore = this.state(note);
+      note.el.classList.add('editing');
+      const type = note.data.type;
+      if (type === 'diagram' || type === 'chart' || type === 'equation') {
+        this.openPanel(note);
+        this.showPop('edit');
+        return;
+      }
+      const title = note.el.querySelector('.note-title');
+      const body = note.el.querySelector(type === 'code' ? 'pre' : '.note-text') || note.el.querySelector('.note-body');
+      // Formulas stay whole: edit them as text in the box that opens for them.
+      for (const mx of note.el.querySelectorAll('.mx')) mx.contentEditable = 'false';
+      if (!title) note.el.querySelector('.note-inner').prepend(h('h3', 'note-title'));
+      const titleEl = note.el.querySelector('.note-title');
+      titleEl.contentEditable = 'plaintext-only';
+      titleEl.dataset.placeholder = 'Title';
+      body.contentEditable = type === 'code' ? 'plaintext-only' : 'true';
+      body.dataset.placeholder = 'Write here';
+      for (const el of [titleEl, body]) {
+        el.spellcheck = true;
+        el.addEventListener('keydown', (e) => this.editKey(e, el === titleEl, body));
+        el.addEventListener('paste', (e) => {
+          e.preventDefault();
+          document.execCommand('insertText', false, e.clipboardData.getData('text/plain'));
+        });
+      }
+      note.editEls = { title: titleEl, body };
+      this.showPop('edit');
+      body.focus();
+      const range = document.createRange();
+      range.selectNodeContents(body);
+      if (!selectAll) range.collapse(false);
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+      this.positionUi();
+    }
+
+    editKey(e, isTitle, body) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        this.finishEdit();
+      } else if (isTitle && e.key === 'Enter') {
+        e.preventDefault();
+        body.focus();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b' && !isTitle) {
+        e.preventDefault();
+        document.execCommand('bold');
+      }
+      requestAnimationFrame(() => {
+        if (this.editing) {
+          this.editing.h = this.editing.el.offsetHeight;
+          this.positionUi();
+        }
+      });
+    }
+
+    // Saves (or drops) a hand edit, and draws the note fresh.
+    finishEdit({ save = true } = {}) {
+      const note = this.editing;
+      if (!note) return;
+      this.editing = null;
+      this.closePanel(save);
+      note.el.classList.remove('editing');
+      const before = note.editBefore;
+      delete note.editBefore;
+      if (note.editEls && save) {
+        const { title, body } = note.editEls;
+        const data = { ...note.data, title: clip(oneLine(title.textContent), 90) };
+        if (data.type === 'code') {
+          data.code = { ...data.code, text: body.innerText.replace(/ /g, ' ').replace(/\s+$/, '') };
+        } else {
+          const clean = cleanInto(body, document.createElement('div'));
+          tidyBlocks(clean);
+          data.html = clean.innerHTML;
+        }
+        note.data = data;
+      } else if (!save && before) {
+        note.data = before.data;
+      }
+      delete note.editEls;
+      const changed = before && toMarkup(before.data) !== toMarkup(note.data);
+      const blank = note.fresh && !note.data.title && oneLine(textOf(note.data.html)) === PLACEHOLDER;
+      if (note.fresh && (blank || !hasContent(note.data))) {
+        // A note of your own that was never written in: it just goes.
+        if (this.undoStack.at(-1)?.note === note) this.undoStack.pop();
+        this.detach(note);
+        this.compact();
+        this.changed();
+        return;
+      }
+      delete note.fresh;
+      if (!hasContent(note.data)) {
+        // Everything was deleted: the note goes (undo brings it back).
+        const index = this.notes.indexOf(note);
+        this.detach(note);
+        if (before) this.undoStack.push({ label: 'Deleted note', note, before, after: null, index });
+        this.changed();
+        return;
+      }
+      this.render(note);
+      this.settle();
+      this.compact();
+      if (changed) {
+        this.undoStack.push({ label: 'Edited note', note, before, after: this.state(note) });
+        this.redoStack = [];
+      }
+      this.changed();
+      this.select(note);
+    }
+
+    // A small form for notes that aren't plain text: a diagram's boxes and arrows,
+    // a chart's numbers, or formulas.
+    openPanel(note) {
+      this.closePanel(false);
+      const panel = h('div', 'note-panel');
+      panel.setAttribute('role', 'dialog');
+      panel.setAttribute('aria-label', 'Edit note');
+      const data = structuredClone(note.data);
+      const update = () => {
+        note.data = structuredClone(data);
+        const keep = { x: note.x, y: note.y };
+        this.render(note);
+        Object.assign(note, keep);
+        note.el.classList.add('editing');
+        this.settle();
+        this.resizePage();
+        this.positionUi();
+      };
+      const field = (label, input) => {
+        const wrap = h('label', 'panel-field');
+        wrap.append(h('span', 'panel-label', label), input);
+        return wrap;
+      };
+      const text = (value, onInput, placeholder = '') => {
+        const input = h('input', 'input panel-input');
+        input.type = 'text';
+        input.value = value;
+        input.placeholder = placeholder;
+        input.addEventListener('input', () => {
+          onInput(input.value);
+          update();
+        });
+        return input;
+      };
+      const removeBtn = (onClick, label) => {
+        const b = h('button', 'icon-btn small panel-x');
+        b.type = 'button';
+        b.title = label;
+        b.setAttribute('aria-label', label);
+        const s = svg('svg', { class: 'i', 'aria-hidden': 'true' });
+        s.append(svg('use', { href: '#i-x' }));
+        b.append(s);
+        b.addEventListener('click', () => {
+          onClick();
+          update();
+          rebuild();
+        });
+        return b;
+      };
+      const addBtn = (label, onClick) => {
+        const b = h('button', 'btn ghost panel-add', label);
+        b.type = 'button';
+        b.addEventListener('click', () => {
+          onClick();
+          update();
+          rebuild();
+        });
+        return b;
+      };
+      const content = h('div', 'panel-content');
+      const rebuild = () => {
+        content.replaceChildren();
+        content.append(field('Title', text(data.title, (v) => (data.title = v))));
+        if (data.type === 'diagram') {
+          const dg = data.diagram;
+          content.append(h('h4', 'panel-head', 'Boxes'));
+          dg.nodes.forEach((n, i) => {
+            const row = h('div', 'panel-row');
+            const shape = h('select', 'select panel-select');
+            for (const [value, label] of [['box', 'Box'], ['round', 'Oval'], ['diamond', 'Decision'], ['circle', 'Circle']]) shape.append(new Option(label, value, false, n.shape === value));
+            shape.setAttribute('aria-label', 'Shape');
+            shape.addEventListener('change', () => {
+              n.shape = shape.value;
+              update();
+            });
+            const label = text(n.label, (v) => (n.label = v || n.id), 'Label');
+            label.setAttribute('aria-label', `Box ${i + 1}`);
+            row.append(label, shape, removeBtn(() => {
+              dg.edges = dg.edges.filter((e) => e.from !== n.id && e.to !== n.id);
+              dg.nodes.splice(i, 1);
+            }, 'Remove box'));
+            content.append(row);
+          });
+          content.append(addBtn('Add a box', () => {
+            let k = dg.nodes.length + 1;
+            while (dg.nodes.some((n) => n.id === `b${k}`)) k++;
+            dg.nodes.push({ id: `b${k}`, label: 'New box', shape: 'box' });
+          }));
+          content.append(h('h4', 'panel-head', 'Arrows'));
+          const options = (select, value) => {
+            for (const n of dg.nodes) select.append(new Option(clip(n.label, 24), n.id, false, n.id === value));
+          };
+          dg.edges.forEach((e, i) => {
+            const row = h('div', 'panel-row arrow-row');
+            const from = h('select', 'select panel-select');
+            const to = h('select', 'select panel-select');
+            options(from, e.from);
+            options(to, e.to);
+            from.setAttribute('aria-label', 'From');
+            to.setAttribute('aria-label', 'To');
+            from.addEventListener('change', () => {
+              e.from = from.value;
+              update();
+            });
+            to.addEventListener('change', () => {
+              e.to = to.value;
+              update();
+            });
+            const label = text(e.label, (v) => (e.label = v), 'Label');
+            label.classList.add('short');
+            row.append(from, h('span', 'panel-arrow', '→'), to, label, removeBtn(() => dg.edges.splice(i, 1), 'Remove arrow'));
+            content.append(row);
+          });
+          if (dg.nodes.length >= 2) content.append(addBtn('Add an arrow', () => dg.edges.push({ from: dg.nodes[0].id, to: dg.nodes[1].id, label: '' })));
+          const dir = h('select', 'select panel-select');
+          dir.append(new Option('Top to bottom', 'down', false, dg.direction === 'down'), new Option('Left to right', 'right', false, dg.direction === 'right'));
+          dir.addEventListener('change', () => {
+            dg.direction = dir.value;
+            update();
+          });
+          content.append(field('Direction', dir));
+        } else if (data.type === 'chart') {
+          const ch = data.chart;
+          const kind = h('select', 'select panel-select');
+          for (const [value, label] of [['bar', 'Bars'], ['line', 'Line'], ['pie', 'Pie']]) kind.append(new Option(label, value, false, ch.kind === value));
+          kind.addEventListener('change', () => {
+            ch.kind = kind.value;
+            update();
+          });
+          content.append(field('Kind', kind));
+          content.append(h('h4', 'panel-head', 'Values'));
+          ch.points.forEach((p, i) => {
+            const row = h('div', 'panel-row');
+            const value = text(String(p.value), (v) => {
+              const n = parseFloat(v);
+              if (Number.isFinite(n)) p.value = n;
+            }, 'Value');
+            value.classList.add('short');
+            value.inputMode = 'decimal';
+            row.append(text(p.label, (v) => (p.label = v), 'Label'), value, removeBtn(() => ch.points.splice(i, 1), 'Remove value'));
+            content.append(row);
+          });
+          content.append(addBtn('Add a value', () => ch.points.push({ label: 'New', value: 1 })));
+          if (ch.kind !== 'pie') {
+            content.append(field('Across the bottom', text(ch.x, (v) => (ch.x = v))));
+            content.append(field('Up the side', text(ch.y, (v) => (ch.y = v))));
+          }
+        } else if (data.type === 'equation') {
+          const t = document.createElement('template');
+          t.innerHTML = data.html;
+          const eqs = [...t.content.querySelectorAll('eq')];
+          const others = [...t.content.childNodes].filter((n) => !(n.nodeType === 1 && n.tagName === 'EQ'));
+          const area = h('textarea', 'input panel-area');
+          area.value = oneLine(others.map((n) => n.textContent).join(' '));
+          area.rows = 3;
+          const write = () => {
+            const out = document.createElement('div');
+            for (const eq of eqs) if (eq.textContent.trim()) out.append(eq.cloneNode(true));
+            if (area.value.trim()) out.append(Object.assign(document.createElement('p'), { textContent: area.value.trim() }));
+            data.html = out.innerHTML;
+          };
+          content.append(h('p', 'help', 'Type each formula on its own line, like C = E - N + 2, or with LaTeX, like \\frac{a}{b} or x^2.'));
+          eqs.forEach((eq, i) => {
+            const row = h('div', 'panel-row');
+            const input = text(eq.textContent, (v) => {
+              eq.textContent = v;
+              write();
+            }, 'Formula');
+            input.classList.add('mono');
+            row.append(input, removeBtn(() => {
+              eqs.splice(i, 1);
+              write();
+            }, 'Remove formula'));
+            content.append(row);
+          });
+          content.append(addBtn('Add a formula', () => {
+            eqs.push(Object.assign(document.createElement('eq'), { textContent: 'x = 1' }));
+            write();
+          }));
+          area.addEventListener('input', () => {
+            write();
+            update();
+          });
+          content.append(field('What the symbols mean', area));
+        }
+      };
+      rebuild();
+      const foot = h('div', 'panel-foot');
+      const cancel = h('button', 'btn ghost', 'Cancel');
+      cancel.type = 'button';
+      cancel.addEventListener('click', () => this.finishEdit({ save: false }));
+      const done = h('button', 'btn primary', 'Done');
+      done.type = 'button';
+      done.addEventListener('click', () => this.finishEdit());
+      foot.append(cancel, done);
+      panel.append(content, foot);
+      panel.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape') {
+          e.stopPropagation();
+          this.finishEdit();
+        }
+      });
+      this.layer.append(panel);
+      this.panel = panel;
+      this.panelData = data;
+      this.positionPanel();
+      panel.querySelector('input, select, textarea')?.focus();
+    }
+
+    positionPanel() {
+      const panel = this.panel;
+      const note = this.editing;
+      if (!panel || !note?.el) return;
+      const box = note.el.getBoundingClientRect();
+      const view = this.scroller.getBoundingClientRect();
+      const width = panel.offsetWidth;
+      const height = panel.offsetHeight;
+      // Beside the note if there's room, otherwise on the right edge of the page.
+      let left = box.right + 14;
+      if (left + width > view.right - 8) left = box.left - width - 14;
+      if (left < view.left + 8) left = view.right - width - 12;
+      const top = clamp(box.top, view.top + 8, Math.max(view.top + 8, view.bottom - height - 8));
+      panel.style.left = `${Math.round(left)}px`;
+      panel.style.top = `${Math.round(top)}px`;
+    }
+
+    closePanel() {
+      this.panel?.remove();
+      this.panel = null;
+      this.panelData = null;
+    }
+
+    renameSection(section) {
+      const title = section.el.querySelector('.section-title');
+      this.pen.finishAll();
+      title.contentEditable = 'plaintext-only';
+      title.focus();
+      const range = document.createRange();
+      range.selectNodeContents(title);
+      getSelection().removeAllRanges();
+      getSelection().addRange(range);
+      const finish = (save) => {
+        title.removeEventListener('blur', onBlur);
+        title.contentEditable = 'false';
+        const next = clip(oneLine(title.textContent), 80);
+        if (save && next && next !== section.title) {
+          section.title = next;
+          section.renamed = true;
+        }
+        this.renderSection(section, false);
+        this.settle();
+        this.changed();
+      };
+      const onBlur = () => finish(true);
+      title.addEventListener('blur', onBlur);
+      title.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          title.blur();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          title.removeEventListener('blur', onBlur);
+          finish(false);
+        }
+      });
+    }
+
+    // --- Asking the AI for a new version -----------------------------------
+
+    async ask(instruction) {
+      const note = this.selected;
+      if (!note || !this.requestEdit || this.asking) return;
+      this.pen.finishAll();
+      const abort = new AbortController();
+      this.asking = { note, abort };
+      this.ui.busyText.textContent = 'Redrawing this note…';
+      this.showPop('busy');
+      note.el.classList.add('redrawing');
+      const prompt = Core.buildEditPrompt({ instruction, note: toMarkup(note.data), section: note.section.title, source: note.source?.text || '' });
+      const stream = new Core.BlockStream();
+      const blocks = [];
+      try {
+        await this.requestEdit({ prompt, signal: abort.signal, onText: (text) => blocks.push(...stream.push(text)) });
+        blocks.push(...stream.end());
+        const notes = blocks.filter((b) => b.kind === 'note');
+        if (abort.signal.aborted) throw new Error('Stopped.');
+        if (!notes.length) throw new Error('The AI didn’t send a new version.');
+        const first = parseNote(notes[0].markup);
+        if (!hasContent(first)) throw new Error('The AI’s new version was empty.');
+        const before = this.state(note);
+        note.data = first;
+        note.el.classList.remove('redrawing');
+        this.render(note, { animate: true });
+        this.pushUndo('Redid note', note, before);
+        // More than one: the rest go right after it.
+        let previous = note;
+        for (const extra of notes.slice(1, 4)) {
+          const added = this.newNote(extra.markup, note.source, { after: previous, section: note.section });
+          if (added) {
+            this.pushUndo('Added note', added, null);
+            previous = added;
+          }
+        }
+        this.changed();
+        this.select(note);
+        this.announce?.('Note redrawn');
+      } catch (err) {
+        note.el?.classList.remove('redrawing');
+        if (!abort.signal.aborted) this.toast?.(`Couldn’t redo the note: ${cleanError(err)}`);
+        if (this.selected === note) this.showPop('main');
+      } finally {
+        this.asking = null;
+      }
+    }
+
+    // --- Whole page ---------------------------------------------------------
+
+    finishDrawing() {
+      this.pen.finishAll();
+    }
+
+    // Everything clear() removes, for Undo.
+    snapshot() {
+      this.finishEdit();
+      this.pen.finishAll();
+      const els = [...this.page.querySelectorAll('.note, .section-head')];
+      return { sections: this.sections, notes: this.notes, count: this.count, els, undo: this.undoStack, redo: this.redoStack };
+    }
+
+    restore(saved) {
+      this.clear();
+      Object.assign(this, { sections: saved.sections, notes: saved.notes, count: saved.count, undoStack: saved.undo, redoStack: saved.redo });
+      this.page.append(...saved.els);
+      this.resizePage();
+      this.changed();
+    }
+
+    clear() {
+      this.finishEdit({ save: false });
+      this.select(null);
+      this.asking?.abort.abort();
+      this.pen.finishAll();
+      for (const el of this.page.querySelectorAll('.note, .section-head')) el.remove();
+      this.sections = [];
+      this.notes = [];
+      this.count = 0;
+      this.undoStack = [];
+      this.redoStack = [];
+      this.generation++;
+      this.chain = Promise.resolve();
+      this.setFollowing(true);
+      this.resizePage();
+      this.changed();
+    }
+
+    // A web page with the notes as they look now, fonts and all.
+    toHTML({ title, css, fonts }) {
+      this.finishEdit();
+      this.pen.finishAll();
+      const page = this.page.cloneNode(true);
+      page.querySelector('.pen')?.remove();
+      for (const el of page.querySelectorAll('[contenteditable], [tabindex]')) {
+        el.removeAttribute('contenteditable');
+        el.removeAttribute('tabindex');
+      }
+      for (const el of page.querySelectorAll('.selected, .drawing, .editing')) el.classList.remove('selected', 'drawing', 'editing');
+      page.style.zoom = '';
+      const faces = Object.entries(fonts || {})
+        .map(([file, data]) => {
+          const family = { 'Caveat.ttf': 'TNT Hand', 'PatrickHand.ttf': 'TNT Print', 'ComicMono.ttf': 'TNT Mono' }[file];
+          return family ? `@font-face{font-family:"${family}";src:url(data:font/ttf;base64,${data}) format("truetype");font-weight:${file === 'Caveat.ttf' ? '400 700' : '400'};}` : '';
+        })
+        .join('\n');
+      const safeTitle = Core.escapeText(title || 'Notes');
+      return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${safeTitle}</title>
+<style>
+${faces}
+${css}
+body{margin:0;background:var(--paper);}
+.saved{display:flex;justify-content:center;padding:24px 0;}
+</style>
+</head>
+<body class="saved-notes">
+<div class="saved">${page.outerHTML}</div>
+</body>
+</html>
+`;
+    }
+  }
+
+  function sectionOrder(board, section) {
+    // A section comes after every note created before it.
+    const firstNote = board.notes.find((n) => n.section === section);
+    if (firstNote) return firstNote.order - 0.5;
+    const i = board.sections.indexOf(section);
+    const prev = board.sections.slice(0, i).reverse().map((s) => board.notes.filter((n) => n.section === s).at(-1)).find(Boolean);
+    return (prev ? prev.order : 0) + 0.25;
+  }
+
+  function rectOf(item) {
+    const ref = item.ref;
+    if (item.kind === 'section') return { x: MARGIN, y: ref.y, w: WIDE_W, h: ref.h || 56 };
+    return { x: ref.x, y: ref.y, w: ref.w, h: ref.h };
+  }
+
+  function isDecoOf(el, note) {
+    return note.contains(el);
+  }
+
+  function textOf(html) {
+    const t = document.createElement('template');
+    t.innerHTML = html;
+    return t.content.textContent;
+  }
+
+  function hasContent(data) {
+    if (data.diagram?.nodes.length) return true;
+    if (data.chart?.points.length) return true;
+    if (data.code?.text.trim()) return true;
+    const t = document.createElement('template');
+    t.innerHTML = data.html;
+    return Boolean(oneLine(t.content.textContent));
+  }
+
+  function wrapHtml(fragment) {
+    const div = document.createElement('div');
+    div.append(fragment);
+    return div.innerHTML;
+  }
+
+  // Wraps the selected words in a highlighter mark (or takes it off).
+  function highlightSelection() {
+    const selection = getSelection();
+    if (!selection.rangeCount || selection.isCollapsed) return;
+    const range = selection.getRangeAt(0);
+    const inMark = range.commonAncestorContainer.parentElement?.closest('mark');
+    if (inMark) {
+      inMark.replaceWith(...inMark.childNodes);
+      return;
+    }
+    const text = range.toString();
+    if (!text.trim()) return;
+    document.execCommand('insertHTML', false, `<mark>${Core.escapeText(text)}</mark>`);
+  }
+
+  function cleanError(err) {
+    return String(err?.message || err).replace(/^Error invoking remote method '[^']+': (Error: )?/, '');
+  }
+
+  root.Notes = { Board, parseNote, toMarkup, gist, PAGE_W };
+})(typeof globalThis !== 'undefined' ? globalThis : this);

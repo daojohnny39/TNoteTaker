@@ -5,7 +5,8 @@
 // (voice-worker.js) makes voice prints, so the window can tell speakers apart.
 // account.js signs in to the TNoteTaker account, which devices.js uses to find
 // the student's other computers, so one can run Whisper for another. ai.js signs
-// in to the Claude and ChatGPT accounts that will write notes.
+// in to the Claude and ChatGPT accounts that write the notes, and notes requests
+// stream their answers back to the window (renderer/notes.js draws them).
 
 const {
   app,
@@ -27,6 +28,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { createAccount } = require('./account');
 const { createAi } = require('./ai');
+const { SYSTEM_PROMPT: NOTES_SYSTEM_PROMPT } = require('./renderer/notes-core');
 const { createDevices } = require('./devices');
 const { collectSpecs } = require('./specs');
 const { createUpdater } = require('./updater');
@@ -55,6 +57,9 @@ const WINDOW_BACKGROUND = { light: '#fbfaf7', dark: '#141210' };
 const TOP_BAR_HEIGHT = 52;
 const THEMES = ['system', 'light', 'dark'];
 const MAX_SAVE_CHARS = 50_000_000;
+const NOTES_PROVIDERS = ['claude', 'openai'];
+const NOTES_TIMEOUT = 90_000;
+const MAX_NOTES_PROMPT = 40_000;
 
 // `npm start -- --file lecture.mp3 [--mute]` transcribes a recording as if it were live.
 const startupFile = argValue('--file');
@@ -157,11 +162,30 @@ function cleanPrefs(input) {
   if (typeof input.shareEngine === 'boolean') out.shareEngine = input.shareEngine;
   // Settings show every technical detail, not just the simple view.
   if (typeof input.advancedSettings === 'boolean') out.advancedSettings = input.advancedSettings;
+  // Notes: on or off, and which AI account writes them ('' for whichever is signed in).
+  if (typeof input.notesEnabled === 'boolean') out.notesEnabled = input.notesEnabled;
+  if (input.notesProvider === '' || NOTES_PROVIDERS.includes(input.notesProvider)) out.notesProvider = input.notesProvider;
+  // The transcript column next to the notes: shown or not, and how wide.
+  if (typeof input.transcriptOpen === 'boolean') out.transcriptOpen = input.transcriptOpen;
+  if (Number.isFinite(input.transcriptWidth)) out.transcriptWidth = Math.round(Math.min(640, Math.max(240, input.transcriptWidth)));
   return out;
 }
 
 function loadPrefs() {
-  const defaults = { theme: 'system', showStats: false, micId: '', filterVoices: true, engineDevice: '', engineDeviceName: '', shareEngine: true, advancedSettings: false };
+  const defaults = {
+    theme: 'system',
+    showStats: false,
+    micId: '',
+    filterVoices: true,
+    engineDevice: '',
+    engineDeviceName: '',
+    shareEngine: true,
+    advancedSettings: false,
+    notesEnabled: true,
+    notesProvider: '',
+    transcriptOpen: true,
+    transcriptWidth: 340,
+  };
   try {
     const saved = cleanPrefs(JSON.parse(fs.readFileSync(prefsFile(), 'utf8')));
     // Performance stats show only with Advanced settings on, so whoever turned them
@@ -193,6 +217,34 @@ function setPrefs(patch) {
     console.error(`Couldn't save preferences: ${err.message}`);
   }
   return prefs;
+}
+
+// Notes: each request goes to the AI account that writes notes, and its answer
+// streams back to the window as 'notes:text' events while it's written.
+const notesRequests = new Map(); // request id → AbortController
+
+async function writeNotes({ id, prompt } = {}) {
+  if (!Number.isSafeInteger(id) || notesRequests.has(id)) throw new Error('Bad notes request.');
+  if (typeof prompt !== 'string' || !prompt || prompt.length > MAX_NOTES_PROMPT) throw new Error('Bad notes request.');
+  const provider = ai.notesAccount(prefs.notesProvider);
+  if (!provider) throw new Error('Sign in to Claude or ChatGPT in Settings to have notes written.');
+  const abort = new AbortController();
+  notesRequests.set(id, abort);
+  try {
+    return await ai.complete(provider, {
+      system: NOTES_SYSTEM_PROMPT,
+      prompt,
+      timeout: NOTES_TIMEOUT,
+      signal: abort.signal,
+      onText: (text) => send('notes:text', { id, text }),
+    });
+  } finally {
+    notesRequests.delete(id);
+  }
+}
+
+function cancelNotes(id) {
+  notesRequests.get(id)?.abort();
 }
 
 // Asks where to save a file, starting in Documents. Returns the path, or null if
@@ -230,6 +282,41 @@ async function saveTranscript({ text, name } = {}) {
     return { ok: false, message: err.message };
   }
   return { ok: true, name: path.basename(filePath) };
+}
+
+// Saves the notes page as a standalone HTML file.
+async function saveNotes({ html, name } = {}) {
+  if (typeof html !== 'string' || !html) return { ok: false, message: 'There are no notes to save yet.' };
+  if (html.length > MAX_SAVE_CHARS) return { ok: false, message: 'The notes are too long to save.' };
+  const filePath = await askSavePath({ title: 'Save notes', name, fallback: 'Notes', filters: [{ name: 'Web page', extensions: ['html'] }] });
+  if (!filePath) return { ok: false, canceled: true };
+  try {
+    await fs.promises.writeFile(filePath, html, 'utf8');
+  } catch (err) {
+    return { ok: false, message: err.message };
+  }
+  return { ok: true, name: path.basename(filePath) };
+}
+
+// The handwriting fonts, for embedding in saved notes.
+async function noteFonts() {
+  const dir = path.join(__dirname, 'renderer', 'fonts');
+  const out = {};
+  for (const file of ['Caveat.ttf', 'PatrickHand.ttf', 'ComicMono.ttf']) {
+    try {
+      out[file] = (await fs.promises.readFile(path.join(dir, file))).toString('base64');
+    } catch {
+      // Saved notes fall back to the reader's own fonts.
+    }
+  }
+  return out;
+}
+
+// Opens a transcript (.txt) the student dropped or picked, as text.
+async function readTextFile(filePath) {
+  const stat = await fs.promises.stat(filePath);
+  if (stat.size > 20 * 1024 * 1024) throw new Error('That file is too big to be a transcript.');
+  return fs.promises.readFile(filePath, 'utf8');
 }
 
 // Saving the recording. It can run to hundreds of MB, more than one message
@@ -521,6 +608,8 @@ function voicePrint(pcm) {
 async function readStartupFile() {
   if (!startupFile) return null;
   const filePath = path.resolve(startupFile);
+  // A transcript opens as text; anything else plays as a recording.
+  if (/\.txt$/i.test(filePath)) return { name: path.basename(filePath), text: await readTextFile(filePath) };
   return { name: path.basename(filePath), data: await fs.promises.readFile(filePath), muted: startupMuted };
 }
 
@@ -591,6 +680,10 @@ app.whenReady().then(() => {
   ipcMain.handle('ai:submit-code', (_event, id, code) => ai.submitCode(id, code));
   ipcMain.handle('ai:sign-out', (_event, id) => ai.signOut(id));
   ipcMain.handle('ai:test', (_event, id) => ai.test(id));
+  ipcMain.handle('notes:write', (_event, request) => writeNotes(request));
+  ipcMain.handle('notes:cancel', (_event, id) => cancelNotes(id));
+  ipcMain.handle('notes:save', (_event, request) => saveNotes(request));
+  ipcMain.handle('notes:fonts', () => noteFonts());
   ipcMain.handle('account:status', () => account.status());
   ipcMain.handle('account:google', () => account.signInWithGoogle());
   ipcMain.handle('account:reopen', () => account.reopenGooglePage());
@@ -649,6 +742,7 @@ app.whenReady().then(() => {
 
 app.on('window-all-closed', () => app.quit());
 app.on('will-quit', () => {
+  for (const abort of notesRequests.values()) abort.abort();
   ai?.stopAll();
   account?.stop();
   devices?.stop();

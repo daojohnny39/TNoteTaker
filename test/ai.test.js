@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const {
+  claudeStreamText,
   createAi,
   findClaude,
   findCodex,
@@ -166,5 +167,86 @@ test('a test that is still running when the account changes is stopped, and its 
   await testing;
   assert.equal(ai.status().claude.test.state, 'idle', 'the old answer landed on the new sign-in');
   assert.ok(Date.now() - started < 2500, 'the old request kept running');
+  ai.stopAll();
+});
+
+// --- Streaming answers, for notes ---
+
+const delta = (text) => JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } } });
+
+test('reads the text out of Claude Code\'s streaming events', () => {
+  assert.equal(claudeStreamText(delta('<note')), '<note');
+  assert.equal(claudeStreamText(JSON.stringify({ type: 'stream_event', event: { type: 'message_start' } })), '');
+  // A subagent's text isn't the answer.
+  assert.equal(claudeStreamText(JSON.stringify({ ...JSON.parse(delta('x')), parent_tool_use_id: 'toolu_1' })), '');
+  assert.equal(claudeStreamText('{"type":"stream_event", text_delta broken'), '');
+  assert.equal(claudeStreamText('plain text'), '');
+  const args = programFor('claude', os.tmpdir()).complete('system', { stream: true });
+  for (const flag of ['stream-json', '--verbose', '--include-partial-messages']) assert.ok(args.includes(flag), flag);
+  assert.ok(!programFor('claude', os.tmpdir()).complete('system').includes('stream-json'));
+});
+
+// A stand-in for Claude Code that prints `script`'s output; always signed in.
+function streamingStandIn(dir, script, { streams = true } = {}) {
+  return {
+    bin: process.execPath,
+    home: path.join(dir, 'home'),
+    workDir: path.join(dir, 'work'),
+    env: {},
+    status: ['-e', 'console.log("in")'],
+    signIn: () => ['-e', ''],
+    signInMethods: ['plan'],
+    signOut: ['-e', ''],
+    complete: () => ['-e', script],
+    streams,
+    streamText: claudeStreamText,
+    parseStatus: () => ({ signedIn: true, account: '', plan: '', via: '' }),
+    parseResult: (out) => parseClaudeResult(out.stdout),
+  };
+}
+
+test('a notes request streams the answer as it is written', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tnt-ai-'));
+  const result = JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: '<note>Hello there</note>', modelUsage: { 'claude-haiku-5-5': {} } });
+  // Pieces arrive over time, and one line is split across two writes.
+  const script = `
+    const lines = ${JSON.stringify([delta('<note>'), delta('Hello'), delta(' there</note>')])};
+    const out = (t) => process.stdout.write(t);
+    setTimeout(() => out(lines[0] + '\\n'), 20);
+    setTimeout(() => out(lines[1].slice(0, 10)), 60);
+    setTimeout(() => out(lines[1].slice(10) + '\\n' + lines[2] + '\\n'), 100);
+    setTimeout(() => out(${JSON.stringify(result)} + '\\n'), 140);`;
+  const ai = createAi({ dataDir: dir, openExternal: async () => {}, programs: { claude: streamingStandIn(dir, script) } });
+  await ai.refresh('claude');
+  const pieces = [];
+  const answer = await ai.complete('claude', { system: 's', prompt: 'p', onText: (t) => pieces.push(t) });
+  assert.deepEqual(pieces, ['<note>', 'Hello', ' there</note>']);
+  assert.equal(answer.text, '<note>Hello there</note>');
+  assert.equal(ai.notesAccount('openai'), 'claude', 'falls back to the account that is signed in');
+  assert.equal(ai.notesAccount('claude'), 'claude');
+  ai.stopAll();
+});
+
+test('a program that can\'t stream hands over its whole answer at the end', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tnt-ai-'));
+  const result = JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'All of it', modelUsage: {} });
+  const ai = createAi({ dataDir: dir, openExternal: async () => {}, programs: { claude: streamingStandIn(dir, `console.log(${JSON.stringify(result)})`, { streams: false }) } });
+  await ai.refresh('claude');
+  const pieces = [];
+  await ai.complete('claude', { system: 's', prompt: 'p', onText: (t) => pieces.push(t) });
+  assert.deepEqual(pieces, ['All of it']);
+  ai.stopAll();
+});
+
+test('a notes request stops when it is cancelled', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tnt-ai-'));
+  const ai = createAi({ dataDir: dir, openExternal: async () => {}, programs: { claude: streamingStandIn(dir, 'setTimeout(Object, 10000)') } });
+  await ai.refresh('claude');
+  const abort = new AbortController();
+  const started = Date.now();
+  const request = ai.complete('claude', { system: 's', prompt: 'p', onText: () => {}, signal: abort.signal });
+  setTimeout(() => abort.abort(), 200);
+  await assert.rejects(request, /Stopped/);
+  assert.ok(Date.now() - started < 3000, 'the program kept running');
   ai.stopAll();
 });

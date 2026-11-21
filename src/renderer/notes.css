@@ -1,0 +1,419 @@
+/* The notes page: handwriting on dotted paper. notes.js draws into it.
+   Fonts: Caveat and Patrick Hand (SIL Open Font License), Comic Mono (MIT);
+   licenses in fonts/. */
+
+@font-face { font-family: "TNT Hand"; src: url("fonts/Caveat.ttf") format("truetype"); font-weight: 400 700; font-display: block; }
+@font-face { font-family: "TNT Print"; src: url("fonts/PatrickHand.ttf") format("truetype"); font-display: block; }
+@font-face { font-family: "TNT Mono"; src: url("fonts/ComicMono.ttf") format("truetype"); font-display: block; }
+
+:root {
+  --paper: oklch(0.992 0.005 90);
+  --paper-dot: oklch(0.85 0.012 85);
+  --pen: oklch(0.34 0.075 262); /* blue-black ink */
+  --pen-soft: oklch(0.5 0.05 262);
+  --pen-red: oklch(0.55 0.17 28);
+  --pen-green: oklch(0.48 0.1 160);
+  --highlight: oklch(0.92 0.15 100 / 0.78);
+  --code-tint: oklch(0.955 0.012 262 / 0.7);
+  --pick: oklch(0.6 0.13 250);
+  --hand: "TNT Hand", "Segoe Print", "Bradley Hand", cursive;
+  --print: "TNT Print", "Segoe Print", "Bradley Hand", cursive;
+  --hand-mono: "TNT Mono", "Cascadia Mono", "SF Mono", ui-monospace, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: oklch(0.205 0.01 262);
+    --paper-dot: oklch(0.31 0.012 262);
+    --pen: oklch(0.9 0.03 240);
+    --pen-soft: oklch(0.74 0.035 240);
+    --pen-red: oklch(0.76 0.13 32);
+    --pen-green: oklch(0.79 0.11 160);
+    --highlight: oklch(0.74 0.14 100 / 0.36);
+    --code-tint: oklch(0.27 0.02 262 / 0.75);
+    --pick: oklch(0.74 0.11 250);
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   The scrolling area and the page */
+
+.notes-scroll {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--paper);
+  outline: none;
+}
+
+.page {
+  position: relative;
+  width: 960px; /* PAGE_W in notes.js; scaled to the pane with zoom */
+  min-height: 100%;
+  background-image: radial-gradient(circle at 1px 1px, var(--paper-dot) 1px, transparent 1.5px);
+  background-size: 26px 26px;
+  background-position: 13px 13px;
+  color: var(--pen);
+  font-family: var(--hand);
+  -webkit-font-smoothing: antialiased;
+}
+
+.page svg path { fill: none; stroke: currentColor; stroke-linecap: round; stroke-linejoin: round; }
+
+/* Words not written yet: notes.js uncovers them left to right. */
+.w.unwritten { clip-path: inset(-40% 100% -40% -12%); }
+
+/* ---------------------------------------------------------------------------
+   Sections */
+
+.section-head { position: absolute; z-index: 1; }
+.section-title {
+  margin: 0;
+  overflow-wrap: anywhere;
+  font: 700 46px/1.08 var(--hand);
+  letter-spacing: 0.005em;
+}
+.section-title[contenteditable="plaintext-only"] {
+  outline: none;
+  border-radius: 6px;
+  background: color-mix(in oklab, var(--pick) 10%, transparent);
+  cursor: text;
+}
+.section-rule { display: block; margin: -2px 0 0 -4px; overflow: visible; }
+.page .section-rule path { stroke: var(--pen-red); stroke-width: 2.6; opacity: 0.85; }
+
+/* ---------------------------------------------------------------------------
+   Notes */
+
+.note {
+  position: absolute;
+  z-index: 2;
+  padding: 6px 10px 8px;
+  border-radius: 12px;
+  color: var(--pen);
+  cursor: grab;
+  outline: none;
+  user-select: none;
+  transition: box-shadow 160ms, background-color 160ms, opacity 220ms, transform 220ms var(--ease-out), filter 220ms;
+}
+@media (hover: hover) {
+  .note:hover:not(.selected):not(.editing) { box-shadow: 0 0 0 1.5px color-mix(in oklab, var(--pen) 18%, transparent); }
+}
+/* Sliding into a new spot when something above it changed (notes.js glide()). */
+.note.gliding,
+.section-head.gliding { transition: top 320ms var(--ease-out), box-shadow 160ms, opacity 220ms; }
+.note.placing { transition: none; }
+.note.selected { z-index: 4; box-shadow: 0 0 0 2px color-mix(in oklab, var(--pick) 75%, transparent); }
+.note.dragging {
+  z-index: 6;
+  cursor: grabbing;
+  background: color-mix(in oklab, var(--paper) 92%, transparent);
+  box-shadow: 0 0 0 2px var(--pick), 0 18px 36px -16px oklch(0.2 0.03 262 / 0.45);
+  transform: rotate(-0.5deg) scale(1.01);
+  transition: box-shadow 160ms, transform 160ms var(--ease-out);
+}
+.note.editing {
+  z-index: 5;
+  cursor: auto;
+  user-select: text;
+  background: var(--paper);
+  box-shadow: 0 0 0 2px var(--pick), 0 10px 30px -14px oklch(0.2 0.03 262 / 0.35);
+}
+.note.redrawing { opacity: 0.4; animation: breathe 1.4s ease-in-out infinite; }
+.note.erasing { opacity: 0; filter: blur(3px); transform: scale(0.98); pointer-events: none; }
+.note:focus-visible { box-shadow: 0 0 0 2px var(--pick); }
+
+.note-inner { position: relative; }
+.note-title {
+  position: relative;
+  margin: 0 0 3px;
+  overflow-wrap: anywhere;
+  font: 700 30px/1.12 var(--hand);
+}
+.note-body { font: 400 25px/1.27 var(--hand); overflow-wrap: anywhere; }
+.note-text p,
+.note-caption p { margin: 0 0 4px; }
+.note-caption { margin-top: 4px; font-size: 22px; color: var(--pen-soft); }
+.note b { font-weight: 700; }
+.note i { font-style: normal; color: var(--pen-soft); }
+.note u { text-decoration-thickness: 1.5px; text-underline-offset: 3px; }
+.note code { font: 0.76em var(--hand-mono); }
+.note sub,
+.note sup { font-size: 0.7em; }
+
+/* The highlighter, swept over the words after they're written. */
+.note mark,
+.note .marker {
+  padding: 0 3px;
+  margin: 0 -1px;
+  border-radius: 3px 8px 4px 9px;
+  background-color: transparent;
+  background-image: linear-gradient(var(--highlight), var(--highlight));
+  background-repeat: no-repeat;
+  background-position: 0 55%;
+  background-size: 100% 78%;
+  color: inherit;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+.note .marker.unmarked { background-size: 0% 78%; }
+
+/* Lists, with bullets and numbers drawn by hand. */
+.note ul,
+.note ol { margin: 0 0 2px; padding: 0; list-style: none; }
+.note li { position: relative; margin: 1px 0; padding-left: 22px; }
+.note ol > li { padding-left: 30px; }
+.note li li { font-size: 0.92em; }
+.note .bullet { position: absolute; left: 1px; top: 0.4em; overflow: visible; }
+.note .bullet path { stroke-width: 2.4; }
+.note .num { position: absolute; left: 0; top: 0; font-weight: 700; }
+/* While editing, new lines get plain marks until the note is drawn again. */
+.note.editing .bullet,
+.note.editing .num { display: none; }
+.note.editing ul > li::before { content: "–"; position: absolute; left: 3px; }
+.note.editing ol { counter-reset: step; }
+.note.editing ol > li { counter-increment: step; }
+.note.editing ol > li::before { content: counter(step) "."; position: absolute; left: 0; font-weight: 700; }
+.note [contenteditable] { outline: none; cursor: text; }
+.note [contenteditable][data-placeholder]:empty::before { content: attr(data-placeholder); opacity: 0.45; }
+
+/* Decorations positioned over a note: boxes and underlines. */
+.box-svg,
+.underline-svg { position: absolute; overflow: visible; pointer-events: none; }
+.box-svg path { stroke-width: 1.9; }
+.page .underline-svg path { stroke-width: 2; opacity: 0.55; }
+.note[data-type="definition"] .box-svg path { stroke: var(--pen-soft); }
+.note[data-type="definition"] .note-inner { padding: 2px 4px; }
+
+/* Types */
+.note[data-type="tip"] { color: var(--pen-red); }
+.tip-star { position: absolute; left: -20px; top: 8px; overflow: visible; }
+.tip-star path { stroke-width: 2; }
+.note[data-type="example"] .note-tag { color: var(--pen-green); }
+.note[data-type="question"] b { color: var(--pen-red); }
+.note[data-type="equation"] .note-text > p { font-size: 22px; color: var(--pen-soft); }
+/* Room for the box drawn around the first formula. */
+.note[data-type="equation"] .note-text > .mx-display:first-child { margin-top: 14px; margin-bottom: 14px; margin-left: 12px; }
+
+/* ---------------------------------------------------------------------------
+   Formulas (notes.js lays out a small part of LaTeX in handwriting) */
+
+.mx { font-family: var(--hand); white-space: nowrap; }
+.mx-display { display: block; width: fit-content; max-width: 100%; margin: 6px 0 8px 6px; overflow-x: auto; font-size: 32px; line-height: 1.3; }
+.mx-row { display: inline; }
+.mx-num { font-variant-numeric: lining-nums; }
+.mx-op { margin: 0 0.16em; }
+.mx-rel { margin: 0 0.24em; }
+.mx-fn { margin-right: 0.1em; }
+.mx-text { margin: 0 0.12em; }
+.mx-space { display: inline-block; }
+.mx-br { display: block; height: 0; }
+.mx-frac { display: inline-flex; flex-direction: column; align-items: center; margin: 0 0.12em; vertical-align: middle; }
+.mx-num-part,
+.mx-den-part { padding: 0 0.15em; font-size: 0.84em; line-height: 1.05; }
+.mx-bar { align-self: stretch; height: 2px; margin: 1px 0 2px; border-radius: 2px; background: currentColor; }
+.mx-sup { font-size: 0.64em; vertical-align: 0.7em; line-height: 0; }
+.mx-sub { font-size: 0.64em; vertical-align: -0.3em; line-height: 0; }
+.mx-both { display: inline-flex; flex-direction: column; font-size: 0.64em; line-height: 1; vertical-align: -0.5em; }
+.mx-big { display: inline-flex; flex-direction: column; align-items: center; margin: 0 0.15em; vertical-align: middle; line-height: 1; }
+.mx-bigop { font-size: 1.5em; line-height: 1; }
+.mx-limit { font-size: 0.58em; line-height: 1.1; }
+.mx-lim .mx-fn { margin: 0; }
+.mx-sqrt { display: inline-flex; align-items: flex-end; }
+.mx-radical { font-size: 1.12em; line-height: 1; }
+.mx-sqrt-body { position: relative; padding: 3px 2px 0 1px; }
+.mx-vinculum { position: absolute; top: 1px; left: 0; right: 0; height: 2px; border-radius: 2px; background: currentColor; }
+.mx-index { margin-right: -0.35em; font-size: 0.55em; vertical-align: 1.1em; }
+.mx-accent { position: relative; display: inline-block; }
+.mx-accent-mark { position: absolute; top: -0.5em; left: 0; right: 0; font-size: 0.8em; text-align: center; }
+.mx-accent-under .mx-accent-mark { top: auto; bottom: -0.55em; }
+.mx-fence { display: inline-flex; align-items: center; vertical-align: middle; }
+.mx-delim.stretched { display: inline-block; transform-origin: center; }
+.mx-matrix { display: inline-grid; align-items: center; justify-items: center; gap: 2px 16px; margin: 0 4px; vertical-align: middle; }
+.mx-matrix.mx-left { justify-items: start; }
+
+/* ---------------------------------------------------------------------------
+   Diagrams and charts: strokes in SVG, words in HTML on top */
+
+.diagram,
+.chart { position: relative; margin: 4px auto 2px; }
+.ink-svg { position: absolute; top: 0; left: 0; overflow: visible; pointer-events: none; }
+.ink-svg path { stroke-width: 1.9; }
+.ink-svg .hatch { stroke-width: 1.15; opacity: 0.5; }
+.ink-svg .series { stroke-width: 2.3; }
+.ink-svg .edge path { stroke: var(--pen-soft); }
+.diagram-label {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  padding: 0 6px;
+  font: 20px/24px var(--print); /* LABEL_FONT and LABEL_LINE in notes.js */
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.diagram-edge-label {
+  position: absolute;
+  transform: translateX(-50%);
+  padding: 0 3px;
+  border-radius: 4px;
+  background: color-mix(in oklab, var(--paper) 85%, transparent);
+  color: var(--pen-soft);
+  font: 17px/19px var(--print); /* EDGE_FONT in notes.js */
+  white-space: nowrap;
+}
+.chart-tick { position: absolute; color: var(--pen-soft); font: 15px/24px var(--print); text-align: right; }
+.chart-value { position: absolute; width: 80px; font: 16px/24px var(--print); text-align: center; }
+.chart-label { position: absolute; color: var(--pen-soft); font: 15px/17px var(--print); text-align: center; overflow-wrap: anywhere; }
+.chart-axis-title { position: absolute; color: var(--pen-soft); font: 16px/20px var(--print); white-space: nowrap; }
+.chart-y-title { top: -4px; left: 62px; }
+.chart-x-title { right: 18px; }
+.chart-legend { position: absolute; font: 19px/24px var(--print); white-space: nowrap; }
+.chart-legend-num,
+.chart-pie-num { color: var(--pen-red); font-weight: 700; }
+.chart-pie-num { position: absolute; width: 20px; font: 20px/26px var(--print); text-align: center; }
+
+/* Code */
+.code-box { position: relative; margin: 8px 2px 4px; padding: 10px 14px; border-radius: 8px; background: var(--code-tint); }
+.code-box pre { margin: 0; overflow-x: auto; font: 15.5px/1.5 var(--hand-mono); white-space: pre; }
+.code-box .box-svg { top: -4px; left: -4px; }
+.code-box .box-svg path { stroke: var(--pen-soft); stroke-width: 1.6; }
+.code-lang { position: absolute; top: -14px; right: 10px; z-index: 1; padding: 0 6px; background: var(--paper); color: var(--pen-soft); font: 18px/22px var(--hand); }
+
+/* Tables, with a hand-drawn grid */
+.hand-table { position: relative; display: inline-block; max-width: 100%; margin: 6px 0; }
+.hand-table table { border-collapse: collapse; font: 21px/1.2 var(--hand); }
+.hand-table td,
+.hand-table th { padding: 6px 12px; overflow-wrap: normal; text-align: left; vertical-align: top; }
+.hand-table th { font-weight: 700; }
+.grid { position: absolute; top: -4px; left: -4px; overflow: visible; pointer-events: none; }
+.grid path { stroke-width: 1.2; opacity: 0.6; }
+.grid .strong { stroke-width: 1.8; opacity: 0.9; }
+
+/* The pencil that follows the writing. */
+.pen {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 7;
+  width: 26px;
+  height: 26px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 300ms ease;
+}
+.pen.on { opacity: 0.92; }
+.pen svg { overflow: visible; }
+.pen .pen-body { fill: var(--paper); stroke: var(--pen); stroke-width: 1.4; }
+.pen .pen-tip { fill: var(--pen); stroke: var(--pen); stroke-width: 1; }
+.pen .pen-band { stroke: var(--pen); stroke-width: 1.4; }
+
+/* ---------------------------------------------------------------------------
+   The note's toolbar and edit form (app UI, not handwriting) */
+
+.note-pop {
+  position: fixed;
+  z-index: 8;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: min(440px, calc(100vw - 24px));
+  padding: 5px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  font: 13px/1.3 var(--font);
+  color: var(--text);
+  animation: pop-in 160ms var(--ease-out);
+  transition: opacity 120ms;
+}
+.note-pop.away { opacity: 0; pointer-events: none; }
+.pop-row { display: flex; align-items: center; gap: 2px; }
+.pop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--text);
+  font-weight: 550;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms, transform 120ms var(--ease-out);
+}
+.pop-btn:hover { background: var(--sunken); }
+.pop-btn:active { transform: scale(0.95); }
+.pop-btn .i { width: 16px; height: 16px; }
+.pop-btn span:empty { display: none; }
+.pop-btn.primary { background: var(--ink); color: var(--on-ink); }
+.pop-btn.primary:hover { background: color-mix(in oklab, var(--ink) 86%, var(--bg)); }
+.pop-btn.fmt-b span { font-weight: 800; }
+.pop-btn.fmt-mark span { padding: 0 3px; border-radius: 3px; background: var(--highlight); }
+.pop-spacer { flex: 1; }
+.pop-ask { display: flex; gap: 6px; padding: 0 1px; }
+.pop-input { flex: 1; height: 32px; font: 13px var(--font); }
+.pop-input:focus-visible { outline: none; border-color: var(--text); }
+.pop-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 2px 3px; }
+.chip {
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--muted);
+  font: 12.5px var(--font);
+  cursor: pointer;
+  transition: background-color 140ms, color 140ms, transform 120ms var(--ease-out);
+}
+.chip:hover { background: var(--sunken); color: var(--text); }
+.chip:active { transform: scale(0.95); }
+.pop-busy { gap: 8px; padding: 0 2px 0 10px; color: var(--muted); }
+
+.note-panel {
+  position: fixed;
+  z-index: 9;
+  display: flex;
+  flex-direction: column;
+  width: min(380px, calc(100vw - 24px));
+  max-height: min(540px, calc(100vh - 110px));
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  color: var(--text);
+  font: 13px/1.4 var(--font);
+  animation: pop-in 180ms var(--ease-out);
+}
+.panel-content { display: grid; gap: 8px; overflow-x: hidden; overflow-y: auto; padding: 14px 14px 8px; }
+.panel-field { display: grid; gap: 4px; }
+.panel-label { color: var(--muted); font-size: 12.5px; font-weight: 550; }
+.panel-head { margin: 8px 0 0; color: var(--muted); font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
+.panel-row { display: flex; align-items: center; gap: 6px; }
+.panel-input { height: 32px; font: 13px var(--font); }
+.panel-input.short { flex: 0 0 76px; }
+.panel-input.mono { font-family: var(--mono); }
+.panel-select { flex: 0 0 104px; width: 104px; min-width: 0; height: 32px; }
+.arrow-row .panel-select { flex: 1 1 0; width: auto; }
+.arrow-row .panel-input.short { flex: 0 0 64px; }
+.panel-area { height: auto; padding: 8px 10px; font: 13px/1.4 var(--font); resize: vertical; }
+.panel-arrow { color: var(--muted); }
+.panel-add { justify-self: start; height: 28px; padding: 0 8px; color: var(--muted); }
+.panel-x { flex: none; }
+.panel-foot { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 14px 12px; border-top: 1px solid var(--line); }
+.note-panel .help { margin: 0; }
+
+/* ---------------------------------------------------------------------------
+   Saved notes (the exported page has no app around it) */
+
+.saved-notes .page { margin: 0 auto; }
+.saved-notes .note { cursor: default; }
+
+@media (prefers-reduced-motion: reduce) {
+  .w.unwritten { clip-path: none; }
+  .note .marker.unmarked { background-size: 100% 78%; }
+}

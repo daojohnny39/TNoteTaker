@@ -31,6 +31,12 @@ contextBridge.exposeInMainWorld('tnt', {
   submitSignInCode: (id, code) => ipcRenderer.invoke('ai:submit-code', id, code),
   signOut: (id) => ipcRenderer.invoke('ai:sign-out', id),
   testAi: (id) => ipcRenderer.invoke('ai:test', id),
+  // Notes (renderer/notes.js): a request streams its answer through onNotesText.
+  writeNotes: (id, prompt) => ipcRenderer.invoke('notes:write', { id, prompt }),
+  cancelNotes: (id) => ipcRenderer.invoke('notes:cancel', id),
+  onNotesText: (callback) => ipcRenderer.on('notes:text', (_event, piece) => callback(piece)),
+  saveNotes: (html, name) => ipcRenderer.invoke('notes:save', { html, name }),
+  getNoteFonts: () => ipcRenderer.invoke('notes:fonts'),
   // The TNoteTaker account (account.js).
   getAccount: () => ipcRenderer.invoke('account:status'),
   onAccount: (callback) => ipcRenderer.on('account:status', (_event, status) => callback(status)),

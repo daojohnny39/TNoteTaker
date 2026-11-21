@@ -1,6 +1,6 @@
 'use strict';
 
-// AI accounts: notes will be written by a small, fast model on the student's own
+// AI accounts: notes are written by a small, fast model on the student's own
 // Claude or ChatGPT plan.
 //
 // TNoteTaker doesn't talk to either service itself. It runs the official programs,
@@ -16,6 +16,7 @@
 const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+const { StringDecoder } = require('node:string_decoder');
 
 const PROVIDERS = {
   claude: { name: 'Claude', model: 'claude-haiku-5-5', modelName: 'Claude Haiku 5.5', folder: 'claude-code' },
@@ -186,6 +187,21 @@ function parseClaudeResult(stdout) {
   return { text: String(result.result ?? '').trim(), model: models[0] || '' };
 }
 
+// The text in one line of Claude Code's `--output-format stream-json
+// --include-partial-messages` output: a piece of the answer as it's written, or ''.
+function claudeStreamText(line) {
+  if (!line.startsWith('{') || !line.includes('text_delta')) return '';
+  try {
+    const event = JSON.parse(line);
+    // A subagent's text would come with a parent_tool_use_id; notes have no tools.
+    if (event.type !== 'stream_event' || event.parent_tool_use_id) return '';
+    const inner = event.event;
+    return inner?.type === 'content_block_delta' && inner.delta?.type === 'text_delta' ? String(inner.delta.text ?? '') : '';
+  } catch {
+    return '';
+  }
+}
+
 // Codex's `exec --json` events, one JSON object per line.
 function parseCodexEvents(stdout) {
   let text = null;
@@ -238,10 +254,14 @@ function programFor(id, dataDir) {
       signInMethods: Object.keys(CLAUDE_SIGN_INS),
       signOut: ['auth', 'logout'],
       // --safe-mode skips CLAUDE.md files, hooks, plugins and MCP servers; sign-in still works.
-      complete: (system) => [
+      // Streaming (notes) prints one JSON event per line, with the text as it's written.
+      complete: (system, { stream = false } = {}) => [
         '-p', '--safe-mode', '--model', PROVIDERS.claude.model, '--tools', '', '--no-session-persistence',
-        '--output-format', 'json', '--system-prompt', system,
+        ...(stream ? ['--output-format', 'stream-json', '--verbose', '--include-partial-messages'] : ['--output-format', 'json']),
+        '--system-prompt', system,
       ],
+      streams: true,
+      streamText: claudeStreamText,
       parseStatus: (out) => parseClaudeStatus(out.stdout),
       parseResult: (out) => parseClaudeResult(out.stdout),
     };
@@ -270,7 +290,8 @@ function programFor(id, dataDir) {
 // Starts a program. `done` resolves with its exit code and output once it exits, or
 // rejects if it couldn't start or ran past the timeout (it's stopped then). Its input
 // gets `input` and then closes, unless `input` is null (sign-in may still need a code).
-function launch(program, args, { input = '', timeout, onOutput } = {}) {
+// `onLine` gets each complete line of its standard output as it arrives.
+function launch(program, args, { input = '', timeout, onOutput, onLine } = {}) {
   fs.mkdirSync(program.home, { recursive: true });
   fs.mkdirSync(program.workDir, { recursive: true });
   const proc = spawn(program.bin, args, {
@@ -281,11 +302,21 @@ function launch(program, args, { input = '', timeout, onOutput } = {}) {
   });
   let stdout = '';
   let stderr = '';
+  let partial = ''; // the start of a line of standard output still coming in
   let timedOut = false;
+  const decoder = new StringDecoder('utf8');
   const collect = (which) => (chunk) => {
-    const text = chunk.toString('utf8');
-    if (which === 'out') stdout = (stdout + text).slice(-MAX_OUTPUT);
-    else stderr = (stderr + text).slice(-MAX_OUTPUT);
+    const text = which === 'out' ? decoder.write(chunk) : chunk.toString('utf8');
+    if (which === 'out') {
+      stdout = (stdout + text).slice(-MAX_OUTPUT);
+      if (onLine) {
+        const lines = (partial + text).split(/\r?\n/);
+        partial = lines.pop();
+        for (const line of lines) onLine(line);
+      }
+    } else {
+      stderr = (stderr + text).slice(-MAX_OUTPUT);
+    }
     onOutput?.(`${stdout}\n${stderr}`);
   };
   proc.stdout.on('data', collect('out'));
@@ -314,7 +345,11 @@ function launch(program, args, { input = '', timeout, onOutput } = {}) {
       proc.stderr.destroy();
       if (err) reject(err);
       else if (timedOut) reject(Object.assign(new Error('timed out'), { timedOut: true }));
-      else resolve({ ...exited, stdout, stderr });
+      else {
+        if (onLine && partial) onLine(partial);
+        partial = '';
+        resolve({ ...exited, stdout, stderr });
+      }
     };
     proc.once('error', (err) => finish(err));
     // 'close' waits for the output pipes to close, which never happens while a browser
@@ -527,27 +562,49 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) 
   }
 
   // Sends one prompt to the account's model and resolves with { text, model, ms }.
-  // Notes will be written through this.
-  async function complete(id, { system, prompt, timeout = COMPLETE_TIMEOUT }) {
+  // Notes are written through this. With `onText`, the answer streams: onText gets
+  // each piece as the model writes it (all at once at the end where the program
+  // can't stream). `signal` (an AbortSignal) stops the request.
+  async function complete(id, { system, prompt, timeout = COMPLETE_TIMEOUT, onText = null, signal = null }) {
     const program = check(id);
     if (!program.bin) throw new Error(missingMessage(id));
     if (['signed-out', 'signing-in', 'signing-out'].includes(accounts[id].state)) throw new Error(`Sign in to ${PROVIDERS[id].name} first.`);
     if (typeof system !== 'string' || typeof prompt !== 'string' || !prompt) throw new Error('Nothing to send.');
     if (stopped) throw new Error('TNoteTaker is quitting.');
+    if (signal?.aborted) throw new Error('Stopped.');
     const started = Date.now();
     const generation = generations[id];
-    const run = launch(program, program.complete(system), { input: prompt, timeout });
+    const stream = Boolean(onText && program.streams);
+    let streamed = '';
+    const onLine = stream
+      ? (line) => {
+          const piece = program.streamText(line);
+          if (!piece) return;
+          streamed += piece;
+          onText(piece);
+        }
+      : undefined;
+    const run = launch(program, program.complete(system, { stream }), { input: prompt, timeout, onLine });
     running.add(run.proc);
     requests[id].add(run.proc);
+    let aborted = false;
+    const stop = () => {
+      aborted = true;
+      run.proc.kill();
+    };
+    signal?.addEventListener('abort', stop, { once: true });
     let out;
     try {
       out = await run.done;
     } catch (err) {
+      if (aborted) throw new Error('Stopped.');
       throw new Error(err.timedOut ? `${PROVIDERS[id].modelName} took longer than ${Math.round(timeout / 1000)} s.` : err.message);
     } finally {
+      signal?.removeEventListener('abort', stop);
       running.delete(run.proc);
       requests[id].delete(run.proc);
     }
+    if (aborted) throw new Error('Stopped.');
     if (generations[id] !== generation) throw new Error(`The ${PROVIDERS[id].name} account changed during the request.`);
     let result;
     try {
@@ -557,7 +614,20 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) 
       if (out.code !== 0 && lastLine(out.stderr)) throw new Error(lastLine(out.stderr));
       throw err;
     }
+    // Whatever didn't stream (all of it, for Codex) arrives now.
+    if (onText) {
+      if (!streamed) onText(result.text);
+      else if (result.text.startsWith(streamed.trim()) && result.text.length > streamed.trim().length) onText(result.text.slice(streamed.trim().length));
+    }
     return { ...result, model: result.model || PROVIDERS[id].model, ms: Date.now() - started };
+  }
+
+  // Which signed-in account writes notes: `preferred` if it's signed in, or else
+  // the first one that is. null when none is.
+  function notesAccount(preferred) {
+    const ready = IDS.filter((id) => accounts[id].state === 'signed-in');
+    if (ready.includes(preferred)) return preferred;
+    return ready[0] ?? null;
   }
 
   // A real request to the model, to show that the sign-in works.
@@ -585,7 +655,7 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) 
     running.clear();
   }
 
-  return { status: snapshot, refresh, refreshAll, signIn, cancelSignIn, openSignInPage, submitCode, signOut, complete, test, stopAll };
+  return { status: snapshot, refresh, refreshAll, signIn, cancelSignIn, openSignInPage, submitCode, signOut, complete, notesAccount, test, stopAll };
 }
 
 module.exports = {
@@ -600,4 +670,5 @@ module.exports = {
   programFor,
   parseClaudeResult,
   parseCodexEvents,
+  claudeStreamText,
 };
