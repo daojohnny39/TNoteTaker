@@ -1384,14 +1384,20 @@
       const section = { id: `s${++this.sectionCount}`, title: oneLine(title) || 'Notes', start: source?.start ?? 0, el: null, y: 0, order: this.count + 0.5 };
       this.sections.push(section);
       section.y = this.contentBottom({ auto: true }) + (this.notes.length ? SECTION_GAP : 0);
-      // Below a note the student put just under the last one (not one parked far down).
+      if (section.y < TOP) section.y = TOP;
+      this.renderSection(section, animate);
+      // Below a note the student put just under the last one (not one parked far
+      // down), now that the heading's real height is known.
+      const start = section.y;
       for (let guard = 0; guard < 50; guard++) {
-        const hit = this.notes.find((n) => n.moved && n.el && n.y < section.y + 60 && n.y + n.h > section.y && n.x < MARGIN + WIDE_W && n.x + n.w > MARGIN);
+        const hit = this.notes.find((n) => n.moved && n.el && n !== this.dragging && n.y < section.y + section.h && n.y + n.h > section.y && n.x < MARGIN + WIDE_W && n.x + n.w > MARGIN);
         if (!hit) break;
         section.y = hit.y + hit.h + SECTION_GAP;
       }
-      if (section.y < TOP) section.y = TOP;
-      this.renderSection(section, animate);
+      if (section.y !== start) {
+        section.el.style.top = `${section.y}px`;
+        this.resizePage();
+      }
       this.changed();
       return section;
     }
@@ -1429,10 +1435,12 @@
     newNote(markup, source, { after = null, animate = true, section = null } = {}) {
       const data = parseNote(markup);
       if (!hasContent(data)) return null;
+      // The section first: a heading made for this note sorts before it.
+      const home = section || this.currentSection(source);
       const note = {
         id: `n${++this.count}`,
         data,
-        section: section || this.currentSection(source),
+        section: home,
         source: source ? { ...source } : null,
         x: 0,
         y: 0,
@@ -1524,7 +1532,9 @@
       if (note.el) {
         el.classList.toggle('selected', note === this.selected);
         note.el.replaceWith(el);
-        if (hadFocus) requestAnimationFrame(() => el.isConnected && el.focus({ preventScroll: true }));
+        // Focus was in it: it moves to the new one now, before anything else
+        // (a click elsewhere) takes it.
+        if (hadFocus) el.focus({ preventScroll: true });
       } else {
         el.style.visibility = 'hidden';
         this.page.append(el);
@@ -1565,7 +1575,7 @@
     place(note, after) {
       const section = note.section;
       const top = section.y + (section.h || 56) + 8;
-      const others = this.notes.filter((n) => n !== note && n.el);
+      const others = this.notes.filter((n) => n !== note && n.el && n !== this.dragging);
       const inSection = others.filter((n) => n.section === section);
       const wide = note.w > COL_W + 4;
       const columns = [MARGIN, MARGIN + COL_W + COL_GAP];
@@ -1610,11 +1620,12 @@
     // student made on purpose are left alone.
     settle(grown = null) {
       const overlap = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
-      const moved = this.notes.filter((n) => n.moved && n.el);
-      const g = grown?.note.el ? grown.note : null;
+      // A note being dragged is out of the layout until it's dropped.
+      const moved = this.notes.filter((n) => n.moved && n.el && n !== this.dragging);
+      const g = grown?.note.el && grown.note !== this.dragging ? grown.note : null;
       const items = [];
       for (const section of this.sections) items.push({ kind: 'section', ref: section, order: sectionOrder(this, section) });
-      for (const note of this.notes) if (note.el) items.push({ kind: 'note', ref: note, order: note.order });
+      for (const note of this.notes) if (note.el && note !== this.dragging) items.push({ kind: 'note', ref: note, order: note.order });
       items.sort((a, b) => a.order - b.order);
       // Overlaps with a moved note that were there before this change are the
       // student's doing, and stay. Decided before anything moves; the note that
@@ -1626,7 +1637,9 @@
         // Moved notes the grown note now runs into go below it, one under
         // another, and clear of the other moved notes.
         const displaced = moved.filter((m) => m !== g && overlap(m, g) && !overlap(m, grown.was)).sort((a, b) => a.y - b.y || a.x - b.x);
-        for (const m of displaced) m.y = g.y + g.h + NOTE_GAP;
+        // All by the same amount, so they keep where they were relative to each other.
+        const shift = displaced.length ? g.y + g.h + NOTE_GAP - Math.min(...displaced.map((m) => m.y)) : 0;
+        for (const m of displaced) m.y += shift;
         displaced.forEach((m, i) => {
           for (let guard = 0; guard < 100; guard++) {
             const hit = moved.find((o) => o !== m && o !== g && overlap(m, o) && !meant.has(`${m.id}|${o.id}`) && (!displaced.includes(o) || displaced.indexOf(o) < i));
@@ -2342,6 +2355,8 @@
         note.data = data;
       } else if (!save && before) {
         note.data = before.data;
+        note.x = before.x;
+        note.y = before.y;
       }
       delete note.editEls;
       const changed = before && toMarkup(before.data) !== toMarkup(note.data);
@@ -2395,6 +2410,9 @@
       const data = structuredClone(note.data);
       const update = () => {
         note.data = structuredClone(data);
+        // Each preview starts from where the note was, so a box that's added
+        // and removed again doesn't leave it shifted.
+        if (note.editBefore) note.x = note.editBefore.x;
         this.render(note);
         note.el.classList.add('editing');
         this.settle();
@@ -2670,6 +2688,7 @@
       if (this.editing === note) this.finishEdit();
       this.pen.finishAll();
       const abort = new AbortController();
+      const generation = this.generation;
       this.asking = { note, abort };
       this.ui.busyText.textContent = 'Redrawing this note…';
       this.showPop('busy');
@@ -2715,7 +2734,10 @@
           const lost = document.activeElement === document.body || this.ui.pop.contains(document.activeElement);
           if (lost) note.el.focus({ preventScroll: true });
         }
-        if (this.notes.includes(note)) this.flushAdds(note);
+        // Waiting additions go on the note, or become notes of their own if it
+        // was deleted; not if the whole page was cleared meanwhile.
+        if (generation === this.generation) this.flushAdds(note);
+        else delete note.pendingAdds;
       }
     }
 
