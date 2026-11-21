@@ -2340,7 +2340,7 @@ const signedIn = () => login.state === 'signed-in';
 const GATE_MODES = {
   'sign-in': {
     title: 'Sign in to TNoteTaker',
-    sub: 'Your account links the computers you use TNoteTaker on, so one can run the speech model for another.',
+    sub: 'Link all your notes and devices in one place',
     submit: 'Sign in',
     other: 'Create an account',
     password: 'current-password',
