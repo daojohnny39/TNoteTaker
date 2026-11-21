@@ -8,7 +8,10 @@
 name: Installers
 
 on:
+  # main, and johnny-changes to try a change before it reaches main. Other branches can
+  # run it by hand (Actions > Installers > Run workflow).
   push:
+    branches: [main, johnny-changes]
     paths:
       - installer/**
       - scripts/Install-TNoteTaker.cmd
@@ -42,7 +45,8 @@ jobs:
           if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike 'CN=Pyrsys B.V.,*') {
             throw "Inno Setup's installer isn't signed by its maker: $($signature.Status) $($signature.SignerCertificate.Subject)"
           }
-          Start-Process $installer -ArgumentList '/VERYSILENT', '/CURRENTUSER', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
+          $process = Start-Process $installer -ArgumentList '/VERYSILENT', '/CURRENTUSER', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Inno Setup's installer failed (exit code $($process.ExitCode))." }
       - run: node scripts/build-installer.mjs
       - uses: actions/upload-artifact@v7
         with:

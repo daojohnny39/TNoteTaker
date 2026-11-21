@@ -12,7 +12,7 @@ Everyone signs in to a TNoteTaker account the first time they open it (Google, o
 
 Give people the installer for their computer. It installs the latest version (GitHub's `main` branch):
 
-- **Windows: `TNoteTaker-Setup.exe`.** Double-click it and click through the wizard (Next, Install, Finish). It needs no admin rights.
+- **Windows: `TNoteTaker-Setup.exe`.** Double-click it and click through the wizard (Next, Install, Finish). It installs for that Windows account only. Windows may ask once for a Yes (to install the Visual C++ runtime), which on an account that isn't an administrator takes an administrator's password.
 - **macOS: `TNoteTaker-Setup.dmg`** (macOS 13 Ventura or later). Open it and double-click **Install TNoteTaker**, which opens a window with an Install button.
 
 **Getting them:** GitHub builds both whenever the installer changes on `main` (`.github/workflows/installers.yml`) and puts them on the [Installers release](https://github.com/daojohnny39/TNoteTaker/releases/tag/installers). The repo is private, so only collaborators can download them there. Send the file to anyone else directly (Discord, Drive or a USB stick). To build one yourself, run `npm run installer`; it puts the installer for the computer you're on in `dist/`. Windows needs [Inno Setup 7](https://jrsoftware.org/isdl.php) for that, and a Mac needs Xcode's command line tools.
@@ -22,7 +22,7 @@ Give people the installer for their computer. It installs the latest version (Gi
 **The first time it opens:** neither installer is signed (that takes a paid Apple developer account or a Windows code-signing certificate), so the computer asks first.
 
 - **Windows** says "Windows protected your PC": click **More info → Run anyway**.
-- **macOS** says it can't check Install TNoteTaker for malicious software: click **Done**, open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to Install TNoteTaker (type the Mac's password if it asks). If macOS asks again, click **Open Anyway**. The dmg has a "How to open" note with these steps.
+- **macOS** won't open Install TNoteTaker the first time, because it isn't from an identified developer. Close that message (not Move to Trash), open **System Settings → Privacy & Security**, scroll down to the message about Install TNoteTaker, and click **Open Anyway** (type the Mac's password if it asks). If macOS asks once more, click **Open** or **Open Anyway**. The dmg has a "How to open" note with these steps.
 
 **GitHub access first:** the repo is private, so whoever installs needs a GitHub account that's a collaborator (Settings → Collaborators on GitHub). The installer signs them in and accepts the invite. If they haven't been invited yet, it shows their GitHub username and waits while you add them.
 
@@ -45,7 +45,7 @@ Give people the installer for their computer. It installs the latest version (Gi
 
 - `TNT_SETUP_SHORTCUT_DIR` (Windows) or `TNT_SETUP_APP_DIR` (macOS) puts the shortcut or TNoteTaker.app in that folder, so a test leaves the real ones alone.
 - `TNT_SETUP_NO_HANDOFF=1` runs the script to the end instead of `main`'s copy, for testing changes to it.
-- The wizard passes these on: `TNoteTaker-Setup.exe /VERYSILENT /DIR=<folder>` installs without its pages. The Mac app has a test mode, described at the top of `InstallTNoteTaker.swift`.
+- The wizard passes these on. `TNoteTaker-Setup.exe /VERYSILENT /DIR=<folder>` installs without its pages, but the script still asks its questions and shows the GitHub sign-in unless `TNT_SETUP_UNATTENDED=1` is set too. The Mac app has a test mode, described at the top of `InstallTNoteTaker.swift`.
 
 ## Run it (Windows)
 

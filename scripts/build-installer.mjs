@@ -84,15 +84,14 @@ ${body}
 
 const HOW_TO_OPEN = `How to open Install ${NAME}
 
-Double-click Install ${NAME}. The first time, macOS may say it can't check it
-for malicious software, because it isn't signed with an Apple developer account.
-If it does:
+Double-click Install ${NAME}. The first time, macOS won't open it, because it
+isn't signed with an Apple developer account. If that happens:
 
-  1. Click Done (not Move to Trash).
+  1. Close the message (don't click Move to Trash).
   2. Open System Settings > Privacy & Security.
   3. Scroll down to the message about Install ${NAME} and click Open Anyway.
      Type your Mac's password if it asks.
-  4. Click Open Anyway again in the message that comes up.
+  4. If macOS asks once more, click Open or Open Anyway.
 
 After that it opens with a double-click.
 `;

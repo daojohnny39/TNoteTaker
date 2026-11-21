@@ -114,8 +114,11 @@ fi
 #   done                     setup finished (the window counts nothing else as finished)
 tell() {
   [ "$GUI" = 1 ] || return 0
-  local IFS=$'\t'
-  printf '::tnt %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')"
+  local line="::tnt $1" field
+  shift
+  for field in "$@"; do line="$line"$'\t'"$(printf '%s' "$field" | tr '\t\r\n' '   ')"; done
+  # On a line of its own, even after a program's progress line that didn't end.
+  printf '\n%s\n' "$line"
 }
 
 step() {
@@ -297,9 +300,13 @@ select_clone_folder() {
   local existing first picked
   existing=$(find_existing_clones)
 
-  # The folder for the code itself (not the one to put it in), for scripted installs.
+  # The folder for the code itself (not the one to put it in), for the installer's window
+  # and scripted installs. Used as given: no quotes or backslashes to undo, unlike a
+  # folder dragged into Terminal.
   if [ -n "${TNT_SETUP_FOLDER:-}" ]; then
-    CLONE=$(clean_path "$TNT_SETUP_FOLDER")
+    CLONE=$TNT_SETUP_FOLDER
+    case "$CLONE" in /*) ;; *) CLONE="$PWD/$CLONE" ;; esac
+    while [ "${#CLONE}" -gt 1 ] && [ "${CLONE%/}" != "$CLONE" ]; do CLONE=${CLONE%/}; done
     usable_folder "$CLONE" || die "$CLONE (TNT_SETUP_FOLDER) already exists and isn't a copy of $APP."
     OTHER_CLONES=$(printf '%s\n' "$existing" | grep -vxF "$CLONE")
     return
@@ -671,6 +678,12 @@ get_code() {
     # A clone made with --single-branch of another branch doesn't fetch main by itself.
     "$GIT" -C "$CLONE" fetch --quiet origin '+refs/heads/main:refs/remotes/origin/main' ||
       die 'git fetch failed. The messages above say why.'
+    # A clone that was stopped part-way has no commit checked out yet, and maybe some of its
+    # files. Finish it from main.
+    if ! "$GIT" -C "$CLONE" rev-parse --verify --quiet HEAD >/dev/null; then
+      info 'This copy was stopped part-way through its download. Finishing it...'
+      "$GIT" -C "$CLONE" checkout --force -B main origin/main || die "Couldn't finish the copy. The messages above say why."
+    fi
   else
     mkdir -p "$(dirname "$CLONE")" || die "Couldn't create $(dirname "$CLONE")."
     # git clone wants an empty folder; Finder may have left a .DS_Store in it.

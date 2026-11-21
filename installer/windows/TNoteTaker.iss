@@ -33,6 +33,9 @@ SetupArchitecture=x64
 ArchitecturesAllowed=x64compatible
 DefaultDirName={%USERPROFILE}\{#AppName}
 UsePreviousAppDir=yes
+; Shown on a reinstall too (with the earlier folder filled in), so a folder that's no use
+; any more can be changed.
+DisableDirPage=no
 DirExistsWarning=no
 DisableWelcomePage=no
 DisableProgramGroupPage=yes
@@ -140,13 +143,15 @@ begin
   Result := IsUnder(Dir, GetEnv('OneDrive')) or IsUnder(Dir, GetEnv('OneDriveConsumer')) or IsUnder(Dir, GetEnv('OneDriveCommercial'));
 end;
 
-// The folder an earlier run of the script (or of this wizard) used.
+// The folder an earlier run of the script (or of this wizard) used. The script writes it as
+// UTF-8 with a BOM, which this reads as UTF-8.
 function LastClone: String;
 var
-  Text: AnsiString;
+  Lines: TArrayOfString;
 begin
   Result := '';
-  if LoadStringFromFile(ExpandConstant('{#StateDir}\last-clone.txt'), Text) then Result := Trim(String(Text));
+  if LoadStringsFromFile(ExpandConstant('{#StateDir}\last-clone.txt'), Lines) and (GetArrayLength(Lines) > 0) then
+    Result := Trim(Lines[0]);
 end;
 
 // ---------------------------------------------------------------- the wizard
@@ -273,7 +278,7 @@ var
 begin
   Kind := Fields[0];
   if Kind = 'pid' then begin
-    if (Fields.Count > 1) and (EnginePid = '') then begin
+    if (Fields.Count > 1) and (EnginePid = '') and (StrToIntDef(Fields[1], 0) > 0) then begin
       EnginePid := Fields[1];
       if StopRequested then StopEngine;
     end;
@@ -364,6 +369,9 @@ begin
   try
     if not ExecAndLogOutput(ExpandConstant('{cmd}'), '/d /c ""' + Engine + '""', ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code, @OnEngineLine) then
       Result := 'Setup couldn''t start the installer: ' + SysErrorMessage(Code)
+    // Stop clicked just as the script finished: it's installed anyway.
+    else if (Code = 0) and Finished then
+      Result := ''
     else if StopRequested then
       Result := 'You stopped setup.'
     // Only the script's "done" counts as finished: an exit code alone can be 0 by mistake.
@@ -470,7 +478,8 @@ begin
   Result := ExecAndCaptureOutput(ExpandConstant('{cmd}'), '/d /c git -C "' + Dir + '" ' + Args, Dir, SW_HIDE, ewWaitUntilTerminated, Code, Output) and (Code = 0);
 end;
 
-// Describes work in Dir that only exists on this PC, or returns ''.
+// Describes work in Dir that only exists on this PC, or returns ''. A check that can't run
+// counts as work, since nothing proves there's none.
 function LocalWork(const Dir: String): String;
 var
   Output: TExecOutput;
@@ -481,17 +490,36 @@ begin
     Exit;
   end;
   if GetArrayLength(Output.StdOut) > 0 then Result := 'changes that aren''t committed';
-  if Git(Dir, 'log --branches --not --remotes --oneline', Output) and (GetArrayLength(Output.StdOut) > 0) then begin
+  // Commits on any branch, or on a commit checked out without one, that GitHub doesn't have.
+  if not Git(Dir, 'log --branches HEAD --not --remotes --oneline', Output) then begin
+    if Result <> '' then Result := Result + ' and ';
+    Result := Result + 'commits Setup couldn''t check for';
+  end else if GetArrayLength(Output.StdOut) > 0 then begin
     if Result <> '' then Result := Result + ' and ';
     Result := Result + 'commits that aren''t on GitHub';
   end;
 end;
 
-procedure RemoveFolder(const Dir: String);
+// A name next to Dir that nothing uses yet.
+function UnusedName(const Dir: String): String;
+var
+  I: Integer;
+begin
+  Result := Dir + '.removing';
+  I := 1;
+  while DirExists(Result) or FileExists(Result) do begin
+    I := I + 1;
+    Result := Dir + '.removing-' + IntToStr(I);
+  end;
+end;
+
+// Asks, then deletes Dir. True if it's gone.
+function RemoveFolder(const Dir: String): Boolean;
 var
   Work, Question, Moved: String;
   Flags: Integer;
 begin
+  Result := False;
   if not DirExists(Dir) or not IsOurClone(Dir) then Exit;
   Work := LocalWork(Dir);
   if Work <> '' then begin
@@ -506,11 +534,11 @@ begin
   if SuppressibleMsgBox(Question, mbConfirmation, Flags, IDNO) <> IDYES then Exit;
 
   // Moved out of the way first: that fails at once, with nothing deleted, if a file in it is open.
-  Moved := Dir + '.removing';
-  if DirExists(Moved) then DelTree(Moved, True, True, True);
+  Moved := UnusedName(Dir);
   while not RenameFile(Dir, Moved) do
     if SuppressibleMsgBox('{#AppName} (or a file in its folder) is open, so its folder can''t be deleted yet.' + #13#10#13#10 +
       'Close {#AppName}, then try again.', mbError, MB_RETRYCANCEL, IDCANCEL) <> IDRETRY then Exit;
+  Result := True;
   if not DelTree(Moved, True, True, True) then
     SuppressibleMsgBox('Some files in ' + Moved + ' couldn''t be deleted. Delete that folder yourself.', mbError, MB_OK, IDOK);
 end;
@@ -522,7 +550,7 @@ begin
   if CurUninstallStep <> usUninstall then Exit;
   Dir := ExpandConstant('{app}');
   RemoveShortcuts(Dir);
-  RemoveFolder(Dir);
-  if CompareText(LastClone, Dir) = 0 then DeleteFile(ExpandConstant('{#StateDir}\last-clone.txt'));
+  // A folder that's kept is still offered the next time.
+  if RemoveFolder(Dir) and (CompareText(LastClone, Dir) = 0) then DeleteFile(ExpandConstant('{#StateDir}\last-clone.txt'));
   DeleteFile(ExpandConstant('{#StateDir}\setup-log.txt'));
 end;

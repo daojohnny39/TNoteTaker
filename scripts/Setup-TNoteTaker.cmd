@@ -60,6 +60,9 @@ $Role = 'contributor'
 $Contributor = $Role -eq 'contributor'
 $Unattended = $env:TNT_SETUP_UNATTENDED -eq '1'
 $Gui = $env:TNT_SETUP_GUI -eq '1'
+# The wizard reads this script's output as UTF-8. Windows PowerShell would write the OEM
+# code page, which mangles folder names with accented letters.
+if ($Gui) { try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding $false } catch { } }
 # This file as it was when it started. Updating the clone it sits in can replace it on
 # disk, so the check for a newer installer compares with this copy.
 $OwnText = $null
@@ -113,7 +116,8 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
 function Send-Event([string]$kind, [string[]]$fields) {
   if (-not $Gui) { return }
   $clean = @($fields | ForEach-Object { "$_" -replace '[\t\r\n]+', ' ' })
-  Write-Host ((@("::tnt $kind") + $clean) -join "`t")
+  # On a line of its own, even after a program's progress line that didn't end.
+  Write-Host ("`n" + ((@("::tnt $kind") + $clean) -join "`t"))
 }
 
 function Step([string]$title) {
@@ -476,7 +480,8 @@ function Select-CloneFolder {
 
 function Save-LastClone([string]$clone) {
   New-Item -ItemType Directory -Force -Path $StateDir | Out-Null
-  [IO.File]::WriteAllText($LastCloneFile, $clone)
+  # With a BOM, so TNoteTaker-Setup.exe reads folder names with accented letters right.
+  [IO.File]::WriteAllText($LastCloneFile, $clone, (New-Object Text.UTF8Encoding $true))
 }
 
 # ---------------------------------------------------------------- 2. Visual C++ runtime
@@ -966,6 +971,12 @@ function Get-Code([string]$clone) {
     Invoke-Tool $script:Git @('fetch', '--prune', 'origin') 'git fetch' $clone
     # A clone made with --single-branch of another branch doesn't fetch main by itself.
     Invoke-Tool $script:Git @('fetch', '--quiet', 'origin', '+refs/heads/main:refs/remotes/origin/main') 'git fetch' $clone
+    # A clone that was stopped part-way (Stop in the wizard, or a closed window) has no
+    # commit checked out yet, and maybe some of its files. Finish it from main.
+    if (-not (Test-GitRef $clone 'HEAD')) {
+      Info 'This copy was stopped part-way through its download. Finishing it...'
+      Invoke-Tool $script:Git @('checkout', '--force', '-B', 'main', 'origin/main') 'git checkout' $clone
+    }
   } else {
     Invoke-Tool $script:Git @('clone', '--branch', 'main', "https://github.com/$Repo.git", $clone) 'git clone'
   }
@@ -1305,8 +1316,11 @@ function Main {
     # Fail instead of waiting for a GitHub sign-in window nobody will see.
     $env:GCM_INTERACTIVE = 'never'
     $env:GIT_TERMINAL_PROMPT = '0'
-  } elseif (-not $Gui) {
-    # The wizard runs this without a window of its own.
+  } elseif ($Gui) {
+    # The wizard has no window for git to ask anything in. Git Credential Manager's sign-in
+    # window still shows.
+    $env:GIT_TERMINAL_PROMPT = '0'
+  } else {
     Disable-QuickEdit
     $Host.UI.RawUI.WindowTitle = "$AppName setup"
   }

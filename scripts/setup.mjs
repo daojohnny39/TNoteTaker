@@ -92,12 +92,20 @@ async function setupServer(build) {
   let exe = existsSync(dir) ? await findFile(dir, 'whisper-server.exe') : null;
 
   if (!exe) {
-    await mkdir(dir, { recursive: true });
     const zip = path.join(BIN_DIR, asset);
     await download(`https://github.com/ggml-org/whisper.cpp/releases/download/${WHISPER_TAG}/${asset}`, zip, sha256);
-    // Windows' own tar (bsdtar) reads zip files. Use it by full path so Git's GNU tar isn't picked up.
+    // Unpacked under another name, then renamed, so a run stopped part-way never leaves a
+    // half-unpacked build that looks finished.
+    const part = `${dir}.part`;
+    await rm(part, { recursive: true, force: true });
+    await mkdir(part, { recursive: true });
+    // Windows' own tar (bsdtar) reads zip files. Use it by full path so Git's GNU tar isn't
+    // picked up. It runs in bin/ and gets bare names: it can't open a path with letters
+    // outside the Windows code page, such as C:\Users\Đào\TNoteTaker.
     const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
-    execFileSync(tar, ['-xf', zip, '-C', dir], { stdio: 'inherit' });
+    execFileSync(tar, ['-xf', asset, '-C', path.basename(part)], { cwd: BIN_DIR, stdio: 'inherit' });
+    await rm(dir, { recursive: true, force: true });
+    await rename(part, dir);
     await rm(zip);
     exe = await findFile(dir, 'whisper-server.exe');
     if (!exe) throw new Error(`whisper-server.exe not found in ${asset}`);

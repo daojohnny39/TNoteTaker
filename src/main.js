@@ -431,15 +431,18 @@ async function startServer() {
   }
 
   const port = await freePort();
+  const cwd = path.dirname(bin.binPath);
   const args = [
-    '-m', modelPath,
+    // On Windows, whisper-server can't open a path with letters outside the Windows code
+    // page (a copy under C:\Users\Đào). From its own folder, the model's path is plain.
+    '-m', process.platform === 'win32' ? path.relative(cwd, modelPath) : modelPath,
     '--host', '127.0.0.1',
     '--port', String(port),
     '-t', String(THREADS),
     '-l', LANGUAGE,
     '-fa',
   ];
-  const proc = spawn(bin.binPath, args, { cwd: path.dirname(bin.binPath), windowsHide: true });
+  const proc = spawn(bin.binPath, args, { cwd, windowsHide: true });
   server = { proc, port };
 
   let log = '';

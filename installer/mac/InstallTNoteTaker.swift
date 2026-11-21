@@ -12,7 +12,8 @@
 //                        button of every question, prints what the last page shows as
 //                        JSON, and quits with the script's exit code. The script's own
 //                        TNT_SETUP_* settings (UNATTENDED, APP_DIR, NO_HANDOFF) pass through.
-//                        TNT_SETUP_GUI_TEST_STOP=N clicks Stop N seconds in.
+//                        TNT_SETUP_GUI_TEST_STOP=N clicks Stop N seconds in. Asked for the
+//                        Mac's password, it clicks Cancel.
 
 import AppKit
 
@@ -120,11 +121,12 @@ final class Engine {
   private var outputClosed = false
   private let ansi = try! NSRegularExpression(pattern: "\u{1B}\\[[0-9;?]*[ -/]*[@-~]")
 
-  init(script: URL, folder: URL, askpass: URL) {
+  init(script: URL, folder: URL, askpass: URL?) {
     var env = environment
     env["TNT_SETUP_GUI"] = "1"
     env["TNT_SETUP_FOLDER"] = folder.path
-    env["SUDO_ASKPASS"] = askpass.path
+    // Without it, the script says it can't ask for the password.
+    if let askpass { env["SUDO_ASKPASS"] = askpass.path } else { env.removeValue(forKey: "SUDO_ASKPASS") }
     env.removeValue(forKey: "TNT_SETUP_GUI_TEST")
     env.removeValue(forKey: "TNT_SETUP_GUI_TEST_STOP")
     // Apps opened from Finder may have no language set, and some tools then print ? for ’.
@@ -230,6 +232,16 @@ final class Engine {
   private func exited(_ status: Int32) {
     exitStatus = status
     finishIfDone()
+    // Something the script started may still hold the output open (it outlived Stop, or
+    // runs as root under sudo). Don't wait on it for long.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+      guard let self, self.exitStatus != nil, !self.outputClosed else { return }
+      self.output.fileHandleForReading.readabilityHandler = nil
+      if !self.buffer.isEmpty { self.emit(self.buffer) }
+      self.buffer = []
+      self.outputClosed = true
+      self.finishIfDone()
+    }
   }
 
   // Both the exit and the end of the output, so no line is lost.
@@ -242,25 +254,71 @@ final class Engine {
   }
 }
 
-// sudo runs this for the Mac's password (SUDO_ASKPASS), since there's no Terminal to
-// type it in. It prints what was typed; Cancel makes sudo fail.
-func writeAskpass() -> URL {
-  let dir = FileManager.default.temporaryDirectory.appendingPathComponent("TNoteTaker-setup-\(getpid())")
-  try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-  let file = dir.appendingPathComponent("askpass")
-  let script = """
-    #!/bin/sh
-    exec /usr/bin/osascript - "$@" <<'APPLESCRIPT'
-    on run argv
-      set reply to display dialog "TNoteTaker Setup needs this Mac's password to install Homebrew, which gets the tools TNoteTaker uses. Type the password you log in to this Mac with." default answer "" with hidden answer with title "TNoteTaker Setup" with icon caution buttons {"Cancel", "OK"} default button "OK" cancel button "Cancel"
-      return text returned of reply
-    end run
-    APPLESCRIPT
+// sudo needs the Mac's password to install Homebrew, and there's no Terminal to type it in.
+// So the script gets SUDO_ASKPASS: a small script sudo runs, which asks this app's window.
+// They talk through two named pipes in a folder only this user can open: the askpass script
+// writes sudo's prompt to `request`, then reads the answer from `reply` ("+" and the
+// password, or "-" for Cancel). The password is never written to a file or the log.
+final class PasswordBroker {
+  let dir: URL
+  var script: URL { dir.appendingPathComponent("askpass") }
+  // Called on the main thread; call back with the password, or nil for Cancel.
+  var onRequest: (_ prompt: String, _ reply: @escaping (String?) -> Void) -> Void = { $1(nil) }
 
-    """
-  try? script.write(to: file, atomically: true, encoding: .utf8)
-  try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
-  return file
+  init?() {
+    dir = FileManager.default.temporaryDirectory.appendingPathComponent("TNoteTaker-setup-\(getpid())-\(UUID().uuidString.prefix(8))")
+    let askpass = """
+      #!/bin/sh
+      # Written by Install TNoteTaker. sudo runs this for the Mac's password, and the
+      # installer's window asks for it.
+      dir=$(dirname "$0")
+      printf '%s\\n' "${1:-Password:}" >"$dir/request" || exit 1
+      IFS= read -r answer <"$dir/reply" || exit 1
+      case $answer in
+        +*) printf '%s\\n' "${answer#+}" ;;
+        *) exit 1 ;;
+      esac
+
+      """
+    do {
+      try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+      try askpass.write(to: script, atomically: true, encoding: .utf8)
+      try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: script.path)
+    } catch {
+      return nil
+    }
+    guard mkfifo(dir.appendingPathComponent("request").path, 0o600) == 0,
+          mkfifo(dir.appendingPathComponent("reply").path, 0o600) == 0 else { return nil }
+    Thread.detachNewThread { [weak self] in self?.listen() }
+  }
+
+  func remove() {
+    try? FileManager.default.removeItem(at: dir)
+  }
+
+  // On its own thread: opening a named pipe waits until the other end opens it too.
+  private func listen() {
+    let request = dir.appendingPathComponent("request").path
+    let reply = dir.appendingPathComponent("reply").path
+    while true {
+      guard let input = FileHandle(forReadingAtPath: request) else { return }
+      let prompt = String(decoding: input.readDataToEndOfFile(), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+      try? input.close()
+      let answered = DispatchSemaphore(value: 0)
+      var password: String?
+      DispatchQueue.main.async {
+        self.onRequest(prompt) { answer in
+          password = answer
+          answered.signal()
+        }
+      }
+      answered.wait()
+      guard let output = FileHandle(forWritingAtPath: reply) else { return }
+      try? output.write(contentsOf: Data(((password.map { "+" + $0 }) ?? "-").utf8 + [10]))
+      try? output.close()
+      password = nil
+    }
+  }
 }
 
 // MARK: - The window
@@ -309,7 +367,7 @@ final class Installer: NSObject, NSApplicationDelegate, NSWindowDelegate {
   var window: NSWindow!
   var folder = defaultFolder()
   let script = Bundle.main.url(forResource: "Install-TNoteTaker", withExtension: "command")
-  var askpass: URL?
+  var passwords: PasswordBroker?
   var engine: Engine?
 
   // What the script said during this run.
@@ -364,21 +422,23 @@ final class Installer: NSObject, NSApplicationDelegate, NSWindowDelegate {
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
     guard let engine, engine.isRunning else { return .terminateNow }
     guard confirmStop() else { return .terminateCancel }
+    // It may have finished while the question was up.
+    guard self.engine?.isRunning == true else { return .terminateNow }
     terminatePending = true
     stop()
     return .terminateLater
   }
 
   func applicationWillTerminate(_ notification: Notification) {
-    if let askpass { try? FileManager.default.removeItem(at: askpass.deletingLastPathComponent()) }
+    passwords?.remove()
   }
 
   func windowShouldClose(_ sender: NSWindow) -> Bool {
     guard let engine, engine.isRunning else { return true }
-    if confirmStop() {
-      quitWhenStopped = true
-      stop()
-    }
+    guard confirmStop() else { return false }
+    guard self.engine?.isRunning == true else { return true }
+    quitWhenStopped = true
+    stop()
     return false
   }
 
@@ -544,8 +604,11 @@ final class Installer: NSObject, NSApplicationDelegate, NSWindowDelegate {
       stepLabel, progress, statusLabel, codeBox, detailsRow, detailsScroll,
     ], buttons: [stopButton]))
 
-    if askpass == nil { askpass = writeAskpass() }
-    let engine = Engine(script: script, folder: folder, askpass: askpass!)
+    if passwords == nil {
+      passwords = PasswordBroker()
+      passwords?.onRequest = { [weak self] prompt, reply in self?.askPassword(reply: reply) ?? reply(nil) }
+    }
+    let engine = Engine(script: script, folder: folder, askpass: passwords?.script)
     engine.onLine = { [weak self] in self?.add(line: $0) }
     engine.onEvent = { [weak self] in self?.handle($0, $1) }
     engine.onExit = { [weak self] in self?.showFinished(status: $0) }
@@ -618,15 +681,39 @@ final class Installer: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let alert = NSAlert()
     alert.messageText = "\(appName) Setup"
     alert.informativeText = question
-    for option in options {
+    for (index, option) in options.enumerated() {
       let button = alert.addButton(withTitle: option.label)
-      if ["No", "Stop"].contains(option.label) { button.keyEquivalent = "\u{1b}" }
+      // The first button keeps Return.
+      if index > 0 && ["No", "Stop"].contains(option.label) { button.keyEquivalent = "\u{1b}" }
     }
     NSApp.requestUserAttention(.criticalRequest)
     window.deminiaturize(nil)
     alert.beginSheetModal(for: window) { response in
       let index = response.rawValue - NSApplication.ModalResponse.alertFirstButtonReturn.rawValue
       self.engine?.answer(options[max(0, min(index, options.count - 1))].answer)
+    }
+  }
+
+  func askPassword(reply: @escaping (String?) -> Void) {
+    if testing {
+      answers.append("password -> Cancel")
+      reply(nil)
+      return
+    }
+    let alert = NSAlert()
+    alert.messageText = "Type this Mac's password"
+    alert.informativeText = "Homebrew needs it to install the tools \(appName) uses. It's the password you log in to this Mac with."
+    let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+    alert.accessoryView = field
+    alert.addButton(withTitle: "OK")
+    alert.addButton(withTitle: "Cancel")
+    alert.window.initialFirstResponder = field
+    NSApp.requestUserAttention(.criticalRequest)
+    window.deminiaturize(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    alert.beginSheetModal(for: window) { response in
+      reply(response == .alertFirstButtonReturn ? field.stringValue : nil)
+      field.stringValue = ""
     }
   }
 
@@ -771,6 +858,7 @@ final class Installer: NSObject, NSApplicationDelegate, NSWindowDelegate {
       FileHandle.standardOutput.write(data)
       FileHandle.standardOutput.write(Data("\n".utf8))
     }
+    passwords?.remove()
     exit(status)
   }
 
@@ -820,6 +908,15 @@ final class Installer: NSObject, NSApplicationDelegate, NSWindowDelegate {
     alert.addButton(withTitle: "Yes")
     alert.layout()
     save("5-question", alert.window)
+
+    let password = NSAlert()
+    password.messageText = "Type this Mac's password"
+    password.informativeText = "Homebrew needs it to install the tools \(appName) uses. It's the password you log in to this Mac with."
+    password.accessoryView = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+    password.addButton(withTitle: "OK")
+    password.addButton(withTitle: "Cancel")
+    password.layout()
+    save("6-password", password.window)
   }
 }
 
