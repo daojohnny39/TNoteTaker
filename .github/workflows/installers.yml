@@ -1,0 +1,89 @@
+# Builds the installers (scripts/build-installer.mjs) whenever they change:
+# TNoteTaker-Setup.exe on Windows and TNoteTaker-Setup.dmg on macOS. Every run keeps them
+# as the run's artifacts. On main it also puts them on the "installers" release, which
+# collaborators download from:
+#   https://github.com/daojohnny39/TNoteTaker/releases/tag/installers
+# They're online installers: they get the latest version of TNoteTaker when they run, so
+# they only need building again when the installer itself changes.
+name: Installers
+
+on:
+  push:
+    paths:
+      - installer/**
+      - scripts/Install-TNoteTaker.cmd
+      - scripts/Install-TNoteTaker.command
+      - scripts/build-installer.mjs
+      - package.json
+      - .github/workflows/installers.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: installers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - name: Install Inno Setup 7
+        shell: pwsh
+        run: |
+          $installer = Join-Path $env:RUNNER_TEMP 'innosetup.exe'
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-7_1_1/innosetup-7.1.1-x64.exe' -OutFile $installer
+          $signature = Get-AuthenticodeSignature $installer
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notlike 'CN=Pyrsys B.V.,*') {
+            throw "Inno Setup's installer isn't signed by its maker: $($signature.Status) $($signature.SignerCertificate.Subject)"
+          }
+          Start-Process $installer -ArgumentList '/VERYSILENT', '/CURRENTUSER', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
+      - run: node scripts/build-installer.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: TNoteTaker-Setup-windows
+          path: dist/TNoteTaker-Setup.exe
+          if-no-files-found: error
+
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      - run: node scripts/build-installer.mjs
+      - uses: actions/upload-artifact@v7
+        with:
+          name: TNoteTaker-Setup-mac
+          path: dist/TNoteTaker-Setup.dmg
+          if-no-files-found: error
+
+  release:
+    if: github.ref == 'refs/heads/main'
+    needs: [windows, mac]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Put them on the installers release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          notes="Installers for the latest version of TNoteTaker: TNoteTaker-Setup.exe (Windows) and TNoteTaker-Setup.dmg (macOS). They get the newest code from main when they run. Built from ${GITHUB_SHA}."
+          if gh release view installers >/dev/null 2>&1; then
+            gh release edit installers --notes "$notes"
+          else
+            gh release create installers --title Installers --notes "$notes" --target "$GITHUB_SHA" --latest
+          fi
+          gh release upload installers dist/TNoteTaker-Setup.exe dist/TNoteTaker-Setup.dmg --clobber

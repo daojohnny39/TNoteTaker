@@ -3,9 +3,12 @@
 rem Double-click this file. These lines start the PowerShell script below them.
 setlocal
 set "TNT_SETUP_SCRIPT=%~f0"
+rem After the line above, so a ! in the file's path stays.
+setlocal EnableDelayedExpansion
 rem The exit is on the same line because cmd reads the next line from the file only after
-rem PowerShell returns, and by then an update may have rewritten this file.
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "& ([ScriptBlock]::Create([IO.File]::ReadAllText($env:TNT_SETUP_SCRIPT)))" & exit /b
+rem PowerShell returns, and by then an update may have rewritten this file. !ERRORLEVEL! is
+rem PowerShell's exit code, which TNoteTaker-Setup.exe checks.
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "& ([ScriptBlock]::Create([IO.File]::ReadAllText($env:TNT_SETUP_SCRIPT)))" & exit /b !ERRORLEVEL!
 #>
 
 # TNoteTaker setup for Windows. One script, two files:
@@ -42,6 +45,12 @@ rem PowerShell returns, and by then an update may have rewritten this file.
 # next time, and doesn't open the app. TNT_SETUP_SHORTCUT_DIR puts the shortcut in that
 # folder instead of the Start menu and desktop. TNT_SETUP_NO_HANDOFF=1 runs this file to
 # the end instead of main's installer (for testing changes to it).
+#
+# TNoteTaker-Setup.exe (installer/windows) runs Install-TNoteTaker.cmd with TNT_SETUP_GUI=1
+# and TNT_SETUP_FOLDER set to the folder picked in its wizard. Then nothing waits for a key
+# and the app isn't opened (the wizard's last page does that), and lines that start with
+# "::tnt " tell the wizard what's happening (Send-Event). An old TNoteTaker-Setup.exe hands
+# over to main's copy of this file, so keep those lines working the same way.
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -50,6 +59,7 @@ $ProgressPreference = 'SilentlyContinue'
 $Role = 'contributor'
 $Contributor = $Role -eq 'contributor'
 $Unattended = $env:TNT_SETUP_UNATTENDED -eq '1'
+$Gui = $env:TNT_SETUP_GUI -eq '1'
 # This file as it was when it started. Updating the clone it sits in can replace it on
 # disk, so the check for a newer installer compares with this copy.
 $OwnText = $null
@@ -91,10 +101,26 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
 
 # ---------------------------------------------------------------- output and dialogs
 
+# A line for TNoteTaker-Setup.exe's wizard, which reads this script's output: "::tnt ",
+# a word for what happened, then its details, each after a tab. The wizard handles:
+#   pid <id>          this script's process, so the wizard's Stop can end it and what it started
+#   step <n> <count> <title>
+#   warn <text>       for the list on the last page
+#   fail <text>       why setup stopped
+#   path <PATH>       PATH with Git and Node.js on it, for the app the last page opens
+#   running           TNoteTaker is already open from this folder
+#   done              setup finished (the wizard counts nothing else as finished)
+function Send-Event([string]$kind, [string[]]$fields) {
+  if (-not $Gui) { return }
+  $clean = @($fields | ForEach-Object { "$_" -replace '[\t\r\n]+', ' ' })
+  Write-Host ((@("::tnt $kind") + $clean) -join "`t")
+}
+
 function Step([string]$title) {
   $script:StepNumber++
   Write-Host ''
   Write-Host "[$($script:StepNumber)/$StepCount] $title" -ForegroundColor Cyan
+  Send-Event 'step' @($script:StepNumber, $StepCount, $title)
 }
 
 function Info([string]$text) { Write-Host "  $text" }
@@ -107,6 +133,7 @@ function Assert-CanAsk([string]$what) {
 function Warn([string]$text) {
   Write-Host "  $text" -ForegroundColor Yellow
   $script:Warnings += $text
+  Send-Event 'warn' @($text)
 }
 
 # A message box that opens on top of the console instead of behind it. Unattended, it
@@ -1167,9 +1194,12 @@ function Add-Shortcuts([string]$clone) {
   return $electron
 }
 
+function Test-AppRunning([string]$electron) {
+  return [bool](Get-Process -Name electron -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $electron })
+}
+
 function Start-App([string]$electron, [string]$clone) {
-  $running = Get-Process -Name electron -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $electron }
-  if ($running) {
+  if (Test-AppRunning $electron) {
     Info 'TNoteTaker is already open.'
     return
   }
@@ -1194,6 +1224,7 @@ function Assert-NotElevated {
   # Files made by an elevated run belong to Administrators, and git then refuses to
   # work in the folder from the normal (non-admin) app.
   if ($elevated -and $uac -ne 0) {
+    if ($Gui) { throw "Setup is running as administrator. Close it and open it again without `"Run as administrator`"." }
     throw 'Setup is running as administrator. Close this window and double-click the file instead.'
   }
 }
@@ -1274,7 +1305,8 @@ function Main {
     # Fail instead of waiting for a GitHub sign-in window nobody will see.
     $env:GCM_INTERACTIVE = 'never'
     $env:GIT_TERMINAL_PROMPT = '0'
-  } else {
+  } elseif (-not $Gui) {
+    # The wizard runs this without a window of its own.
     Disable-QuickEdit
     $Host.UI.RawUI.WindowTitle = "$AppName setup"
   }
@@ -1326,11 +1358,17 @@ function Main {
 
   Step 'Start menu, desktop and first launch'
   $electron = Add-Shortcuts $clone
-  if ($Unattended) { Info "Unattended, so it doesn't open $AppName." }
+  if ($Gui) {
+    # The wizard's last page opens it, from a PATH that has the Git and Node.js the app's
+    # updates need (the wizard started before they were installed).
+    Send-Event 'path' @($env:Path)
+    if (Test-AppRunning $electron) { Send-Event 'running' @() }
+  } elseif ($Unattended) { Info "Unattended, so it doesn't open $AppName." }
   else { Start-App $electron $clone }
 
   if ($Contributor) { Write-Summary $clone $branch }
   else { Write-InstallSummary $clone $branch }
+  Send-Event 'done' @()
 }
 
 # ---------------------------------------------------------------- run
@@ -1345,6 +1383,7 @@ try {
   # A second double-click would share the downloads and scratch files with this run.
   try { $ownsMutex = $mutex.WaitOne(0) } catch { $ownsMutex = $true } # left behind by a run that crashed
   if (-not $ownsMutex) { throw 'Setup is already running in another window. Let that one finish first.' }
+  Send-Event 'pid' @($PID)
   New-Item -ItemType Directory -Force -Path $Temp | Out-Null
   Main
   if ($script:Handoff) {
@@ -1357,6 +1396,7 @@ try {
   $succeeded = $exitCode -eq 0
 } catch {
   $exitCode = 1
+  Send-Event 'fail' @($_.Exception.Message)
   Write-Host ''
   Write-Host "Setup stopped: $($_.Exception.Message)" -ForegroundColor Red
   Write-Host 'Fix that and run this file again. It picks up where it left off.'
@@ -1369,7 +1409,7 @@ try {
   if ($ownsMutex) { $mutex.ReleaseMutex() }
   $mutex.Dispose()
 }
-if (-not $Unattended -and -not $handedOff) {
+if (-not $Unattended -and -not $Gui -and -not $handedOff) {
   Write-Host ''
   Read-Host 'Press Enter to close this window' | Out-Null
 }

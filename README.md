@@ -10,24 +10,42 @@ Everyone signs in to a TNoteTaker account the first time they open it (Google, o
 
 ## Install it (Windows and macOS)
 
-Two installers put the latest version (GitHub's `main` branch) on a new computer. Each is a single file:
+Give people the installer for their computer. It installs the latest version (GitHub's `main` branch):
 
-- **Windows:** `scripts/Install-TNoteTaker.cmd`. Double-click it.
-- **macOS:** `scripts/Install-TNoteTaker.command` (macOS 13 Ventura or later). Open Terminal, type `bash ` (with a space), drag the file into the window, and press Return. Double-clicking works only on a copy that kept its permission to run, which a file sent by Discord, Drive or email doesn't.
+- **Windows: `TNoteTaker-Setup.exe`.** Double-click it and click through the wizard (Next, Install, Finish). It needs no admin rights.
+- **macOS: `TNoteTaker-Setup.dmg`** (macOS 13 Ventura or later). Open it and double-click **Install TNoteTaker**, which opens a window with an Install button.
 
-An old copy of an installer still installs the newest version. It holds no copy of the app: it clones `main` as it is on GitHub when it runs. Once the code is there, it carries on with that version's own copy of the installer if it differs, so it also gets whatever `main` needs by then (a newer Node.js, say). After that, the app follows `main` and updates itself from it (see Updates).
+**Getting them:** GitHub builds both whenever the installer changes on `main` (`.github/workflows/installers.yml`) and puts them on the [Installers release](https://github.com/daojohnny39/TNoteTaker/releases/tag/installers). The repo is private, so only collaborators can download them there. Send the file to anyone else directly (Discord, Drive or a USB stick). To build one yourself, run `npm run installer`; it puts the installer for the computer you're on in `dist/`. Windows needs [Inno Setup 7](https://jrsoftware.org/isdl.php) for that, and a Mac needs Xcode's command line tools.
 
-- **GitHub access first:** the repo is private, so whoever installs needs a GitHub account that's a collaborator (Settings → Collaborators on GitHub). The installer signs them in and accepts the invite. If they haven't been invited yet, it shows their GitHub username and waits while you add them.
-  - **Collaborators can also push,** to `main` too: a personal repo has no read-only role. Invite only people you trust with that. Moving the repo to a (free) GitHub organization would allow read-only access.
-- **Sending it:** send the file from a clone, by Discord, Drive or a USB stick (Gmail blocks `.cmd` attachments). Don't use GitHub's raw download for the Windows file: it has Unix line endings, and batch files need Windows ones (`.gitattributes` gives each file the right ones in a clone).
-- **What they do:** pick a folder for the app (or reuse a copy from before), install whatever's missing, sign in to GitHub, clone `main` (or bring an existing copy up to date), run `npm install` and `npm run setup`, then add the app and open it.
-  - **Windows:** the Start menu and desktop get TNoteTaker. Everything else matches the contributor setup below (Git, Node.js and the Visual C++ runtime, no admin rights).
-  - **macOS:** TNoteTaker goes in Applications, the same app `npm run mac-app` builds. Homebrew installs what's missing: Apple's command line tools (git), Node.js, whisper.cpp, and GitHub CLI for the sign-in if git can't reach GitHub already. If Homebrew itself is missing, installing it asks for the Mac's password and needs an administrator account. Homebrew fully supports only Apple silicon with macOS 15 or later; elsewhere it may build things from source (slow) or fail, and the installer says so first.
-- **Running one again** is safe. It brings the copy up to date and reuses its downloads. A copy that follows another branch gets a question before it's switched to `main`. A copy with uncommitted changes, or commits that aren't on GitHub, is left as it is, with a warning.
-- **"Windows protected your PC":** click **More info → Run anyway**.
-- **Scripted runs and tests:** set `TNT_SETUP_FOLDER` (the folder for the code) and `TNT_SETUP_UNATTENDED=1`. The installer then shows no dialogs and never waits for an answer. It stops where it would have asked something, doesn't remember the folder for next time, and doesn't open the app.
-  - `TNT_SETUP_SHORTCUT_DIR` (Windows) or `TNT_SETUP_APP_DIR` (macOS) puts the shortcut or TNoteTaker.app in that folder, so a test leaves the real ones alone.
-  - `TNT_SETUP_NO_HANDOFF=1` runs the file to the end instead of `main`'s copy, for testing changes to an installer.
+**Always the latest version:** these are online installers, like Chrome's. They hold no copy of the app. They clone `main` as it is when they run, then carry on with that version's own install script if it differs from theirs, so they also get whatever `main` needs by then (a newer Node.js, say). An installer from months ago still installs the newest version, and it only needs rebuilding when the installer itself changes. After that, the app follows `main` and updates itself (see Updates).
+
+**The first time it opens:** neither installer is signed (that takes a paid Apple developer account or a Windows code-signing certificate), so the computer asks first.
+
+- **Windows** says "Windows protected your PC": click **More info → Run anyway**.
+- **macOS** says it can't check Install TNoteTaker for malicious software: click **Done**, open **System Settings → Privacy & Security**, scroll down, and click **Open Anyway** next to Install TNoteTaker (type the Mac's password if it asks). If macOS asks again, click **Open Anyway**. The dmg has a "How to open" note with these steps.
+
+**GitHub access first:** the repo is private, so whoever installs needs a GitHub account that's a collaborator (Settings → Collaborators on GitHub). The installer signs them in and accepts the invite. If they haven't been invited yet, it shows their GitHub username and waits while you add them.
+
+- **Collaborators can also push,** to `main` too: a personal repo has no read-only role. Invite only people you trust with that. Moving the repo to a (free) GitHub organization would allow read-only access.
+
+**What they do:** pick a folder for the app (an earlier copy is offered first), install whatever's missing, sign in to GitHub, clone `main` (or bring an existing copy up to date), run `npm install` and `npm run setup`, then add the app. The progress page shows each step, with the full output under Details and a **Stop** button. The last page opens TNoteTaker.
+
+- **Windows:** TNoteTaker goes in the Start menu and on the desktop. Everything else matches the contributor setup below (Git, Node.js and the Visual C++ runtime, for this Windows account only). **Settings → Apps** lists TNoteTaker. Uninstalling it removes the shortcuts and offers to delete its folder; sign-in and settings stay.
+- **macOS:** TNoteTaker goes in Applications, the same app `npm run mac-app` builds. Homebrew installs what's missing: Apple's command line tools (git), Node.js, whisper.cpp, and GitHub CLI for the sign-in if git can't reach GitHub already. The window shows a one-time code to enter on GitHub's page. If Homebrew itself is missing, installing it needs an administrator account and asks for the Mac's password in a small window. Homebrew fully supports only Apple silicon with macOS 15 or later; elsewhere it may build things from source (slow) or fail, and the installer says so first. To uninstall, drag TNoteTaker from Applications to the Trash and delete its folder.
+
+**Running it again** is safe. It brings the copy up to date and reuses its downloads. A copy that follows another branch gets a question before it's switched to `main`. A copy with uncommitted changes, or commits that aren't on GitHub, is left as it is, with a warning. A run that was stopped picks up where it left off.
+
+**If something goes wrong,** the last page says why. The full log is in `%LOCALAPPDATA%\TNoteTaker-setup\setup-log.txt` (Windows) or `~/Library/Application Support/TNoteTaker-setup/installer-log.txt` (macOS).
+
+**How they're built:** each installer is a window around a script that does the work: `scripts/Install-TNoteTaker.cmd` on Windows (the wizard is `installer/windows/TNoteTaker.iss`, made with Inno Setup) and `scripts/Install-TNoteTaker.command` on macOS (the window is `installer/mac/InstallTNoteTaker.swift`). The window runs its script with `TNT_SETUP_GUI=1` and the folder picked, and the script reports its steps, warnings and questions in lines that start with `::tnt ` (listed at the top of each script). An old installer hands over to `main`'s copy of the script, so keep those lines working the same way.
+
+- **The scripts on their own** work too, without the window. On Windows, double-click `Install-TNoteTaker.cmd`. On a Mac, open Terminal, type `bash ` (with a space), drag `Install-TNoteTaker.command` into the window, and press Return. Send them from a clone, not GitHub's raw download: batch files need Windows line endings, which `.gitattributes` gives the `.cmd` in a clone.
+
+**Scripted runs and tests:** set `TNT_SETUP_FOLDER` (the folder for the code) and `TNT_SETUP_UNATTENDED=1`. The script then shows no dialogs and never waits for an answer. It stops where it would have asked something, doesn't remember the folder for next time, and doesn't open the app.
+
+- `TNT_SETUP_SHORTCUT_DIR` (Windows) or `TNT_SETUP_APP_DIR` (macOS) puts the shortcut or TNoteTaker.app in that folder, so a test leaves the real ones alone.
+- `TNT_SETUP_NO_HANDOFF=1` runs the script to the end instead of `main`'s copy, for testing changes to it.
+- The wizard passes these on: `TNoteTaker-Setup.exe /VERYSILENT /DIR=<folder>` installs without its pages. The Mac app has a test mode, described at the top of `InstallTNoteTaker.swift`.
 
 ## Run it (Windows)
 
@@ -54,7 +72,7 @@ Run `npm start` from your own terminal. If Windows blocks the mic, check Setting
 
 Running it again is safe. It offers the copy it set up before, reuses its downloads (or copies the model and whisper.cpp build into a new folder), keeps installers from a run that stopped part-way, and continues from there. It stops instead of switching branches over uncommitted changes, and only warns (never pushes) when their branch has commits that aren't on GitHub. Don't run it as administrator. If Windows says "Windows protected your PC", click **More info → Run anyway**.
 
-The Windows installer above is this same script with `$Role = 'user'`, which skips the branch and the git identity and follows `main` instead. Edit `Setup-TNoteTaker.cmd`, then run `node scripts/make-installers.mjs` to rewrite `Install-TNoteTaker.cmd` from it. `npm test` fails if the two don't match.
+`Install-TNoteTaker.cmd`, the script `TNoteTaker-Setup.exe` runs, is this same script with `$Role = 'user'`, which skips the branch and the git identity and follows `main` instead. Edit `Setup-TNoteTaker.cmd`, then run `node scripts/make-installers.mjs` to rewrite `Install-TNoteTaker.cmd` from it. `npm test` fails if the two don't match.
 
 ## Run it (macOS)
 

@@ -29,6 +29,14 @@
 # then never waits for an answer, stops where it would have asked one, doesn't remember
 # the folder for next time, and doesn't open the app. TNT_SETUP_NO_HANDOFF=1 runs this
 # file to the end instead of main's copy (for testing changes to it).
+#
+# The Install TNoteTaker app (installer/mac, in TNoteTaker-Setup.dmg) runs this file with
+# TNT_SETUP_GUI=1 and TNT_SETUP_FOLDER set to the folder picked in its window. Then
+# questions go to that window instead of Terminal, Homebrew asks for the password
+# through SUDO_ASKPASS, the app isn't opened (the window's last page does that), and
+# lines that start with "::tnt " tell the window what's happening (see tell). An old
+# installer app hands over to main's copy of this file, so keep those lines working the
+# same way.
 
 # Run with bash, even when started as `sh file` (bash in its POSIX mode) or `zsh file`.
 case "${BASH:-}" in
@@ -65,6 +73,8 @@ STEP_TITLE=''
 WARNINGS=''
 UNATTENDED=0
 [ "${TNT_SETUP_UNATTENDED:-}" = 1 ] && UNATTENDED=1
+GUI=0
+[ "${TNT_SETUP_GUI:-}" = 1 ] && GUI=1
 
 CLONE=''
 OTHER_CLONES=''
@@ -89,10 +99,30 @@ else
   CYAN='' GREEN='' YELLOW='' RED='' GREY='' RESET=''
 fi
 
+# A line for the installer app's window, which reads this script's output: "::tnt ", a
+# word for what happened, then its details, each after a tab. The window handles:
+#   step <n> <count> <title>
+#   warn <text>              for the list on the last page
+#   fail <text>              why setup stopped
+#   ask <question> <label>=<answer>...
+#                            buttons for a question (the first is the default); the
+#                            window writes the answer of the one clicked to this
+#                            script's input
+#   code <code>              the one-time code for signing in to GitHub
+#   app <path>               where TNoteTaker.app is, for the Open button
+#   running                  TNoteTaker is already open
+#   done                     setup finished (the window counts nothing else as finished)
+tell() {
+  [ "$GUI" = 1 ] || return 0
+  local IFS=$'\t'
+  printf '::tnt %s\n' "$(printf '%s' "$*" | tr '\r\n' '  ')"
+}
+
 step() {
   STEP=$((STEP + 1))
   STEP_TITLE=$1
   printf '\n%s[%d/%d] %s%s\n' "$CYAN" "$STEP" "$STEP_COUNT" "$1" "$RESET"
+  tell step "$STEP" "$STEP_COUNT" "$1"
 }
 
 info() { printf '  %s\n' "$1"; }
@@ -100,9 +130,11 @@ info() { printf '  %s\n' "$1"; }
 warn() {
   printf '  %s%s%s\n' "$YELLOW" "$1" "$RESET"
   WARNINGS="$WARNINGS$1"$'\n'
+  tell warn "$1"
 }
 
 die() {
+  tell fail "$1"
   printf '\n%sSetup stopped: %s%s\n' "$RED" "$1" "$RESET" >&2
   printf 'Fix that and run this file again. It picks up where it left off.\n' >&2
   [ -n "$STEP_TITLE" ] && printf '%s(For %s) In step %d: %s%s\n' "$GREY" "$OWNER" "$STEP" "$STEP_TITLE" "$RESET" >&2
@@ -112,8 +144,18 @@ die() {
 # Reads a line from the keyboard into REPLY, even if this script came in through a pipe.
 ask() {
   [ "$UNATTENDED" = 1 ] && die "Setup needs an answer, but it's running unattended: $1"
+  [ "$GUI" = 1 ] && die "Setup needs an answer the installer's window can't ask: $1"
   printf '%s' "$1"
   IFS= read -r REPLY </dev/tty || die "Couldn't read an answer from the keyboard."
+}
+
+# choose QUESTION LABEL=ANSWER...: asks in the installer's window, with a button for each
+# label (the first is the default), and puts the clicked one's answer in REPLY. The
+# window's answers come in on file 3 (see main).
+choose() {
+  [ "$UNATTENDED" = 1 ] && die "Setup needs an answer, but it's running unattended: $1"
+  tell ask "$@"
+  IFS= read -r REPLY <&3 || die "The installer's window closed."
 }
 
 # ask_yes QUESTION DEFAULT [UNATTENDED_ANSWER]: succeeds for yes. DEFAULT (y or n) is
@@ -122,6 +164,11 @@ ask_yes() {
   if [ "$UNATTENDED" = 1 ]; then
     [ -n "${3:-}" ] || die "Setup needs an answer, but it's running unattended: $1"
     [ "$3" = y ]
+    return
+  fi
+  if [ "$GUI" = 1 ]; then
+    if [ "$2" = y ]; then choose "$1" 'Yes=y' 'No=n'; else choose "$1" 'No=n' 'Yes=y'; fi
+    [ "$REPLY" = y ]
     return
   fi
   local hint='[y/N]'
@@ -348,11 +395,21 @@ install_homebrew() {
     die "Installing Homebrew needs an administrator account on this Mac. Sign in as an administrator (or ask whoever set up this Mac to run this), then run it again."
   [ "$UNATTENDED" = 1 ] && die "Installing Homebrew needs the Mac's password, so it can't run unattended."
   info 'Installing Homebrew, which also installs Apple'\''s command line tools. It takes 5-15 minutes.'
-  info "It asks for this Mac's password (nothing shows while you type; press Return at the end),"
-  info 'and then to press Return once more.'
+  if [ "$GUI" = 1 ]; then
+    info "It asks for this Mac's password in a window."
+  else
+    info "It asks for this Mac's password (nothing shows while you type; press Return at the end),"
+    info 'and then to press Return once more.'
+  fi
   installer=$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh) ||
     die "Couldn't download Homebrew's installer. Check the internet connection, then run this again."
-  /bin/bash -c "$installer" </dev/tty || die "Homebrew's installer stopped. The messages above say why."
+  if [ "$GUI" = 1 ]; then
+    # No Terminal to type the password in: sudo asks through the window's SUDO_ASKPASS.
+    [ -n "${SUDO_ASKPASS:-}" ] || die "Installing Homebrew needs the Mac's password, and the installer's window can't ask for it."
+    NONINTERACTIVE=1 /bin/bash -c "$installer" </dev/null || die "Homebrew's installer stopped. The details say why."
+  else
+    /bin/bash -c "$installer" </dev/tty || die "Homebrew's installer stopped. The messages above say why."
+  fi
   BREW=$(find_brew) || die "Homebrew installed, but brew isn't where it should be."
   use_brew "$BREW"
   # Homebrew's own next step, so Terminal finds brew (and the Node.js it installs) later too.
@@ -507,6 +564,18 @@ require_gh() {
 
 gh_sign_in() {
   [ "$UNATTENDED" = 1 ] && die "Signing in to GitHub needs a browser, so it can't run unattended."
+  if [ "$GUI" = 1 ]; then
+    info 'Sign in to GitHub in your browser with the one-time code the window shows. Create a free account there if you need one.'
+    # Without a terminal, gh prints the code and the page for it, then waits for the
+    # sign-in. The window shows the code and opens the page.
+    "$GH" auth login --hostname github.com --git-protocol https --web 2>&1 </dev/null | while IFS= read -r line; do
+      printf '%s\n' "$line"
+      case "$line" in
+        *'one-time code: '*) tell code "${line##*one-time code: }" ;;
+      esac
+    done || die "GitHub sign-in didn't finish. Run this again to retry."
+    return
+  fi
   info 'Sign in to GitHub in your browser. Create a free account there if you need one.'
   info 'GitHub CLI shows a one-time code: press Return, then enter the code on the page that opens.'
   info 'If it asks whether to authenticate Git with your GitHub credentials, press Return (yes).'
@@ -553,7 +622,12 @@ connect_github() {
     printf '\n  %sThe GitHub account %s doesn'\''t have access to %s yet.%s\n' "$YELLOW" "$login" "$REPO" "$RESET"
     printf '  %s%s: add %s as a collaborator at https://github.com/%s/settings/access%s\n' "$YELLOW" "$OWNER" "$login" "$REPO" "$RESET"
     printf '  Then setup accepts the invite for you.\n'
-    ask '  Press Return to check again, type d to use a different GitHub account, or q to stop: '
+    if [ "$GUI" = 1 ]; then
+      choose "The GitHub account $login doesn't have access to $APP yet. $OWNER: add $login as a collaborator at https://github.com/$REPO/settings/access. Then click Check Again, and setup accepts the invite for you." \
+        'Check Again=' 'Use a Different Account=d' 'Stop=q'
+    else
+      ask '  Press Return to check again, type d to use a different GitHub account, or q to stop: '
+    fi
     case "$REPLY" in
       [Qq]*) die 'Setup stopped before getting the code. Run it again once you have access.' ;;
       [Dd]*)
@@ -618,8 +692,7 @@ set_latest_version() {
       BRANCH=$current
       return
     fi
-    info "The copy at $CLONE follows $where, not main (the latest version)."
-    if ! ask_yes "Switch it to main? Commits on $where stay in the copy." n n; then
+    if ! ask_yes "The copy at $CLONE follows $where, not main (the latest version). Switch it to main? Commits on $where stay in the copy." n n; then
       info "Kept it on $where."
       BRANCH=$current
       return
@@ -666,7 +739,8 @@ carry_on_with_newer_installer() {
   [ -n "$SELF_SUM" ] && [ "$(cksum <"$installer")" = "$SELF_SUM" ] && return
   info 'The latest version comes with a different version of this installer. Carrying on with that one...'
   export TNT_SETUP_FOLDER="$CLONE" TNT_SETUP_NO_HANDOFF=1
-  # Same process, so the lock stays this run's.
+  # Same process, so the lock stays this run's. It takes over the window's answers too.
+  [ "$GUI" = 1 ] && exec /bin/bash "$installer" <&3 3<&-
   exec /bin/bash "$installer"
 }
 
@@ -738,7 +812,11 @@ add_app() {
 }
 
 open_app() {
-  if [ "$UNATTENDED" = 1 ]; then
+  if [ "$GUI" = 1 ]; then
+    # The window's last page has the Open button.
+    tell app "$APP_PATH"
+    app_running && tell running
+  elif [ "$UNATTENDED" = 1 ]; then
     info "Unattended, so it doesn't open $APP."
   elif app_running; then
     # Opening it now would only bring the open one to the front.
@@ -834,6 +912,9 @@ summary() {
 }
 
 main() {
+  # The window's answers come in on file 3 (see choose). Everything else gets no input, so
+  # a program waiting for some fails instead of taking an answer meant for a question.
+  [ "$GUI" = 1 ] && exec 3<&0 </dev/null
   check_mac
   take_lock
   banner
@@ -868,6 +949,7 @@ main() {
   open_app
 
   summary
+  tell "done"
 }
 
 main "$@"

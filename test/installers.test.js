@@ -1,8 +1,8 @@
 'use strict';
 
-// Checks for the installers in scripts/: Install-TNoteTaker.cmd has to match the
-// Setup-TNoteTaker.cmd it's made from, and every installer has to parse with the line
-// endings its shell needs.
+// Checks for the installers: Install-TNoteTaker.cmd has to match the Setup-TNoteTaker.cmd
+// it's made from, every script has to parse with the line endings its shell needs, and the
+// installer windows (installer/) have to understand what the scripts tell them.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -11,6 +11,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const SCRIPTS = path.join(__dirname, '..', 'scripts');
+const INSTALLER = path.join(__dirname, '..', 'installer');
 const WINDOWS_FILES = ['Setup-TNoteTaker.cmd', 'Install-TNoteTaker.cmd'];
 const MAC_FILE = path.join(SCRIPTS, 'Install-TNoteTaker.command');
 const read = (name) => fs.readFileSync(path.join(SCRIPTS, name), 'utf8');
@@ -59,3 +60,43 @@ test('the Mac installer is committed as a program, so a clone can double-click i
   // Windows git doesn't track the executable bit: add it with `git add --chmod=+x`.
   assert.match(result.stdout, /^100755 /);
 });
+
+// The installers' windows read "::tnt <kind>" lines from the scripts. Every kind a script
+// sends must be one its window handles.
+test('the installer windows handle every event their scripts send', () => {
+  // Comments name the kinds too, in prose; only code counts.
+  const code = (text) => text.split(/\r?\n/).filter((line) => !/^\s*(#|\/\/)/.test(line)).join('\n');
+  const kinds = (text, pattern) => new Set([...code(text).matchAll(pattern)].map((m) => m[1]));
+  const windowsSent = kinds(read('Setup-TNoteTaker.cmd'), /Send-Event '(\w+)'/g);
+  const windowsHandled = kinds(fs.readFileSync(path.join(INSTALLER, 'windows', 'TNoteTaker.iss'), 'utf8'), /Kind = '(\w+)'/g);
+  const macSent = kinds(fs.readFileSync(MAC_FILE, 'utf8'), /(?:^|[\s;)&|])tell "?(\w+)/g);
+  const macHandled = kinds(fs.readFileSync(path.join(INSTALLER, 'mac', 'InstallTNoteTaker.swift'), 'utf8'), /case "(\w+)"/g);
+  for (const [sent, handled, name] of [[windowsSent, windowsHandled, 'Windows'], [macSent, macHandled, 'Mac']]) {
+    assert.ok(sent.size >= 5, `found only ${[...sent]} in the ${name} script`);
+    for (const kind of sent) assert.ok(handled.has(kind), `the ${name} installer doesn't handle "${kind}"`);
+    assert.ok(sent.has('done'), `the ${name} script never says done, so its installer never finishes`);
+  }
+});
+
+test('TNoteTaker-Setup.exe builds', { skip: process.platform !== 'win32' || !findIscc() }, () => {
+  const out = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'tnt-installer-'));
+  try {
+    execFileSync(process.execPath, [path.join(SCRIPTS, 'build-installer.mjs'), '--out', out], { stdio: 'pipe' });
+    assert.ok(fs.statSync(path.join(out, 'TNoteTaker-Setup.exe')).size > 100_000);
+  } finally {
+    fs.rmSync(out, { recursive: true, force: true });
+  }
+});
+
+test('the Mac installer app compiles', { skip: process.platform !== 'darwin' || !hasSwift() }, () => {
+  execFileSync('xcrun', ['swiftc', '-typecheck', '-swift-version', '5', path.join(INSTALLER, 'mac', 'InstallTNoteTaker.swift')], { stdio: 'pipe' });
+});
+
+function findIscc() {
+  const dirs = [process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs'), process.env.ProgramFiles, process.env['ProgramFiles(x86)']];
+  return process.env.ISCC || dirs.some((dir) => dir && fs.existsSync(path.join(dir, 'Inno Setup 7', 'ISCC.exe')));
+}
+
+function hasSwift() {
+  return spawnSync('xcrun', ['--find', 'swiftc'], { stdio: 'ignore' }).status === 0;
+}
