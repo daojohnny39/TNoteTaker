@@ -22,6 +22,11 @@ let repo = "daojohnny39/TNoteTaker"
 let owner = "Johnny"
 let neededGB = 3
 let deviceURL = URL(string: "https://github.com/login/device")!
+// Homebrew hides sudo's "Sorry, try again", so a wrong password usually just brings the
+// password sheet back.
+let passwordTitle = "Type this Mac's password"
+let passwordText = "Homebrew needs it to install the tools \(appName) uses. It's the password you log in to this Mac with. If this comes right back, the password wasn't right."
+
 let home = FileManager.default.homeDirectoryForCurrentUser
 // The script keeps the folder the last run used here, too.
 let stateDir = home.appendingPathComponent("Library/Application Support/TNoteTaker-setup")
@@ -733,11 +738,9 @@ final class Installer: NSObject, NSApplicationDelegate, NSWindowDelegate {
       return
     }
     let alert = NSAlert()
-    alert.messageText = passwordWasWrong ? "That password didn't work. Type it again." : "Type this Mac's password"
+    alert.messageText = passwordWasWrong ? "That password didn't work. Type it again." : passwordTitle
     passwordWasWrong = false
-    // Homebrew hides sudo's "Sorry, try again", so a wrong password usually just brings
-    // this back.
-    alert.informativeText = "Homebrew needs it to install the tools \(appName) uses. It's the password you log in to this Mac with. If this comes right back, the password wasn't right."
+    alert.informativeText = passwordText
     let field = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
     alert.accessoryView = field
     alert.addButton(withTitle: "OK")
@@ -751,6 +754,8 @@ final class Installer: NSObject, NSApplicationDelegate, NSWindowDelegate {
     alert.beginSheetModal(for: window) { response in
       // Already answered: the script ended while it was up.
       if self.passwordSheet === alert {
+        // This sheet is ending already, so answerPassword mustn't end it again.
+        self.passwordSheet = nil
         self.answerPassword(response == .alertFirstButtonReturn ? field.stringValue : nil)
       }
       field.stringValue = ""
@@ -962,8 +967,8 @@ final class Installer: NSObject, NSApplicationDelegate, NSWindowDelegate {
     save("5-question", alert.window)
 
     let password = NSAlert()
-    password.messageText = "Type this Mac's password"
-    password.informativeText = "Homebrew needs it to install the tools \(appName) uses. It's the password you log in to this Mac with."
+    password.messageText = passwordTitle
+    password.informativeText = passwordText
     password.accessoryView = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
     password.addButton(withTitle: "OK")
     password.addButton(withTitle: "Cancel")

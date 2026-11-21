@@ -691,7 +691,7 @@ get_code() {
     # else's copy may hold their own work.
     if ! "$GIT" -C "$CLONE" rev-parse --verify --quiet HEAD >/dev/null || [ ! -f "$CLONE/.git/index" ]; then
       [ "$(cat "$CLONING_FILE" 2>/dev/null)" = "$CLONE" ] ||
-        die "git can't tell which files the copy at $CLONE has (no commit is checked out, or its index is missing). Setup didn't leave it like that, so it won't touch it: it may hold work of your own. Fix it with git, or move it somewhere else and run this again."
+        die "git can't tell which files the copy at $CLONE has (no commit is checked out, or its index is missing). Setup didn't leave it like that, so it won't touch it: it may hold work of your own. If nothing in that folder is yours, delete the folder and run this again. Otherwise fix it with git, or move it somewhere else."
       info 'This copy was stopped part-way through its download. Finishing it...'
       # Left by the git that was stopped. Nothing else works in a copy without an index.
       rm -f "$CLONE/.git/index.lock"

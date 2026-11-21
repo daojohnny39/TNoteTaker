@@ -981,7 +981,7 @@ function Get-Code([string]$clone) {
     if (-not (Test-GitRef $clone 'HEAD') -or -not (Test-Path -LiteralPath (Join-Path $gitDir 'index'))) {
       $cloning = if ([IO.File]::Exists($CloningFile)) { ([IO.File]::ReadAllText($CloningFile)).Trim() } else { '' }
       if (-not $cloning -or -not (Test-SamePath $cloning $clone)) {
-        throw "git can't tell which files the copy at $clone has (no commit is checked out, or its index is missing). Setup didn't leave it like that, so it won't touch it: it may hold work of your own. Fix it with git, or move it somewhere else and run setup again."
+        throw "git can't tell which files the copy at $clone has (no commit is checked out, or its index is missing). Setup didn't leave it like that, so it won't touch it: it may hold work of your own. If nothing in that folder is yours, delete the folder and run setup again. Otherwise fix it with git, or move it somewhere else."
       }
       Info 'This copy was stopped part-way through its download. Finishing it...'
       # Left by the git that was stopped. Nothing else works in a copy without an index.
