@@ -25,6 +25,7 @@
   const COL_GAP = 36;
   const COL_W = (PAGE_W - MARGIN * 2 - COL_GAP) / 2;
   const WIDE_W = PAGE_W - MARGIN * 2;
+  const MIN_W = 220; // narrowest a note can be made
   const NOTE_GAP = 30;
   const SECTION_GAP = 44;
   const TOP = 36;
@@ -50,7 +51,22 @@
 
   const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
   // Rewrite's "Turn into" choices: [label, note type].
-  const TURN_INTO = [['Bullets', 'summary'], ['Steps', 'steps'], ['Diagram', 'diagram'], ['Table', 'table'], ['Formula', 'equation'], ['Chart', 'chart']];
+  // Rewrite's "Turn into" chips: the label, the note type, and (if the type
+  // alone doesn't say it) what the AI is asked for.
+  const TURN_INTO = [
+    ['Bullets', 'summary', 'Turn it into short bullet points: a summary note (type="summary") whose text is a <ul> list, keeping what it says.'],
+    ['Steps', 'steps'],
+    ['Diagram', 'diagram'],
+    ['Table', 'table'],
+    ['Formula', 'equation'],
+    ['Chart', 'chart'],
+  ];
+  const ASK_CHIPS = [
+    ['Explain simply'],
+    ['Give an example'],
+    ['Why does it matter?'],
+    ['Quiz me', 'Quiz me on this note: 2–3 practice questions, with the answers at the end.'],
+  ];
   const PLACEHOLDER = '…'; // the text a new note of your own starts with
   const oneLine = (text) => String(text ?? '').replace(/\s+/g, ' ').trim();
   const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1).trimEnd()}…` : text);
@@ -1493,7 +1509,7 @@
       const inner = block.markup.replace(/^<add\b[^>]*>/i, '').replace(/<\/add\s*>$/i, '');
       // The student is editing it, or the AI is redoing it: the addition waits,
       // so it neither wipes their typing nor gets overwritten.
-      if (target && (this.editing === target || this.asking?.note === target || this.dragging === target)) {
+      if (target && (this.editing === target || this.inlineEditing?.note === target || this.asking?.note === target || this.dragging === target)) {
         (target.pendingAdds ??= []).push({ block, source });
         return;
       }
@@ -1532,9 +1548,10 @@
     }
 
     // Draws (or redraws) a note. `place` finds it a spot; otherwise it stays put.
-    render(note, { animate = false, place = false, skipWritten = 0, after = null, fromX } = {}) {
+    render(note, { animate = false, place = false, skipWritten = 0, after = null, fromX, was: wasGiven = null } = {}) {
       if (note.el && this.pen.pending(note.el)) this.pen.finishAll();
-      const was = note.el ? { x: note.x, y: note.y, w: note.w, h: note.h } : null;
+      // Where it was before this change (a resize passes where it was before the drag).
+      const was = wasGiven || (note.el ? { x: note.x, y: note.y, w: note.w, h: note.h } : null);
       if (fromX !== undefined) note.x = fromX;
       const hadFocus = Boolean(note.el?.contains(document.activeElement));
       note.version++;
@@ -1544,7 +1561,7 @@
       const width = resizable && note.customW ? note.customW : drawnWidth;
       if (resizable) {
         const grip = h('div', 'note-grip');
-        grip.title = 'Drag to make it wider or narrower';
+        grip.title = 'Drag to make it wider or narrower (Alt+Shift+←/→)';
         grip.setAttribute('aria-hidden', 'true');
         grip.dataset.deco = '';
         el.append(grip);
@@ -1612,8 +1629,10 @@
       let x;
       let y;
       if (after && after.section === section) {
-        // Right after the note it came from (a note split by the AI).
-        x = after.x;
+        // Right after the note it came from (a note split by the AI, or an
+        // answer), kept on the page if it's wider.
+        const lo = after.moved ? 0 : MARGIN;
+        x = clamp(after.x, lo, Math.max(lo, PAGE_W - lo - note.w));
         y = after.y + after.h + NOTE_GAP;
       } else if (wide) {
         x = MARGIN;
@@ -1873,8 +1892,12 @@
         return c;
       };
       for (const label of ['Shorter', 'More detail', 'Simpler words', 'Fix mistakes']) u.chips.append(chip(label, () => this.ask(label)));
-      for (const [label, type] of TURN_INTO) u.turnChips.append(chip(label, () => this.ask(`Turn it into a ${type} note (type="${type}"), keeping what it says.`, { label: `Turning it into ${label.toLowerCase()}…` })));
-      for (const label of ['Explain simply', 'Give an example', 'Why does it matter?', 'Quiz me']) u.askChips.append(chip(label, () => this.ask(label, { question: true })));
+      for (const [label, type, instruction] of TURN_INTO) {
+        const c = chip(label, () => this.ask(instruction || `Turn it into a ${type} note (type="${type}"), keeping what it says.`, { label: `Turning it into ${label.toLowerCase()}…` }));
+        c.dataset.type = type;
+        u.turnChips.append(c);
+      }
+      for (const [label, question] of ASK_CHIPS) u.askChips.append(chip(label, () => this.ask(question || label, { question: true })));
       const spinner = h('i', 'spinner');
       u.busyRow.append(spinner, u.busyText, h('span', 'pop-spacer'), u.cancelAsk);
       pop.append(u.main, u.editRow, u.askForm, u.chips, u.turnLabel, u.turnChips, u.askChips, u.busyRow);
@@ -1887,10 +1910,14 @@
       u.remove.addEventListener('click', () => this.remove(this.selected));
       u.done.addEventListener('click', () => this.finishEdit());
       for (const b of [u.bold, u.mark, u.list, u.numbered]) b.addEventListener('mousedown', (e) => e.preventDefault());
-      u.bold.addEventListener('click', () => document.execCommand('bold'));
-      u.mark.addEventListener('click', () => highlightSelection());
-      u.list.addEventListener('click', () => document.execCommand('insertUnorderedList'));
-      u.numbered.addEventListener('click', () => document.execCommand('insertOrderedList'));
+      const format = (fn) => () => {
+        const before = this.editSnapshot();
+        if (fn() !== false) this.recordEdit('other', before);
+      };
+      u.bold.addEventListener('click', format(() => document.execCommand('bold')));
+      u.mark.addEventListener('click', format(() => highlightSelection()));
+      u.list.addEventListener('click', format(() => document.execCommand('insertUnorderedList')));
+      u.numbered.addEventListener('click', format(() => document.execCommand('insertOrderedList')));
       u.askForm.addEventListener('submit', (e) => {
         e.preventDefault();
         const text = u.askInput.value.trim();
@@ -1901,8 +1928,11 @@
         if (e.key === 'Escape') {
           e.stopPropagation();
           if (this.editing) this.finishEdit();
-          else if (pop.dataset.mode === 'rewrite' || pop.dataset.mode === 'question') this.showPop('main');
-          else this.select(null, { focus: true });
+          else if (pop.dataset.mode === 'rewrite' || pop.dataset.mode === 'question') {
+            const opener = pop.dataset.mode === 'rewrite' ? u.rewrite : u.ask;
+            this.showPop('main');
+            opener.focus();
+          } else this.select(null, { focus: true });
         }
       });
 
@@ -1926,6 +1956,8 @@
       window.addEventListener('resize', () => this.positionUi());
       document.addEventListener('pointerdown', (e) => {
         if (pop.contains(e.target) || this.page.contains(e.target) || this.panel?.contains(e.target)) return;
+        // Undo and Redo deal with an open edit themselves.
+        if (e.target.closest?.('[data-keeps-edit]')) return;
         if (this.editing) this.finishEdit();
         if (this.selected && !this.asking) this.select(null);
       });
@@ -1969,7 +2001,8 @@
       if (e.target.closest('.inline-editing')) return; // a label being retyped
       if (note && e.target.closest('.note-grip')) {
         e.preventDefault();
-        this.startResize(note, e);
+        if (this.asking?.note === note) this.toast?.('The AI is working on this note. Wait for it, or cancel.');
+        else this.startResize(note, e);
         return;
       }
       if (this.editing) this.finishEdit();
@@ -2032,12 +2065,13 @@
     startResize(note, e) {
       this.pen.finishAll();
       const start = { x: e.clientX, w: note.w };
+      const startRect = { x: note.x, y: note.y, w: note.w, h: note.h };
       const before = { ...this.state(note) };
-      const max = Math.max(COL_W, PAGE_W - note.x - (note.moved ? 0 : MARGIN));
+      const max = Math.max(note.w, this.widthLimit(note));
       note.el.classList.add('resizing');
       this.ui.pop.hidden = true;
       const move = (ev) => {
-        const w = Math.round(clamp(start.w + (ev.clientX - start.x) / this.zoom, 220, max));
+        const w = Math.round(clamp(start.w + (ev.clientX - start.x) / this.zoom, MIN_W, max));
         note.customW = w;
         note.w = w;
         note.el.style.width = `${w}px`;
@@ -2047,20 +2081,61 @@
         window.removeEventListener('pointerup', up);
         window.removeEventListener('pointercancel', up);
         note.el.classList.remove('resizing');
-        if (note.customW && note.customW !== start.w) {
+        if (note.customW && Math.abs(note.customW - start.w) >= 2) {
           // Drawn again at the new width (boxes and underlines fit it), then the
           // notes around it make room.
-          this.render(note);
-          this.settle({ note, was: { x: before.x, y: before.y, w: start.w, h: note.h } });
+          this.render(note, { was: startRect });
           this.compact();
           this.pushUndo('Resized note', note, before);
           this.undoStack.at(-1).positionOnly = true;
+        } else {
+          // Hardly moved: it stays as it was.
+          note.customW = before.customW;
+          note.w = start.w;
+          note.el.style.width = `${start.w}px`;
         }
         this.select(note);
       };
       window.addEventListener('pointermove', move);
       window.addEventListener('pointerup', up);
       window.addEventListener('pointercancel', up);
+    }
+
+    // How wide a note may get: to the page's edge, or to the note beside it on
+    // the right that comes before it (widening past that would push this one
+    // below it).
+    widthLimit(note) {
+      let max = PAGE_W - note.x - (note.moved ? 0 : MARGIN);
+      for (const n of this.notes) {
+        if (n === note || !n.el || n.moved || n.order > note.order) continue;
+        if (n.x >= note.x + note.w - 1 && n.y < note.y + note.h && n.y + n.h > note.y) max = Math.min(max, n.x - COL_GAP - note.x);
+      }
+      return Math.max(MIN_W, Math.round(max));
+    }
+
+    // Alt+Shift+Left/Right: the selected note a step narrower or wider. Steps in
+    // a row are one undo.
+    resizeBy(note, dw) {
+      if (['diagram', 'chart'].includes(note.data.type) || this.asking?.note === note) return;
+      const w = clamp(note.w + dw, MIN_W, Math.max(note.w, this.widthLimit(note)));
+      if (w === note.w) return;
+      const last = this.undoStack.at(-1);
+      const joining = last?.note === note && last.resizeStep && Date.now() - last.resizeStep < 1500;
+      const before = joining ? last.before : { ...this.state(note) };
+      this.pen.finishAll();
+      note.customW = w;
+      this.render(note, { was: { x: note.x, y: note.y, w: note.w, h: note.h } });
+      this.compact();
+      if (joining) {
+        last.after = this.state(note);
+        last.resizeStep = Date.now();
+        this.changed();
+      } else {
+        this.pushUndo('Resized note', note, before);
+        Object.assign(this.undoStack.at(-1), { resizeStep: Date.now(), positionOnly: true });
+      }
+      this.positionUi();
+      this.announce?.(`Width ${w}`);
     }
 
     // Alt+arrow keys: moves the selected note a step. Steps in a row are one undo.
@@ -2132,14 +2207,14 @@
         if (target) this.inlineEdit(note, node.querySelector('span'), target.label, (text, data) => {
           const n = data.diagram.nodes.find((x) => x.id === target.id);
           if (n && text) n.label = clip(text, 80);
-        });
+        }, 'Box text');
         return;
       }
       if (type === 'diagram' && edge) {
         const at = Number(edge.dataset.edge);
         this.inlineEdit(note, edge, note.data.diagram.edges[at]?.label || '', (text, data) => {
           if (data.diagram.edges[at]) data.diagram.edges[at].label = clip(text, 40);
-        });
+        }, 'Arrow label');
         return;
       }
       if (type === 'chart' && (value || label)) {
@@ -2152,10 +2227,11 @@
           if (value) {
             const n = parseFloat(text.replace(/[^0-9.eE+-]/g, ''));
             if (Number.isFinite(n)) p.value = n;
+            else this.toast?.(`Type a number: the value stays ${p.value}.`);
           } else if (text) {
             p.label = clip(text, 30);
           }
-        });
+        }, value ? 'Value' : 'Label');
         return;
       }
       const formula = e.target.closest('.mx-display');
@@ -2165,14 +2241,17 @@
     // Retypes one label of a diagram or chart in place: Enter or clicking away
     // keeps it, Esc puts it back. `apply(text, data)` writes it into a copy of
     // the note's data.
-    inlineEdit(note, el, text, apply) {
+    inlineEdit(note, el, text, apply, name = 'Label') {
       if (!el) return;
+      this.finishInline(true);
       if (this.editing) this.finishEdit();
       this.pen.finishAll();
       this.select(note, { quiet: true });
       this.ui.pop.hidden = true;
       el.textContent = text;
       el.classList.add('inline-editing');
+      el.setAttribute('role', 'textbox');
+      el.setAttribute('aria-label', `${name} (Enter to keep, Esc to undo)`);
       el.contentEditable = 'plaintext-only';
       el.spellcheck = true;
       el.focus();
@@ -2184,6 +2263,7 @@
       const finish = (save) => {
         if (done) return;
         done = true;
+        if (this.inlineEditing?.finish === finish) this.inlineEditing = null;
         el.removeEventListener('blur', onBlur);
         el.removeEventListener('keydown', onKey);
         const next = oneLine(el.textContent);
@@ -2204,7 +2284,10 @@
           note.el.focus({ preventScroll: true });
         }
         this.changed();
+        // Additions that came in meanwhile.
+        if (this.notes.includes(note)) this.flushAdds(note);
       };
+      this.inlineEditing = { note, finish };
       const onBlur = () => finish(true);
       const onKey = (e) => {
         e.stopPropagation();
@@ -2218,6 +2301,11 @@
       };
       el.addEventListener('blur', onBlur);
       el.addEventListener('keydown', onKey);
+    }
+
+    // Ends a label being retyped in place: kept (`save`) or put back.
+    finishInline(save) {
+      this.inlineEditing?.finish(save);
     }
 
     // A note of your own: at `at` ({ x, y }), or else where the next note would go.
@@ -2255,6 +2343,11 @@
         return;
       }
       if (!this.selected) return;
+      if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && e.altKey && e.shiftKey) {
+        e.preventDefault();
+        this.resizeBy(this.selected, e.key === 'ArrowLeft' ? -16 : 16);
+        return;
+      }
       if (['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft'].includes(e.key) && e.altKey) {
         e.preventDefault();
         this.nudge(this.selected, { ArrowLeft: [-16, 0], ArrowRight: [16, 0], ArrowUp: [0, -16], ArrowDown: [0, 16] }[e.key]);
@@ -2320,8 +2413,12 @@
       u.source.hidden = !note.source;
       if (note.source) u.source.querySelector('span').textContent = Core.formatTime(note.source.start);
       u.rewrite.hidden = u.ask.hidden = !this.requestEdit;
-      // Turning a note into the format it already is does nothing.
-      for (const c of u.turnChips.children) c.hidden = TURN_INTO.find(([label]) => label === c.textContent)?.[1] === note.data.type;
+      // Turning a note into the format it already is does nothing (a summary
+      // can still become bullets if it isn't a list yet).
+      const isList = /<[uo]l\b/i.test(note.data.html || '');
+      for (const c of u.turnChips.children) c.hidden = c.dataset.type === note.data.type && (c.dataset.type !== 'summary' || isList);
+      u.rewrite.setAttribute('aria-expanded', String(mode === 'rewrite'));
+      u.ask.setAttribute('aria-expanded', String(mode === 'question'));
       u.pop.hidden = false;
       u.pop.dataset.mode = mode;
       this.positionUi();
@@ -2430,9 +2527,16 @@
     }
 
     undo() {
+      // An edit still open is the step undone: it's dropped (a note of your own
+      // never written in goes with it), and nothing else changes.
+      if (this.editing || this.inlineEditing) {
+        this.finishInline(false);
+        this.finishEdit({ save: false });
+        this.changed();
+        return;
+      }
       const entry = this.undoStack.pop();
       if (!entry) return;
-      this.finishEdit({ save: false });
       this.apply(entry, 'before');
       this.redoStack.push(entry);
       this.changed(); // after the stacks change, so Undo and Redo buttons are right
@@ -2440,6 +2544,10 @@
     }
 
     redo() {
+      // An edit still open is kept first, as clicking anywhere else would (a
+      // saved change ends what Redo had).
+      this.finishInline(true);
+      this.finishEdit();
       const entry = this.redoStack.pop();
       if (!entry) return;
       this.apply(entry, 'after');
@@ -2459,6 +2567,7 @@
 
     remove(note) {
       if (!note) return;
+      if (this.inlineEditing?.note === note) this.finishInline(false);
       if (this.asking?.note === note) this.asking.abort.abort();
       if (this.editing === note) this.finishEdit({ save: false });
       const index = this.notes.indexOf(note);
@@ -2489,12 +2598,16 @@
     startEdit(note, { selectAll = false, at = null, formula = -1 } = {}) {
       if (!note || this.editing === note) return;
       if (this.asking?.note === note) {
-        this.toast?.('The AI is redrawing this note. Wait for it, or cancel.');
+        this.toast?.('The AI is working on this note. Wait for it, or cancel.');
         return;
       }
+      this.finishInline(true);
       if (this.editing) this.finishEdit();
       this.pen.finishAll();
       this.select(note, { quiet: true });
+      // Double-clicked: the spot under the pointer, found before an empty title
+      // line goes in above the text and moves it down.
+      const point = at && document.caretPositionFromPoint?.(at.x, at.y);
       this.editing = note;
       note.editBefore = this.state(note);
       note.el.classList.add('editing');
@@ -2521,15 +2634,17 @@
       for (const el of [titleEl, body]) {
         el.spellcheck = true;
         el.addEventListener('keydown', (e) => this.editKey(e, el === titleEl, body));
+        el.addEventListener('beforeinput', (e) => this.beforeEdit(e));
         el.addEventListener('paste', (e) => {
           e.preventDefault();
+          this.recordEdit('other');
           document.execCommand('insertText', false, e.clipboardData.getData('text/plain'));
         });
       }
       note.editEls = { title: titleEl, body };
+      this.editHistory = { undo: [], redo: [], kind: null, at: 0 };
       this.showPop('edit');
-      // Double-clicked: the cursor goes where the pointer was, in the title or the text.
-      const point = at && document.caretPositionFromPoint?.(at.x, at.y);
+      // The cursor goes where the pointer was, in the title or the text.
       const into = point && [titleEl, body].find((el) => el.contains(point.offsetNode));
       if (into) {
         into.focus();
@@ -2555,7 +2670,11 @@
         body.focus();
       } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'b' && !isTitle) {
         e.preventDefault();
+        this.recordEdit('other');
         document.execCommand('bold');
+      } else if ((e.metaKey || e.ctrlKey) && (e.key.toLowerCase() === 'z' || (e.key.toLowerCase() === 'y' && !e.metaKey))) {
+        e.preventDefault();
+        this.stepEdit(e.key.toLowerCase() === 'z' && !e.shiftKey);
       }
       requestAnimationFrame(() => {
         if (this.editing) {
@@ -2565,11 +2684,76 @@
       });
     }
 
+    // --- Undo inside an open note -------------------------------------------
+    // While a note is open for editing, Ctrl/⌘+Z and Shift+Ctrl/⌘+Z step through
+    // its own history (copies of the title and the text, with the cursor), so a
+    // highlight, which the browser's own undo doesn't know about, undoes like
+    // everything else. (Copied nodes, not HTML: the page's CSP would drop
+    // inline styles parsed from HTML.)
+
+    editSnapshot() {
+      const els = this.editing?.editEls;
+      if (!els) return null;
+      const selection = getSelection();
+      const inside = [els.title, els.body].find((el) => selection.rangeCount && el.contains(selection.getRangeAt(0).startContainer));
+      return {
+        title: els.title.textContent,
+        body: [...els.body.childNodes].map((n) => n.cloneNode(true)),
+        at: inside === els.title ? 'title' : 'body',
+        ...(inside ? offsetsIn(inside) : { start: -1, end: -1 }),
+      };
+    }
+
+    // Before a change: what Undo goes back to. Typing (or deleting) in a row is
+    // one step.
+    recordEdit(kind = 'other', snapshot = this.editSnapshot()) {
+      const history = this.editHistory;
+      if (!history || !snapshot) return;
+      const now = Date.now();
+      const joining = kind !== 'other' && history.kind === kind && now - history.at < 1500;
+      history.kind = kind;
+      history.at = now;
+      history.redo = [];
+      if (joining) return;
+      history.undo.push(snapshot);
+      if (history.undo.length > 200) history.undo.shift();
+    }
+
+    beforeEdit(e) {
+      if (e.inputType === 'historyUndo' || e.inputType === 'historyRedo') {
+        // The Edit menu's Undo and Redo.
+        e.preventDefault();
+        this.stepEdit(e.inputType === 'historyUndo');
+        return;
+      }
+      const kind = /^insert(Text|CompositionText)$/.test(e.inputType) ? 'type' : /^delete(Content|Word)/.test(e.inputType) ? 'delete' : 'other';
+      this.recordEdit(kind);
+    }
+
+    stepEdit(back) {
+      const history = this.editHistory;
+      const note = this.editing;
+      if (!history || !note?.editEls) return;
+      const snapshot = (back ? history.undo : history.redo).pop();
+      if (!snapshot) return;
+      (back ? history.redo : history.undo).push(this.editSnapshot());
+      history.kind = null;
+      const { title, body } = note.editEls;
+      title.textContent = snapshot.title;
+      body.replaceChildren(...snapshot.body);
+      const el = snapshot.at === 'title' ? title : body;
+      el.focus({ preventScroll: true });
+      if (snapshot.start >= 0) selectOffsets(el, snapshot.start, snapshot.end);
+      note.h = note.el.offsetHeight;
+      this.positionUi();
+    }
+
     // Saves (or drops) a hand edit, and draws the note fresh.
     finishEdit({ save = true } = {}) {
       const note = this.editing;
       if (!note) return;
       this.editing = null;
+      this.editHistory = null;
       this.closePanel(save);
       note.el.classList.remove('editing');
       const before = note.editBefore;
@@ -2920,6 +3104,7 @@
         this.toast?.(this.asking.note === note ? 'Still working on this note…' : 'Still working on another note. Try again when it’s done.');
         return;
       }
+      this.finishInline(true);
       if (this.editing === note) this.finishEdit();
       this.pen.finishAll();
       const abort = new AbortController();
@@ -2953,6 +3138,7 @@
         const first = parseNote(notes[0].markup);
         if (!hasContent(first)) throw new Error('The AI’s new version was empty.');
         const before = this.state(note);
+        if (first.type !== note.data.type) note.customW = undefined;
         note.data = first;
         note.el.classList.remove('redrawing');
         this.render(note, { animate: true });
@@ -2995,6 +3181,7 @@
 
     // Everything clear() removes, for Undo.
     snapshot() {
+      this.finishInline(true);
       this.finishEdit();
       this.pen.finishAll();
       const els = [...this.page.querySelectorAll('.note, .section-head')];
@@ -3010,6 +3197,7 @@
     }
 
     clear() {
+      this.finishInline(false);
       this.finishEdit({ save: false });
       this.select(null);
       this.asking?.abort.abort();
@@ -3030,6 +3218,7 @@
 
     // A web page with the notes as they look now, fonts and all.
     toHTML({ title, css, fonts }) {
+      this.finishInline(true);
       this.finishEdit();
       this.pen.finishAll();
       const page = this.page.cloneNode(true);
@@ -3141,71 +3330,134 @@ body{margin:0;background:var(--paper);}
     return div.innerHTML;
   }
 
-  // Wraps the selected words in a highlighter mark (or takes it off). A selection
-  // across several lines, bullets or cells gets a mark in each, so the marks
-  // never hold whole lines.
+  // Wraps the selected words in a highlighter mark, or, if they're all
+  // highlighted already, takes the highlight off. The selection is split into
+  // runs of words that share a line (a paragraph, a bullet, a cell), each marked
+  // on its own, so a mark never holds a whole line, and a parent bullet's own
+  // words are marked as well as its sub-bullets'. Returns false if nothing
+  // changed. (Undo is the open note's own: see recordEdit.)
   const LINE = 'p, li, td, th, div, h3';
   function highlightSelection() {
     const selection = getSelection();
-    if (!selection.rangeCount || selection.isCollapsed) return;
+    if (!selection.rangeCount || selection.isCollapsed) return false;
     const range = selection.getRangeAt(0);
     const common = range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE ? range.commonAncestorContainer : range.commonAncestorContainer.parentElement;
-    const inMark = common?.closest('mark');
-    if (inMark) {
-      inMark.replaceWith(...inMark.childNodes);
-      return;
-    }
-    if (!range.toString().trim()) return;
     const editable = common?.closest('[contenteditable]');
-    // The innermost lines the selection touches; none when it's inside one line.
-    const lines = editable ? [...editable.querySelectorAll(LINE)].filter((el) => range.intersectsNode(el) && !el.querySelector(LINE) && el.contains(common) === false) : [];
-    const pieces = lines.length > 1
-      ? lines.map((line) => {
-          const piece = document.createRange();
-          piece.selectNodeContents(line);
-          if (line.contains(range.startContainer)) piece.setStart(range.startContainer, range.startOffset);
-          if (line.contains(range.endContainer)) piece.setEnd(range.endContainer, range.endOffset);
-          return piece;
-        })
-      : [range];
+    // Only in the text: the title is plain, and would lose the mark on save.
+    if (!editable || editable.contentEditable !== 'true' || !range.toString().trim()) return false;
+    const markOf = (node) => {
+      const mark = node.parentElement?.closest('mark');
+      return mark && editable.contains(mark) ? mark : null;
+    };
+    // The words it covers: each text node with selected letters in it.
+    const part = (text) => text.textContent.slice(text === range.startContainer ? range.startOffset : 0, text === range.endContainer ? range.endOffset : text.length);
+    const covered = textNodesIn(editable).filter((t) => range.intersectsNode(t) && part(t).trim());
+    const keep = offsetsIn(editable);
+    if (covered.every((t) => markOf(t))) {
+      // All highlighted: each mark it touches comes off, whole.
+      for (const mark of new Set(covered.map(markOf))) mark.replaceWith(...mark.childNodes);
+      selectOffsets(editable, keep.start, keep.end);
+      editable.dispatchEvent(new Event('input', { bubbles: true }));
+      return true;
+    }
+    const lineOf = (node) => {
+      const line = node.parentElement?.closest(LINE);
+      return line && editable.contains(line) ? line : editable;
+    };
+    const runs = [];
+    for (const text of textNodesIn(editable)) {
+      if (!text.textContent.length || !range.intersectsNode(text)) continue;
+      const line = lineOf(text);
+      const last = runs.at(-1);
+      if (last && last.line === line) last.end = text;
+      else runs.push({ line, start: text, end: text });
+    }
+    // Each run's ends, as text positions (which survive marks coming off).
+    const pieces = runs.map(({ start, end }) => ({
+      start: [start, start === range.startContainer ? range.startOffset : 0],
+      end: [end, end === range.endContainer ? range.endOffset : end.length],
+    }));
+    const added = [];
     // Last first, so marking one piece doesn't move the ones before it.
-    for (const piece of pieces.reverse()) {
+    for (const { start: s0, end: e0 } of pieces.reverse()) {
+      const piece = document.createRange();
+      piece.setStart(...s0);
+      piece.setEnd(...e0);
       if (!piece.toString().trim()) continue;
-      // Highlights it touches join this one: their marks come off first (the
-      // browser's insert turns a replaced mark into a plain span), and the new
-      // mark covers them. Boundaries are kept as text positions, which survive
-      // the unwrapping.
-      const touched = editable ? [...editable.querySelectorAll('mark')].filter((m) => piece.intersectsNode(m)) : [];
-      if (touched.length) {
-        let start = [piece.startContainer, piece.startOffset];
-        let end = [piece.endContainer, piece.endOffset];
-        for (const mark of touched) {
-          const texts = textNodesIn(mark);
-          if (texts.length && mark.contains(start[0])) start = [texts[0], 0];
-          if (texts.length && mark.contains(end[0])) end = [texts.at(-1), texts.at(-1).length];
-          mark.replaceWith(...mark.childNodes);
-        }
-        try {
-          piece.setStart(...start);
-          piece.setEnd(...end);
-        } catch {
-          continue;
-        }
+      // Highlights it touches join this one: their marks come off first, and
+      // the new mark covers them. Only an end that was inside one moves.
+      let start = s0;
+      let end = e0;
+      for (const mark of [...editable.querySelectorAll('mark')].filter((m) => piece.intersectsNode(m))) {
+        const texts = textNodesIn(mark);
+        if (texts.length && mark.contains(start[0])) start = [texts[0], 0];
+        if (texts.length && mark.contains(end[0])) end = [texts.at(-1), texts.at(-1).length];
+        mark.replaceWith(...mark.childNodes);
       }
+      piece.setStart(...start);
+      piece.setEnd(...end);
+      // A formula is marked whole or not at all (after the unwrapping, so
+      // these element positions are current).
+      const formulaAt = (node) => {
+        const f = node.parentElement?.closest('.mx');
+        return f && editable.contains(f) ? f : null;
+      };
+      const f1 = formulaAt(start[0]);
+      const f2 = formulaAt(end[0]);
+      if (f1) piece.setStartBefore(f1);
+      if (f2) piece.setEndAfter(f2);
       // The selected words move into a new mark, keeping what's inside (bold, a
       // formula), minus any old marks; it's all cleaned when the edit is saved.
-      // (Built directly: the browser's insertHTML turns a <mark> into a <span>
-      // when the selection starts inside typed text.)
+      // (Built directly: the browser's own commands turn a <mark> into spans, or
+      // nest it, with this page's highlighter style.)
       const mark = document.createElement('mark');
       mark.append(piece.extractContents());
       for (const old of mark.querySelectorAll('mark')) old.replaceWith(...old.childNodes);
       piece.insertNode(mark);
-      const after = document.createRange();
-      after.selectNodeContents(mark);
-      selection.removeAllRanges();
-      selection.addRange(after);
+      added.push(mark);
     }
-    editable?.dispatchEvent(new Event('input', { bubbles: true }));
+    if (!added.length) return false;
+    // All of it stays selected (first mark to last), so a second click takes it off.
+    const after = document.createRange();
+    after.setStart(added.at(-1), 0);
+    after.setEnd(added[0], added[0].childNodes.length);
+    selection.removeAllRanges();
+    selection.addRange(after);
+    editable.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  }
+
+  // The selection's start and end in `el`, counted in letters (which survive
+  // the page being rebuilt from HTML), and back.
+  function offsetsIn(el) {
+    const selection = getSelection();
+    if (!selection.rangeCount) return { start: -1, end: -1 };
+    const range = selection.getRangeAt(0);
+    const count = (node, offset) => {
+      const before = document.createRange();
+      before.selectNodeContents(el);
+      if (!el.contains(node)) return node.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_PRECEDING ? before.toString().length : 0;
+      before.setEnd(node, offset);
+      return before.toString().length;
+    };
+    return { start: count(range.startContainer, range.startOffset), end: count(range.endContainer, range.endOffset) };
+  }
+
+  function selectOffsets(el, start, end) {
+    const texts = textNodesIn(el);
+    const at = (n) => {
+      let left = n;
+      for (const t of texts) {
+        if (left <= t.length) return [t, left];
+        left -= t.length;
+      }
+      return [el, el.childNodes.length];
+    };
+    const range = document.createRange();
+    range.setStart(...at(start));
+    range.setEnd(...at(Math.max(start, end)));
+    getSelection().removeAllRanges();
+    getSelection().addRange(range);
   }
 
   function textNodesIn(root) {

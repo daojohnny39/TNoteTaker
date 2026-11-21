@@ -18,7 +18,7 @@
   --pen-green: oklch(0.49 0.09 155);
   --highlight: oklch(0.92 0.13 98 / 0.78);
   --code-tint: oklch(0.952 0.005 85 / 0.85);
-  --pick: oklch(0.27 0.012 70 / 0.45); /* selection ring */
+  --pick: oklch(0.27 0.012 70 / 0.6); /* selection ring (3:1 or more on the page) */
   --pick-strong: oklch(0.27 0.012 70 / 0.75);
   --hand: "TNT Hand", "Segoe Print", "Bradley Hand", cursive;
   --print: "TNT Print", "Segoe Print", "Bradley Hand", cursive;
@@ -35,7 +35,7 @@
     --pen-green: oklch(0.77 0.1 155);
     --highlight: oklch(0.72 0.13 95 / 0.36);
     --code-tint: oklch(0.245 0.007 70 / 0.9);
-    --pick: oklch(0.93 0.006 85 / 0.4);
+    --pick: oklch(0.93 0.006 85 / 0.5);
     --pick-strong: oklch(0.93 0.006 85 / 0.7);
   }
 }
@@ -483,7 +483,7 @@
   border-radius: 1px;
   background: var(--pick-strong);
 }
-.note.selected:not(.editing):not(.dragging) .note-grip { opacity: 1; pointer-events: auto; }
+.note.selected:not(.editing):not(.dragging):not(.redrawing) .note-grip { opacity: 1; pointer-events: auto; }
 .note.resizing { transition: none; }
 .saved-notes .note-grip { display: none; }
 

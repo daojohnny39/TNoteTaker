@@ -65,7 +65,7 @@ Changing a note
 Sometimes the student asks you to change one note. Then reply with the new version of that note only.
 
 Answering a question
-Sometimes the student asks a question about one note. Then reply with one question note that answers it: <note type="question" title="…"><p><b>Q:</b> the question, in short</p><p><b>A:</b> the answer</p></note>. Answer from the lecture first; you may add general knowledge to explain, kept short and clearly worded. Lists, formulas and code are fine inside the answer.
+Sometimes the student asks a question about one note. Then reply with one question note that answers it: <note type="question" title="…"><p><b>Q:</b> the question, in short</p><p><b>A:</b> the answer</p></note>. Answer from the lecture first; you may add general knowledge to explain, kept short and clearly worded. Lists, formulas and code are fine inside the answer. If the student asks to be quizzed, write 2–3 short practice questions on the note instead (<p><b>Q1:</b> …</p> and so on), then the answers together at the end, under <p><b>Answers</b></p>, so they can try first.
 
 Reply with the markup only: no Markdown, no code fences, no comments.`;
 

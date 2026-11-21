@@ -3154,8 +3154,13 @@ $('notes-empty-btn').addEventListener('click', () => {
   else openSettings('ai-group');
 });
 $('notes-retry').addEventListener('click', () => notesEngine.retry());
-$('notes-undo').addEventListener('click', () => board.undo());
-$('notes-redo').addEventListener('click', () => board.redo());
+// After a click, the keyboard shortcuts keep working: focus goes back to the page.
+for (const [id, step] of [['notes-undo', () => board.undo()], ['notes-redo', () => board.redo()]]) {
+  $(id).addEventListener('click', () => {
+    step();
+    board.scroller.focus({ preventScroll: true });
+  });
+}
 
 // The first time notes show up, a short tip on what you can do with them.
 // Remembered in this window's storage only; if that's unavailable it shows once per launch.
