@@ -925,7 +925,9 @@ const transcript = {
     for (const { start, end, text } of paragraphs) {
       this.newParagraph(start, null);
       const paragraph = this.paragraphs.at(-1);
-      const sentences = text.match(/[^.?!]+[.?!]+["')\]]*\s*|[^.?!]+$/g) || [text];
+      // Sentences, and text without punctuation (captions, say) in pieces of a
+      // few hundred characters, like Whisper's utterances.
+      const sentences = (text.match(/[^.?!]+[.?!]+["')\]]*\s*|[^.?!]+$/g) || [text]).flatMap((sentence) => splitLong(sentence, 320));
       let offset = 0;
       for (const sentence of sentences) {
         const clean = sentence.trim();
@@ -1413,6 +1415,7 @@ async function startMic() {
   }
   forgetUndo();
   mode = 'mic';
+  notesEngine.resume();
   transcriber.start();
   refreshControls();
   refreshMics();
@@ -1436,6 +1439,7 @@ async function startFile(name, data, muted = false) {
   forgetUndo();
   mode = 'file';
   fileName = name;
+  notesEngine.resume();
   transcriber.start();
   refreshControls();
 }
@@ -1495,6 +1499,20 @@ fileInput.addEventListener('change', async () => {
   if (isTextFile(file)) openTranscript(file.name, await file.text());
   else startFile(file.name, await file.arrayBuffer());
 });
+
+// Splits text longer than `max` at the last space before it.
+function splitLong(text, max) {
+  const pieces = [];
+  let rest = text;
+  while (rest.length > max) {
+    const cut = rest.lastIndexOf(' ', max);
+    const at = cut > max / 2 ? cut + 1 : max;
+    pieces.push(rest.slice(0, at));
+    rest = rest.slice(at);
+  }
+  if (rest) pieces.push(rest);
+  return pieces;
+}
 
 const isTextFile = (file) => /\.(txt|md)$/i.test(file.name) || file.type === 'text/plain';
 
@@ -1624,7 +1642,7 @@ clearBtn.addEventListener('click', (event) => {
     transcriber: transcriber.snapshot(),
     lastPass,
     notes: board.snapshot(),
-    notesDone: notesEngine.doneUntil,
+    notesDone: notesEngine.progress(),
   };
   player.reset();
   transcript.clear();
@@ -1646,13 +1664,14 @@ clearBtn.addEventListener('click', (event) => {
       transcript.restore(saved.transcript);
       board.restore(saved.notes);
       notesEngine.reset();
-      notesEngine.skipTo(saved.notesDone);
+      notesEngine.restoreProgress(saved.notesDone);
       lastPass = saved.lastPass;
       renderStats();
       renderPlayer();
       renderToolbar();
       announce('Transcript, recording and notes restored');
-      notesEngine.poke();
+      // Input has stopped (Clear needs that), so the rest of it gets notes, however short.
+      notesEngine.finish();
       return true;
     },
     onClose: () => {
@@ -3010,7 +3029,8 @@ function notesItems() {
     for (const part of paragraph.parts) {
       if (!part.el.isConnected) continue;
       const text = part.el.textContent.replace(/\s+/g, ' ').trim();
-      if (text) items.push({ start: part.start, end: part.end, text, speaker });
+      // `ref` tells the engine which utterance this is, whatever its time.
+      if (text) items.push({ start: part.start, end: part.end, text, speaker, ref: part });
     }
   }
   return items;
@@ -3129,6 +3149,7 @@ $('notes-empty-btn').addEventListener('click', () => {
   else openSettings('ai-group');
 });
 $('notes-retry').addEventListener('click', () => notesEngine.retry());
+$('add-note-btn').addEventListener('click', () => board.addOwnNote());
 
 // "Follow the notes": the page stopped following the pen because the student scrolled away.
 function renderFollow() {
@@ -3144,7 +3165,12 @@ let sourceMarked = [];
 const paragraphEnd = (paragraph) => paragraph.parts.at(-1)?.end ?? paragraph.start;
 function sourceParagraphs(note) {
   if (!note?.source) return [];
-  const { start, end } = note.source;
+  const { start, end, parts } = note.source;
+  // Exactly the utterances it was written from, when they're known.
+  if (parts?.length) {
+    const wanted = new Set(parts);
+    return transcript.paragraphs.filter((p) => p.text && p.parts.some((part) => wanted.has(part) && part.el.isConnected));
+  }
   return transcript.paragraphs.filter((p) => p.text && p.start < end - 0.01 && paragraphEnd(p) > start + 0.01);
 }
 

@@ -337,3 +337,55 @@ test('hand-drawn strokes look the same every time for the same note', () => {
   assert.deepEqual([mid.x, mid.y], [10, 0]);
   assert.deepEqual(core.wrapText('one two three four', 30, (t) => t.length * 4), ['one two', 'three', 'four']);
 });
+
+test('remembers what has notes by utterance, not by time', async () => {
+  const { engine, items, requests } = engineWith({ answers: ['', ''] });
+  engine.setEnabled(true);
+  // A transcript opened from a file, up to 40 minutes in.
+  for (let i = 0; i < 6; i++) items.push({ ...sentence(i), start: 2000 + i * 5, end: 2004 + i * 5, ref: { id: `file-${i}` } });
+  engine.poke(0);
+  requests[0].finish();
+  await settle();
+  // Then a recording, whose times start again at 0.
+  for (let i = 0; i < 6; i++) items.push({ ...sentence(i), ref: { id: `live-${i}` } });
+  engine.poke(0);
+  assert.equal(requests.length, 2, 'the new recording got no notes');
+  assert.match(requests[1].prompt.split('New transcript')[1], /\[00:00\] This is sentence number 0/);
+  // Progress survives an undone Clear.
+  const saved = engine.progress();
+  engine.reset();
+  engine.restoreProgress(saved);
+  assert.equal(engine.pending().length, 6, 'only the recording is still waiting');
+});
+
+test('a request that fails half-way draws nothing cut off', async () => {
+  const items = [];
+  const blocks = [];
+  const engine = new core.NotesEngine({
+    request: async ({ onText }) => {
+      onText('<note type="tip" title="Done">Whole</note><note type="summary" title="Cut');
+      throw new Error('connection dropped');
+    },
+    getItems: () => items,
+    getOutline: () => [],
+    onBlock: (block) => blocks.push(block),
+    timers: fakeTimers(),
+  });
+  engine.setEnabled(true);
+  for (let i = 0; i < 6; i++) items.push(sentence(i));
+  engine.poke(0);
+  await settle();
+  assert.deepEqual(blocks.map((b) => b.markup), ['<note type="tip" title="Done">Whole</note>']);
+  assert.equal(engine.state, 'error');
+  assert.equal(engine.pending().length, 6, 'the stretch is asked for again');
+});
+
+test('recording again after Stop waits for sentences again', () => {
+  const { engine, items, requests } = engineWith({ answers: [''] });
+  engine.setEnabled(true);
+  engine.finish();
+  engine.resume();
+  items.push(sentence(0));
+  engine.poke(0);
+  assert.equal(requests.length, 0, 'sent a single sentence as if the lecture had ended');
+});

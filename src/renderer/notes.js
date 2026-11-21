@@ -34,6 +34,7 @@
   const PRINT = '"TNT Print", "Segoe Print", "Bradley Hand", cursive';
   const LABEL_FONT = `20px ${PRINT}`;
   const EDGE_FONT = `17px ${PRINT}`;
+  const CHART_LABEL_FONT = `15px ${PRINT}`; // .chart-label in notes.css
   const LABEL_LINE = 24;
   const LABEL_MAX = 160;
 
@@ -793,13 +794,15 @@
     if (!points.length) return { el: box, width: 0, height: 0 };
     if (kind === 'pie') return drawPie(points, box, d);
     const W = clamp(points.length * 74 + 90, 320, WIDE_W);
-    const H = 250;
     const left = 52;
-    const bottom = 46;
     const top = 18;
     const right = 16;
     const plotW = W - left - right;
-    const plotH = H - top - bottom;
+    const plotH = 186;
+    // Room under the bars for the labels, however many lines they wrap to.
+    const labelLines = Math.min(4, Math.max(1, ...points.map((p) => Math.ceil(measureText(p.label, CHART_LABEL_FONT) / Math.max(24, plotW / points.length - 6)))));
+    const bottom = 12 + labelLines * 17 + (xTitle ? 24 : 4);
+    const H = top + plotH + bottom;
     const maxV = niceMax(Math.max(...points.map((p) => p.value), 0));
     const minV = Math.min(0, ...points.map((p) => p.value));
     const yOf = (v) => top + plotH - ((v - minV) / (maxV - minV || 1)) * plotH;
@@ -881,7 +884,8 @@
     const r = d.rand;
     const total = points.reduce((sum, p) => sum + Math.max(0, p.value), 0) || 1;
     const W = 440;
-    const H = 260;
+    // Tall enough for every line of the legend.
+    const H = Math.max(260, 30 + points.length * 28);
     const cx = 130;
     const cy = 130;
     const R = 100;
@@ -1378,7 +1382,7 @@
       }
       const section = { id: `s${this.sections.length + 1}`, title: oneLine(title) || 'Notes', start: source?.start ?? 0, el: null, y: 0 };
       this.sections.push(section);
-      section.y = this.contentBottom() + (this.notes.length ? SECTION_GAP : 0);
+      section.y = this.contentBottom({ auto: true }) + (this.notes.length ? SECTION_GAP : 0);
       if (section.y < TOP) section.y = TOP;
       this.renderSection(section, animate);
       this.changed();
@@ -1430,7 +1434,7 @@
         moved: false,
         version: 0,
         el: null,
-        order: this.count,
+        order: after ? this.orderAfter(after) : this.count,
       };
       const index = after ? this.notes.indexOf(after) + 1 : this.notes.length;
       this.notes.splice(index, 0, note);
@@ -1441,11 +1445,24 @@
       return note;
     }
 
+    // Layout order for a note that goes right after `note` (a note the AI split):
+    // between it and whatever came next, so it stays in its section.
+    orderAfter(note) {
+      const next = Math.min(Infinity, ...this.notes.map((n) => n.order).filter((o) => o > note.order));
+      return Number.isFinite(next) ? (note.order + next) / 2 : note.order + 1;
+    }
+
     // An <add> block: more bullets, steps, formulas or a paragraph for an earlier
     // note. Without that note, it becomes a note of its own.
     continueNote(block, source) {
       const target = this.notes.find((n) => n.id === block.to);
       const inner = block.markup.replace(/^<add\b[^>]*>/i, '').replace(/<\/add\s*>$/i, '');
+      // The student is editing it, or the AI is redoing it: the addition waits,
+      // so it neither wipes their typing nor gets overwritten.
+      if (target && (this.editing === target || this.asking?.note === target || this.dragging === target)) {
+        (target.pendingAdds ??= []).push({ block, source });
+        return;
+      }
       if (!target) {
         this.newNote(`<note type="summary" title="">${/<li\b/i.test(inner) ? `<ul>${inner}</ul>` : inner}</note>`, source);
         return;
@@ -1466,22 +1483,36 @@
       } else {
         t.content.append(...e.content.childNodes);
       }
-      const before = this.state(target);
       target.data = { ...target.data, html: wrapHtml(t.content) };
       if (source && target.source) target.source = { start: Math.min(target.source.start, source.start), end: Math.max(target.source.end, source.end), text: `${target.source.text} ${source.text}` };
       // Redraw it with the old parts already written; only the new ones are drawn.
       const oldCount = target.el.querySelectorAll('.w').length;
       this.render(target, { animate: true, skipWritten: oldCount });
-      this.pushUndo('Added to note', target, before);
+      // The AI's own additions aren't steps of the student's to undo, and they
+      // don't throw away what Redo had.
       this.changed();
+    }
+
+    // Additions that waited while a note was edited or redone.
+    flushAdds(note) {
+      const waiting = note.pendingAdds;
+      delete note.pendingAdds;
+      if (!waiting) return;
+      for (const { block, source } of waiting) this.continueNote(block, source);
     }
 
     // Draws (or redraws) a note. `place` finds it a spot; otherwise it stays put.
     render(note, { animate = false, place = false, skipWritten = 0, after = null } = {}) {
       if (note.el && this.pen.pending(note.el)) this.pen.finishAll();
+      const was = note.el ? { x: note.x, y: note.y, w: note.w, h: note.h } : null;
       note.version++;
       const { el, d, width } = drawNote(note);
       note.w = width;
+      if (!place) {
+        // Wider than before (a diagram now, say): pulled back onto the page.
+        const lo = note.moved ? 0 : MARGIN;
+        note.x = clamp(note.x, lo, Math.max(lo, (note.moved ? PAGE_W : PAGE_W - MARGIN) - width));
+      }
       el.style.width = `${width}px`;
       el.style.left = `${note.x}px`;
       el.style.top = `${note.y}px`;
@@ -1503,7 +1534,8 @@
         el.classList.remove('placing');
       }
       el.style.visibility = '';
-      this.settle();
+      el.tabIndex = note === this.tabStop() ? 0 : -1;
+      this.settle(was && { note, was });
       this.resizePage();
       if (animate) {
         // Only the parts that weren't there before.
@@ -1562,18 +1594,37 @@
     }
 
     // After a note grew: push down whatever it now overlaps (notes placed after
-    // it, and later sections), so nothing sits on top of anything else.
-    settle() {
+    // it, and later sections), so nothing sits on top of anything else. `grown`
+    // is { note, was }: that note and where it was before. A note the student
+    // moved that it now runs into moves down out of the way; overlaps the
+    // student made on purpose are left alone.
+    settle(grown = null) {
+      const overlap = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+      const moved = this.notes.filter((n) => n.moved && n.el);
+      if (grown?.note.el) {
+        for (const m of moved) {
+          if (m === grown.note || !overlap(m, grown.note) || overlap(m, grown.was)) continue;
+          m.y = grown.note.y + grown.note.h + NOTE_GAP;
+          this.glide(m.el);
+          m.el.style.top = `${m.y}px`;
+        }
+      }
       const items = [];
       for (const section of this.sections) items.push({ kind: 'section', ref: section, order: sectionOrder(this, section) });
       for (const note of this.notes) if (note.el) items.push({ kind: 'note', ref: note, order: note.order });
       items.sort((a, b) => a.order - b.order);
+      // What already overlapped a moved note before this was on purpose. (The
+      // note that grew counts where it was before it grew.)
+      const before = (m) => (grown && m === grown.note ? grown.was : m);
+      const meant = new Set();
+      for (const item of items) for (const m of moved) if (item.ref !== m && overlap(rectOf(item), before(m))) meant.add(`${item.ref.id}|${m.id}`);
       const placed = [];
       for (const item of items) {
         const r = rectOf(item);
         if (!(item.kind === 'note' && item.ref.moved)) {
+          const blockers = [...placed, ...moved.filter((m) => !meant.has(`${item.ref.id}|${m.id}`))];
           for (let guard = 0; guard < 100; guard++) {
-            const hit = placed.find((p) => p.x < r.x + r.w && p.x + p.w > r.x && p.y < r.y + r.h && p.y + p.h > r.y);
+            const hit = blockers.find((p) => p.x < r.x + r.w && p.x + p.w > r.x && p.y < r.y + r.h && p.y + p.h > r.y);
             if (!hit) break;
             r.y = hit.y + hit.h + (item.kind === 'section' ? SECTION_GAP : NOTE_GAP);
           }
@@ -1638,9 +1689,10 @@
       el.glideTimer = setTimeout(() => el.classList.remove('gliding'), 340);
     }
 
-    contentBottom() {
+    // The bottom of everything on the page; `auto`: of what the app placed only.
+    contentBottom({ auto = false } = {}) {
       let bottom = 0;
-      for (const n of this.notes) if (n.el) bottom = Math.max(bottom, n.y + n.h);
+      for (const n of this.notes) if (n.el && !(auto && n.moved)) bottom = Math.max(bottom, n.y + n.h);
       for (const s of this.sections) if (s.el) bottom = Math.max(bottom, s.y + (s.h || 56));
       return bottom;
     }
@@ -1813,6 +1865,25 @@
       const el = note.el;
       el.addEventListener('mouseenter', () => this.onHoverSource?.(note));
       el.addEventListener('mouseleave', () => this.onHoverSource?.(null));
+      // Reached with Tab: select it, so its toolbar is next in the tab order.
+      el.addEventListener('focus', () => {
+        if (el.matches(':focus-visible') && this.selected !== note && !this.dragging && !this.editing) this.select(note);
+      });
+    }
+
+    // Notes in reading order, for the keyboard.
+    readingOrder() {
+      return [...this.notes].filter((n) => n.el).sort((a, b) => a.order - b.order);
+    }
+
+    // The one note Tab reaches (the selected one, or else the first); arrows move from it.
+    tabStop() {
+      return this.selected && this.notes.includes(this.selected) ? this.selected : this.readingOrder()[0] || null;
+    }
+
+    updateTabStops() {
+      const stop = this.tabStop();
+      for (const note of this.notes) if (note.el) note.el.tabIndex = note === stop ? 0 : -1;
     }
 
     noteAt(target) {
@@ -1864,6 +1935,7 @@
         if (moved) {
           note.el.classList.remove('dragging');
           this.dragging = null;
+          this.flushAdds(note);
           const before = { ...this.state(note), x: start.nx, y: start.ny, moved: note.moved };
           note.moved = true;
           this.pushUndo('Moved note', note, before);
@@ -1876,6 +1948,28 @@
       window.addEventListener('pointermove', move);
       window.addEventListener('pointerup', up);
       window.addEventListener('pointercancel', up);
+    }
+
+    // Alt+arrow keys: moves the selected note a step. Steps in a row are one undo.
+    nudge(note, [dx, dy]) {
+      const last = this.undoStack.at(-1);
+      const joining = last?.note === note && last.nudge && Date.now() - last.nudge < 1500;
+      const before = joining ? last.before : { ...this.state(note) };
+      note.x = clamp(note.x + dx, 0, PAGE_W - Math.min(note.w, PAGE_W));
+      note.y = Math.max(0, note.y + dy);
+      note.moved = true;
+      note.el.style.left = `${note.x}px`;
+      note.el.style.top = `${note.y}px`;
+      if (joining) {
+        last.after = this.state(note);
+        last.nudge = Date.now();
+      } else {
+        this.pushUndo('Moved note', note, before);
+        this.undoStack.at(-1).nudge = Date.now();
+      }
+      this.resizePage();
+      this.positionUi();
+      note.el.scrollIntoView({ block: 'nearest' });
     }
 
     // Dragging near the top or bottom edge scrolls the page.
@@ -1892,17 +1986,26 @@
       const page = this.page.getBoundingClientRect();
       const x = clamp((e.clientX - page.left) / this.zoom - 20, 0, PAGE_W - COL_W);
       const y = Math.max(0, (e.clientY - page.top) / this.zoom - 20);
-      const section = [...this.sections].reverse().find((s) => s.y <= y) || this.currentSection(null);
+      this.addOwnNote({ x, y });
+    }
+
+    // A note of your own: at `at` ({ x, y }), or else where the next note would go.
+    addOwnNote(at = null) {
+      this.finishEdit();
+      const section = at ? [...this.sections].reverse().find((s) => s.y <= at.y) || this.currentSection(null) : this.currentSection(null);
       const note = this.newNote(`<note type="summary" title=""><p>${PLACEHOLDER}</p></note>`, null, { animate: false, section });
       if (!note) return;
       note.fresh = true; // dropped again if nothing gets written in it
-      note.x = x;
-      note.y = y;
-      note.moved = true;
-      note.el.style.left = `${x}px`;
-      note.el.style.top = `${y}px`;
+      if (at) {
+        note.x = at.x;
+        note.y = at.y;
+        note.moved = true;
+        note.el.style.left = `${at.x}px`;
+        note.el.style.top = `${at.y}px`;
+      }
       this.pushUndo('Added note', note, null);
       this.select(note);
+      note.el.scrollIntoView({ block: 'nearest', behavior: reducedMotion.matches ? 'auto' : 'smooth' });
       this.startEdit(note, { selectAll: true });
     }
 
@@ -1921,6 +2024,22 @@
         return;
       }
       if (!this.selected) return;
+      if (['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft'].includes(e.key) && e.altKey) {
+        e.preventDefault();
+        this.nudge(this.selected, { ArrowLeft: [-16, 0], ArrowRight: [16, 0], ArrowUp: [0, -16], ArrowDown: [0, 16] }[e.key]);
+        return;
+      }
+      if (['ArrowDown', 'ArrowRight', 'ArrowUp', 'ArrowLeft'].includes(e.key) && e.target === this.selected.el) {
+        e.preventDefault();
+        const order = this.readingOrder();
+        const i = order.indexOf(this.selected) + (e.key === 'ArrowDown' || e.key === 'ArrowRight' ? 1 : -1);
+        const next = order[Math.max(0, Math.min(order.length - 1, i))];
+        if (next && next !== this.selected) {
+          this.select(next);
+          next.el.scrollIntoView({ block: 'nearest', behavior: reducedMotion.matches ? 'auto' : 'smooth' });
+        }
+        return;
+      }
       if (e.key === 'Delete' || e.key === 'Backspace') {
         e.preventDefault();
         this.remove(this.selected);
@@ -1936,6 +2055,7 @@
       if (this.selected && this.selected !== note) this.selected.el?.classList.remove('selected');
       this.selected = note;
       this.hideAsk();
+      this.updateTabStops();
       if (!note) {
         this.ui.pop.hidden = true;
         if (focus) this.scroller.focus({ preventScroll: true });
@@ -1952,6 +2072,8 @@
       const u = this.ui;
       const note = this.selected;
       if (!note) return;
+      // While the AI redoes this note, its toolbar shows that (and Cancel).
+      if (this.asking?.note === note && mode !== 'busy') mode = 'busy';
       u.main.hidden = mode !== 'main' && mode !== 'ask';
       u.editRow.hidden = mode !== 'edit';
       u.askForm.hidden = mode !== 'ask';
@@ -2062,6 +2184,7 @@
 
     remove(note) {
       if (!note) return;
+      if (this.asking?.note === note) this.asking.abort.abort();
       if (this.editing === note) this.finishEdit({ save: false });
       const index = this.notes.indexOf(note);
       const before = this.state(note);
@@ -2073,6 +2196,7 @@
       note.el = null;
       setTimeout(() => el.remove(), reducedMotion.matches ? 0 : 220);
       this.compact();
+      this.updateTabStops();
       this.undoStack.push({ label: 'Deleted note', note, before, after: null, index });
       this.redoStack = [];
       this.changed();
@@ -2089,6 +2213,10 @@
 
     startEdit(note, { selectAll = false } = {}) {
       if (!note || this.editing === note) return;
+      if (this.asking?.note === note) {
+        this.toast?.('The AI is redrawing this note. Wait for it, or cancel.');
+        return;
+      }
       if (this.editing) this.finishEdit();
       this.pen.finishAll();
       this.select(note, { quiet: true });
@@ -2107,6 +2235,8 @@
       for (const mx of note.el.querySelectorAll('.mx')) mx.contentEditable = 'false';
       if (!title) note.el.querySelector('.note-inner').prepend(h('h3', 'note-title'));
       const titleEl = note.el.querySelector('.note-title');
+      // "Ex:" is drawn, not part of the title.
+      titleEl.querySelector('.note-tag')?.remove();
       titleEl.contentEditable = 'plaintext-only';
       titleEl.dataset.placeholder = 'Title';
       body.contentEditable = type === 'code' ? 'plaintext-only' : 'true';
@@ -2159,6 +2289,7 @@
       note.el.classList.remove('editing');
       const before = note.editBefore;
       delete note.editBefore;
+      const wasFresh = Boolean(note.fresh);
       if (note.editEls && save) {
         const { title, body } = note.editEls;
         const data = { ...note.data, title: clip(oneLine(title.textContent), 90) };
@@ -2186,22 +2317,32 @@
       }
       delete note.fresh;
       if (!hasContent(note.data)) {
+        delete note.pendingAdds;
         // Everything was deleted: the note goes (undo brings it back).
         const index = this.notes.indexOf(note);
         this.detach(note);
-        if (before) this.undoStack.push({ label: 'Deleted note', note, before, after: null, index });
+        if (before) {
+          this.undoStack.push({ label: 'Deleted note', note, before, after: null, index });
+          this.redoStack = [];
+        }
+        this.compact();
         this.changed();
         return;
       }
       this.render(note);
       this.settle();
       this.compact();
-      if (changed) {
+      const added = this.undoStack.at(-1);
+      if (wasFresh && added?.note === note && added.before === null) {
+        // A note of your own: adding it and writing in it is one step to undo.
+        added.after = this.state(note);
+      } else if (changed) {
         this.undoStack.push({ label: 'Edited note', note, before, after: this.state(note) });
         this.redoStack = [];
       }
       this.changed();
       this.select(note);
+      this.flushAdds(note);
     }
 
     // A small form for notes that aren't plain text: a diagram's boxes and arrows,
@@ -2449,6 +2590,14 @@
         title.removeEventListener('blur', onBlur);
         title.contentEditable = 'false';
         const next = clip(oneLine(title.textContent), 80);
+        if (save && !next && !this.notes.some((n) => n.section === section)) {
+          // A heading with nothing under it, cleared: it goes.
+          this.sections.splice(this.sections.indexOf(section), 1);
+          section.el.remove();
+          this.compact();
+          this.changed();
+          return;
+        }
         if (save && next && next !== section.title) {
           section.title = next;
           section.renamed = true;
@@ -2475,7 +2624,12 @@
 
     async ask(instruction) {
       const note = this.selected;
-      if (!note || !this.requestEdit || this.asking) return;
+      if (!note || !this.requestEdit) return;
+      if (this.asking) {
+        this.toast?.(this.asking.note === note ? 'Still redrawing this note…' : 'Still redrawing another note. Try again when it’s done.');
+        return;
+      }
+      if (this.editing === note) this.finishEdit();
       this.pen.finishAll();
       const abort = new AbortController();
       this.asking = { note, abort };
@@ -2490,6 +2644,8 @@
         blocks.push(...stream.end());
         const notes = blocks.filter((b) => b.kind === 'note');
         if (abort.signal.aborted) throw new Error('Stopped.');
+        // Deleted, or the page cleared, meanwhile: there's nothing to put it on.
+        if (!this.notes.includes(note) || !note.el) return;
         if (!notes.length) throw new Error('The AI didn’t send a new version.');
         const first = parseNote(notes[0].markup);
         if (!hasContent(first)) throw new Error('The AI’s new version was empty.');
@@ -2508,14 +2664,15 @@
           }
         }
         this.changed();
-        this.select(note);
         this.announce?.('Note redrawn');
       } catch (err) {
         note.el?.classList.remove('redrawing');
-        if (!abort.signal.aborted) this.toast?.(`Couldn’t redo the note: ${cleanError(err)}`);
-        if (this.selected === note) this.showPop('main');
+        if (!abort.signal.aborted && this.notes.includes(note)) this.toast?.(`Couldn’t redo the note: ${cleanError(err)}`);
       } finally {
         this.asking = null;
+        // Its toolbar comes back, if it's still the one selected.
+        if (this.selected === note && note.el) this.showPop('main');
+        if (this.notes.includes(note)) this.flushAdds(note);
       }
     }
 
@@ -2569,7 +2726,9 @@
         el.removeAttribute('contenteditable');
         el.removeAttribute('tabindex');
       }
-      for (const el of page.querySelectorAll('.selected, .drawing, .editing')) el.classList.remove('selected', 'drawing', 'editing');
+      for (const el of page.querySelectorAll('.selected, .drawing, .editing, .redrawing, .erasing, .gliding, .placing, .dragging')) {
+        el.classList.remove('selected', 'drawing', 'editing', 'redrawing', 'erasing', 'gliding', 'placing', 'dragging');
+      }
       page.style.zoom = '';
       const faces = Object.entries(fonts || {})
         .map(([file, data]) => {

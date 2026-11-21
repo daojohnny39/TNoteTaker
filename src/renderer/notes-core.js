@@ -107,11 +107,15 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
   }
 
   // One line per stretch of speech: "[06:14] text", with other voices named.
+  // A stretch is never this long from Whisper; the cap keeps a pasted wall of
+  // text from making a prompt the app would refuse.
   function describeItems(items) {
     return items
-      .map((item) => `[${formatTime(item.start)}] ${item.speaker ? `${item.speaker}: ` : ''}${oneLine(item.text)}`)
+      .map((item) => `[${formatTime(item.start)}] ${item.speaker ? `${item.speaker}: ` : ''}${clip(oneLine(item.text), 3000)}`)
       .join('\n');
   }
+
+  const keyOf = (item) => item.ref ?? item;
 
   function buildUpdatePrompt({ outline, before = '', items, final = false }) {
     const parts = [`Notes so far (newest last):\n${describeOutline(outline)}`];
@@ -247,10 +251,13 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
   // NotesEngine: decides when to ask for notes, and asks one request at a time.
   //
   // It reads the transcript through getItems(), which returns every stretch of
-  // speech that's kept, oldest first: [{ start, end, text, speaker }]. Everything
-  // up to `doneUntil` (seconds) already has notes. A request goes out once the
-  // new text holds a few sentences, or a long one, or after a quiet spell, or when
-  // the recording stops. While one is out, new text waits and goes in the next.
+  // speech that's kept, oldest first: [{ start, end, text, speaker, ref }]. `ref`
+  // is an object that stays the same for the same stretch (the transcript's
+  // utterance); the engine remembers which ones already have notes by it, not by
+  // time, since a transcript opened from a file and a recording made after it
+  // share times. A request goes out once the new text holds a few sentences, or a
+  // long one, or after a quiet spell, or when the recording stops. While one is
+  // out, new text waits and goes in the next.
 
   const MIN_SENTENCES = 5;
   const MIN_CHARS = 300;
@@ -278,7 +285,7 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
       this.abort = null;
       this.timers.clearTimeout?.(this.timer);
       this.timer = null;
-      this.doneUntil = -Infinity;
+      this.done = new WeakSet(); // refs of the stretches that have notes
       this.busy = false;
       this.failures = 0;
       this.retryAt = 0;
@@ -311,14 +318,22 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
       }
     }
 
-    // Everything said from `time` on gets notes (used when the transcript is
-    // replaced, so notes don't start over).
+    // Which stretches have notes, to put back after an undone Clear.
+    progress() {
+      return this.done;
+    }
+
+    restoreProgress(done) {
+      this.done = done;
+    }
+
+    // Everything said up to `time` counts as having notes.
     skipTo(time) {
-      this.doneUntil = time;
+      for (const item of this.getItems()) if (item.end <= time + 1e-6) this.done.add(keyOf(item));
     }
 
     pending() {
-      return this.getItems().filter((item) => item.end > this.doneUntil + 1e-6 && oneLine(item.text));
+      return this.getItems().filter((item) => !this.done.has(keyOf(item)) && oneLine(item.text));
     }
 
     // New transcript arrived, or something changed: maybe send a request.
@@ -368,6 +383,11 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
       this.poke();
     }
 
+    // Input started again: back to waiting for a few sentences at a time.
+    resume() {
+      this.finishing = false;
+    }
+
     async send(all) {
       // Whole stretches, up to MAX_CHARS, but always at least one.
       const items = [];
@@ -379,13 +399,18 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
       }
       const last = items.at(-1);
       const final = this.finishing && items.length === all.length;
-      const before = this.getItems()
-        .filter((item) => item.end <= this.doneUntil + 1e-6)
+      // The text just before, for context: what already has notes, up to where the new text starts.
+      const everything = this.getItems();
+      const firstNew = everything.findIndex((item) => keyOf(item) === keyOf(items[0]));
+      const before = everything
+        .slice(0, firstNew === -1 ? 0 : firstNew)
+        .filter((item) => this.done.has(keyOf(item)))
         .map((item) => item.text)
         .join(' ')
         .slice(-BEFORE_CHARS);
       const prompt = buildUpdatePrompt({ outline: this.getOutline(), before, items, final });
-      const source = { start: items[0].start, end: last.end, text: items.map((item) => item.text).join(' ') };
+      // `parts` says exactly which stretches the notes came from.
+      const source = { start: items[0].start, end: last.end, text: items.map((item) => item.text).join(' '), parts: items.map(keyOf) };
       const generation = this.generation;
       const abort = new AbortController();
       this.abort = abort;
@@ -400,16 +425,16 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
         await this.request({ prompt, signal: abort.signal, onText: (text) => emit(stream.push(text)) });
         emit(stream.end());
         if (generation !== this.generation) return;
-        this.doneUntil = last.end;
+        for (const item of items) this.done.add(keyOf(item));
         this.failures = 0;
         this.retryAt = 0;
         if (final) this.finishing = false;
         this.setState('idle');
       } catch (err) {
         if (generation !== this.generation || abort.signal.aborted) return;
-        // Blocks that did arrive stay on the page; the stretch is asked for again,
-        // and the outline tells the model what's already there.
-        emit(stream.end());
+        // Blocks that were finished stay on the page; a note cut off half-way
+        // isn't drawn. The stretch is asked for again, and the outline tells the
+        // model what's already there.
         this.failures++;
         this.retryAt = Date.now() + RETRY_MS[Math.min(this.failures - 1, RETRY_MS.length - 1)];
         this.setState('error', err?.message || String(err));
