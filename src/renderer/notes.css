@@ -74,6 +74,11 @@
   isolation: isolate;
 }
 
+.page,
+.page *,
+.page *::before,
+.page *::after { box-sizing: border-box; } /* also in a saved page, which has no styles.css */
+
 .page {
   position: relative;
   width: 960px; /* PAGE_W in notes.js; scaled to the pane with zoom, and centered */
@@ -250,6 +255,7 @@
 @media (hover: hover) {
   .note:hover .note-tools { opacity: 1; pointer-events: auto; }
 }
+.note:focus-within .note-tools { opacity: 1; pointer-events: auto; }
 .note.editing .note-tools,
 .note.dragging .note-tools,
 .note.redrawing .note-tools,
@@ -276,7 +282,9 @@
    Formulas (notes.js lays out a small part of LaTeX in the notes font) */
 
 .mx { font-family: var(--note-font); white-space: nowrap; }
-.mx-display { display: block; width: fit-content; max-width: 100%; margin: 6px 0 10px; overflow-x: auto; font-size: 25px; line-height: 1.35; }
+/* Scrolls sideways when too wide; never up and down (the notes fonts' tall
+   letters reach past the line). */
+.mx-display { display: block; width: fit-content; max-width: 100%; margin: 6px 0 10px; padding: 2px 0; overflow: auto hidden; font-size: 25px; line-height: 1.35; }
 .mx-row { display: inline; }
 .mx-num { font-variant-numeric: lining-nums; }
 .mx-op { margin: 0 0.16em; }

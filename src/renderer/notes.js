@@ -1019,7 +1019,6 @@
     // A note of your own, still a plain one, is just a note.
     const kind = h('span', 'note-kind', data.type === 'summary' && !note.source ? 'Note' : KIND_LABELS[data.type] || 'Note');
     kind.dataset.deco = '';
-    kind.setAttribute('aria-hidden', 'true');
     inner.append(kind);
     const title = h('h3', 'note-title');
     if (data.title) {
@@ -1324,12 +1323,14 @@
       return this.notes.length > 0;
     }
 
-    // The notes font (and its bold) before anything is measured or drawn.
+    // The notes font (and its bold) before anything is measured or drawn, with
+    // its accented and Greek letters (separate files).
     loadFonts() {
       const family = noteFamily();
+      const sample = 'Aaé\u0151\u03b1\u03a3';
       return Promise.all([
-        document.fonts.load(`400 ${LABEL_SIZE}px ${family}`),
-        document.fonts.load(`600 ${LABEL_SIZE}px ${family}`),
+        document.fonts.load(`400 ${LABEL_SIZE}px ${family}`, sample),
+        document.fonts.load(`600 ${LABEL_SIZE}px ${family}`, sample),
         document.fonts.load('16px "TNT Mono"'),
       ]).catch(() => {});
     }

@@ -3278,10 +3278,13 @@ $('copy-notes-btn').addEventListener('click', async () => {
   copyNotesTimer = setTimeout(() => button.classList.remove('done'), 1500);
 });
 
-// The @font-face rules a saved page needs (the notes font and the code font),
-// with each font file in them, so it looks the same on any computer.
+// The @font-face rules a saved page needs, with each font file in them, so it
+// looks the same on any computer: the notes font, Inter for the labels over
+// the notes (its basic letters will do), and the code font if there's code.
 async function savedFontFaces(noteFont) {
-  const families = new Set([{ shantell: 'TNT Shantell', inter: 'TNT Inter' }[noteFont] || 'TNT Playpen', 'TNT Mono']);
+  const families = new Set([{ shantell: 'TNT Shantell', inter: 'TNT Inter' }[noteFont] || 'TNT Playpen', 'TNT Inter']);
+  if (board.page.querySelector('code, .code-box')) families.add('TNT Mono');
+  const labelsOnly = noteFont !== 'inter';
   const faces = [];
   for (const sheet of document.styleSheets) {
     let rules = [];
@@ -3294,6 +3297,7 @@ async function savedFontFaces(noteFont) {
       if (!(rule instanceof CSSFontFaceRule)) continue;
       const family = rule.style.getPropertyValue('font-family').replace(/["']/g, '').trim();
       const file = /url\(["']?(?:[^"')]*\/)?([^"')/]+)["']?\)/.exec(rule.style.getPropertyValue('src'))?.[1];
+      if (family === 'TNT Inter' && labelsOnly && file !== 'Inter-latin.woff2') continue;
       if (families.has(family) && file && !faces.some((f) => f.file === file && f.family === family)) faces.push({ family, file, rule });
     }
   }

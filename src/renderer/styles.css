@@ -672,7 +672,7 @@ body:not([data-mode="idle"]) .empty { display: none; }
   right: 0;
   bottom: 0;
   left: 0;
-  z-index: 7;
+  z-index: 6;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -836,14 +836,20 @@ body:not([data-mode="idle"]) .record-icon { border-radius: 2px; background: var(
 :is(.dock-live, .dock-file, .dock-play, .dock-status):not([hidden]) ~ .dock-divider { display: block; }
 .dock .icon-btn { width: 40px; height: 40px; border-radius: 999px; }
 
-/* Performance stats, just under the controls. */
+/* Performance stats, just under the controls, on their own pill so the text
+   scrolling under them doesn't show through. */
+.bottom:has(> .stats:not([hidden])) { padding-bottom: 10px; }
 .stats {
-  position: absolute;
-  bottom: 4px;
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 4px 16px;
+  gap: 2px 16px;
+  max-width: 100%;
+  margin-top: 6px;
+  padding: 3px 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
   color: var(--faint);
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
@@ -909,7 +915,7 @@ body:not([data-mode="idle"]) .record-icon { border-radius: 2px; background: var(
 .drop-overlay {
   position: fixed;
   inset: 0;
-  z-index: 5;
+  z-index: 7; /* over the recording controls */
   display: grid;
   padding: 14px;
   background: color-mix(in oklab, var(--bg) 82%, transparent);
