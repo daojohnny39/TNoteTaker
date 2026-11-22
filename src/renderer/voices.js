@@ -237,6 +237,9 @@
     }
 
     // How a turn should look: who said it, and whether it's kept.
+    //   label: 'Instructor' on the instructor's turns, 'Student 1', 'Student 2' and so
+    //     on for other voices; null for a voice that has no name tag yet
+    //     (nobody is the instructor yet) or no voice at all
     //   role: 'instructor', 'other' (another voice) or 'unknown' (no instructor yet)
     //   status: 'kept', 'ignored' or 'pending' (waiting to see if it's answered)
     //   auto: what the filter decided; overridden: the user's call differs from it
@@ -354,10 +357,6 @@
       return this.reigns.filter((r) => r.from <= index && index <= r.to).map((r) => this.resolve(r.speaker));
     }
 
-    label(id) {
-      return id === null ? null : `Voice ${id}`;
-    }
-
     // --- decisions ----------------------------------------------------------
 
     // Every turn's view. A turn's decision depends only on turns up to the one
@@ -366,6 +365,12 @@
     // the user.
     judgeAll() {
       const views = new Map();
+      // Voices other than the instructor are students, numbered in the order their
+      // name tags first show: voice -> number. A first instructor who speaks after a
+      // guest lecturer took over is numbered too, the same as a student who was
+      // briefly taken for the instructor; without knowing what's said, the two
+      // sound alike.
+      const students = new Map();
       const lecture = new Map(); // instructors' words so far -> how often
       const learn = (text) => {
         for (const word of terms(text)) lecture.set(word, (lecture.get(word) || 0) + 1);
@@ -386,10 +391,16 @@
           auto = this.judge(turn, text, this.turns[i + 1], this.instructorsAt(i + 1), lecture);
         }
         const overridden = turn.override !== null && turn.override !== auto.status;
+        // Name tags show on other voices' turns and on turns the user overrode.
+        const tagged = role === 'other' || (role === 'unknown' && overridden);
+        if (tagged && speaker !== null && !students.has(speaker)) students.set(speaker, students.size + 1);
+        let label = null;
+        if (role === 'instructor') label = 'Instructor';
+        else if (students.has(speaker)) label = `Student ${students.get(speaker)}`;
         views.set(turn.id, {
           id: turn.id,
           speaker,
-          label: role === 'instructor' ? 'Instructor' : this.label(speaker),
+          label,
           role,
           status: overridden ? turn.override : auto.status,
           reason: overridden ? 'yours' : auto.reason,
@@ -439,7 +450,15 @@
   // Cosine similarity of two voice prints.
   const similarity = (a, b) => dot(normalize(a), normalize(b));
 
-  const api = { VoiceFilter, similarity, terms, stem, isQuestion, answers, topicScore };
+  // Saved transcripts name other voices at the start of a paragraph: "Student 2:
+  // Why four?", or "Voice 2: …" in files saved before students were numbered.
+  // Returns { label, text }, with label '' when the paragraph has none.
+  function splitLabel(paragraph) {
+    const match = /^((?:Student|Voice) \d+):\s*/.exec(paragraph);
+    return match ? { label: match[1], text: paragraph.slice(match[0].length) } : { label: '', text: paragraph };
+  }
+
+  const api = { VoiceFilter, similarity, splitLabel, terms, stem, isQuestion, answers, topicScore };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.Voices = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

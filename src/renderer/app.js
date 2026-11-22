@@ -677,6 +677,9 @@ const VOICE_NOTES = {
   'ignored yours': 'Left out by you',
 };
 
+// Who said a turn, for screen readers: "the instructor", "Student 2".
+const speakerName = (view) => (view.role === 'instructor' ? 'the instructor' : view.label);
+
 const newVoiceFilter = () => new Voices.VoiceFilter({ enabled: prefs.filterVoices !== false });
 let voices = null; // created once preferences are known
 
@@ -832,13 +835,13 @@ const transcript = {
     const open = row.classList.contains('open');
     voice.show.textContent = open ? 'Hide' : 'Show';
     voice.show.setAttribute('aria-expanded', String(open));
-    voice.show.setAttribute('aria-label', `${open ? 'Hide' : 'Show'} what ${view.label} said`);
+    voice.show.setAttribute('aria-label', `${open ? 'Hide' : 'Show'} what ${speakerName(view)} said`);
     const keep = status === 'ignored';
     voice.action.textContent = keep ? 'Keep' : 'Leave out';
     voice.action.title = keep
       ? 'Put these words back in the transcript'
       : 'Leave these words out of the transcript, and out of copied and saved text';
-    voice.action.setAttribute('aria-label', `${keep ? 'Keep' : 'Leave out'} what ${view.label} said`);
+    voice.action.setAttribute('aria-label', `${keep ? 'Keep' : 'Leave out'} what ${speakerName(view)} said`);
   },
 
   // Redraws the paragraphs of turns whose speaker or status changed.
@@ -1017,7 +1020,7 @@ const transcript = {
     if (!view || (view.role !== 'other' && !view.overridden)) return;
     const status = view.status === 'ignored' ? 'kept' : 'ignored';
     this.renderTurns(voices.override(paragraph.turn.id, status));
-    announce(status === 'kept' ? `${view.label} kept` : `${view.label} left out`);
+    announce(`${status === 'kept' ? 'Kept' : 'Left out'} what ${speakerName(view)} said`);
   },
 
   toggleOpen(paragraph) {
@@ -1524,14 +1527,13 @@ function parseTranscript(text) {
   let guess = 0;
   for (const block of blocks) {
     const stamp = /^\[(?:(\d+):)?(\d{1,2}):(\d{2})\]\s*/.exec(block);
-    let body = stamp ? block.slice(stamp[0].length) : block;
+    const rest = stamp ? block.slice(stamp[0].length) : block;
     const start = stamp ? Number(stamp[1] || 0) * 3600 + Number(stamp[2]) * 60 + Number(stamp[3]) : guess;
-    // Other voices are named in saved transcripts ("Voice 2: …").
-    const voice = /^(Voice \d+):\s*/.exec(body);
-    if (voice) body = body.slice(voice[0].length);
-    body = body.replace(/\s+/g, ' ').trim();
+    // This app's own transcripts (the ones with times) name other voices.
+    const named = stamp ? Voices.splitLabel(rest) : { label: '', text: rest };
+    const body = named.text.replace(/\s+/g, ' ').trim();
     if (!body) continue;
-    paragraphs.push({ start, end: start, text: body, speaker: voice ? voice[1] : '' });
+    paragraphs.push({ start, end: start, text: body, speaker: named.label });
     guess = start + (body.split(' ').length / 150) * 60;
   }
   paragraphs.sort((a, b) => a.start - b.start);
@@ -3025,7 +3027,7 @@ function notesItems() {
   for (const paragraph of transcript.paragraphs) {
     if (!paragraph.text || transcript.isIgnored(paragraph)) continue;
     const view = transcript.viewOf(paragraph);
-    const speaker = view?.role === 'other' ? `${view.label} (not the instructor)` : '';
+    const speaker = view?.role === 'other' ? view.label : '';
     for (const part of paragraph.parts) {
       if (!part.el.isConnected) continue;
       const text = part.el.textContent.replace(/\s+/g, ' ').trim();

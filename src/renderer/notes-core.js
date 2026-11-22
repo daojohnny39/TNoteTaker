@@ -23,7 +23,7 @@
 
 Write the notes a strong student would keep: a handful of notes per topic, each one covering one idea well, organized by topic. Most updates either continue a note that's already on the page (with <add>) or write one new note. Many add nothing, and then you reply with nothing at all. Never write two notes about the same idea, such as a definition and a summary of one term.
 
-The transcript comes from speech recognition, so it mishears words. When a word makes no sense, think of the technical term that sounds like it (like "cash" for "cache", "sequel" for "SQL") and use that. The instructor often points at slides or the board ("this one", "over here"), which you can't see. Write down only what the words make clear. Never guess at what's on a slide; numbers the instructor reads out (such as "13 edges, 11 nodes") are fine to note as given.
+Lines that start with a name such as "Student 2:" are students, not the instructor. The transcript comes from speech recognition, so it mishears words. When a word makes no sense, think of the technical term that sounds like it (like "cash" for "cache", "sequel" for "SQL") and use that. The instructor often points at slides or the board ("this one", "over here"), which you can't see. Write down only what the words make clear. Never guess at what's on a slide; numbers the instructor reads out (such as "13 edges, 11 nodes") are fine to note as given.
 
 How to write
 - Plain, short English, written as facts. Never "the instructor says" or "the lecturer explains". Leave out jokes, logistics, asides and repetition.

@@ -6,7 +6,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { VoiceFilter, answers, isQuestion, similarity, terms, topicScore } = require('../src/renderer/voices.js');
+const { VoiceFilter, answers, isQuestion, similarity, splitLabel, terms, topicScore } = require('../src/renderer/voices.js');
 
 const DIM = 192;
 
@@ -91,6 +91,32 @@ test('side talk before the lecture is folded away once the instructor is known',
   assert.equal(filter.view(turns[0]).role, 'other');
   assert.equal(statusOf(filter, turns[0]), 'ignored');
   assert.equal(statusOf(filter, turns[1]), 'ignored');
+});
+
+test('other voices are students, numbered in the order their tags first show', () => {
+  const filter = new VoiceFilter();
+  play(filter, [
+    ['ann', 'Did you go to the game on Saturday?', 3],
+    ['bob', 'Yeah, we lost in overtime.', 3],
+  ]);
+  play(filter, LECTURE);
+  play(filter, [
+    ['cat', 'Sorry, does glycolysis need oxygen?', 3],
+    ['prof', 'No, glycolysis does not need oxygen.', 4],
+    ['ann', 'Is pyruvate made in the cytoplasm?', 3],
+  ]);
+  assert.equal(filter.instructor, 3); // the third voice heard
+  assert.deepEqual(
+    filter.turns.map((t) => filter.view(t).label),
+    ['Student 1', 'Student 2', 'Instructor', 'Student 3', 'Instructor', 'Student 1'],
+  );
+});
+
+test('saved transcripts name students, and older ones voices', () => {
+  assert.deepEqual(splitLabel('Student 2: Why four?'), { label: 'Student 2', text: 'Why four?' });
+  assert.deepEqual(splitLabel('Voice 4: Will this be on the exam?'), { label: 'Voice 4', text: 'Will this be on the exam?' });
+  assert.deepEqual(splitLabel('Instructor: Dr. Lee, office hours Tuesday.'), { label: '', text: 'Instructor: Dr. Lee, office hours Tuesday.' });
+  assert.deepEqual(splitLabel('So C is four.'), { label: '', text: 'So C is four.' });
 });
 
 test('a question about the material is kept right away', () => {
@@ -242,6 +268,65 @@ test('a voice that talks much more takes over as instructor, from then on only',
   ]);
   assert.equal(filter.view(later[0]).role, 'other');
   assert.equal(statusOf(filter, later[0]), 'ignored');
+  // Tagged as a student too: without knowing what's said, they sound like a
+  // student who talked first and was briefly taken for the instructor.
+  assert.equal(filter.view(later[0]).label, 'Student 1');
+});
+
+test('a student who talked first and was taken for the instructor is a student again', () => {
+  const filter = new VoiceFilter();
+  play(filter, [['ann', 'So this weekend we drove up to the lake, and the car broke down twice on the way there.', 24]]);
+  assert.equal(filter.instructor, 1);
+  play(filter, [...LECTURE, ...LECTURE]);
+  assert.equal(filter.instructor, 2);
+  const { turns } = play(filter, [['ann', 'Sorry, does glycolysis need oxygen?', 3]]);
+  assert.deepEqual([filter.view(turns[0]).role, filter.view(turns[0]).label], ['other', 'Student 1']);
+});
+
+test("turns with no tag don't use up student numbers", () => {
+  // Between the instructor's last turn and a guest's lecture, nobody is the
+  // instructor, so turns there have no tag, unless the user overrode one.
+  const takeover = (overrideBob) => {
+    const filter = new VoiceFilter();
+    play(filter, LECTURE);
+    const { turns: bob } = play(filter, [['bob', 'Does glycolysis need oxygen?', 3]]);
+    if (overrideBob) filter.override(bob[0].id, 'ignored');
+    const { turns: ann } = play(filter, [['ann', 'Did you see the game on Saturday?', 3]]);
+    play(filter, Array.from({ length: 5 }, () => ['guest', 'Chloroplasts turn sunlight into sugar.', 9]));
+    const { turns: later } = play(filter, [['ann', 'Is that the reverse of cellular respiration?', 3]]);
+    assert.deepEqual([filter.view(bob[0]).role, filter.view(ann[0]).role], ['unknown', 'unknown']);
+    return [bob[0], ann[0], later[0]].map((t) => filter.view(t).label);
+  };
+  assert.deepEqual(takeover(false), [null, null, 'Student 1']);
+  assert.deepEqual(takeover(true), ['Student 1', null, 'Student 2']);
+});
+
+test('a voice that takes over stops being a student, and the numbers close up', () => {
+  const filter = new VoiceFilter();
+  play(filter, LECTURE);
+  const { turns: hello } = play(filter, [['guest', 'Hello everyone, I am visiting today to talk about photosynthesis in plants.', 9]]);
+  const { turns: ann } = play(filter, [['ann', 'Is photosynthesis the reverse of cellular respiration?', 3]]);
+  assert.deepEqual([filter.view(hello[0]).label, filter.view(ann[0]).label], ['Student 1', 'Student 2']);
+  play(filter, Array.from({ length: 8 }, () => ['guest', 'Chloroplasts turn sunlight into sugar.', 6]));
+  assert.equal(filter.instructor, filter.resolve(filter.turns.at(-1).speaker));
+  assert.deepEqual([filter.view(hello[0]).label, filter.view(ann[0]).label], ['Instructor', 'Student 1']);
+});
+
+test('when two students turn out to be one voice, the numbers close up', () => {
+  const filter = new VoiceFilter();
+  play(filter, LECTURE);
+  const { turns: first } = play(filter, [['ann', 'Does glycolysis need oxygen?', 3]]);
+  const ann = voiceBase.get('ann');
+  const other = print('drift3', 0);
+  const half = unit(Array.from(ann, (x, i) => x + other[i] * 1.5)); // too unlike Ann to be her, at first
+  const { turn: second } = filter.add({ text: 'Is pyruvate made in the cytoplasm?', start: 40, end: 43, embedding: half, seconds: 3 });
+  const { turns: bob } = play(filter, [['bob', 'What does the Krebs cycle make?', 3]], { clock: 44 });
+  const labels = () => [first[0], second, bob[0]].map((t) => filter.view(t).label);
+  assert.deepEqual(labels(), ['Student 1', 'Student 2', 'Student 3']);
+  const between = unit(Array.from(ann, (x, i) => x + half[i] * 1.2));
+  filter.add({ text: 'And what about the electron transport chain?', start: 52, end: 58, embedding: between, seconds: 6 });
+  assert.equal(filter.resolve(first[0].speaker), filter.resolve(second.speaker));
+  assert.deepEqual(labels(), ['Student 1', 'Student 1', 'Student 2']);
 });
 
 test('when the voice model stops before an instructor is known, later words are all kept', () => {
@@ -258,6 +343,7 @@ test('when the voice model stops before an instructor is known, later words are 
   );
   filter.finish();
   assert.ok(later.every((t) => statusOf(filter, t) === 'kept' && filter.view(t).role === 'unknown'));
+  assert.ok(later.every((t) => filter.view(t).label === null)); // no voice, no name
   assert.equal(statusOf(filter, filter.turns[1]), 'ignored'); // the chatter before it still goes
 });
 
@@ -308,6 +394,7 @@ test("the user's call survives the voice becoming the instructor, and can be und
   play(filter, Array.from({ length: 8 }, () => ['ann', 'Let me explain chloroplasts and sunlight.', 6]));
   filter.override(turns[0].id, 'ignored');
   assert.equal(filter.view(turns[0]).role, 'other'); // she took over after this
+  assert.equal(filter.view(turns[0]).label, 'Student 1'); // and was a student when she said it
   const { turns: hers } = play(filter, [['ann', 'One more thing about sunlight.', 4]]);
   filter.override(hers[0].id, 'ignored');
   assert.deepEqual([filter.view(hers[0]).role, statusOf(filter, hers[0]), filter.view(hers[0]).overridden], ['instructor', 'ignored', true]);

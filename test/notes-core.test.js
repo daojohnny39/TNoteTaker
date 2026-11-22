@@ -59,12 +59,12 @@ test('tells the model what is on the page and what is new', () => {
   const prompt = core.buildUpdatePrompt({
     outline,
     before: 'what came before',
-    items: [{ start: 374, end: 380, text: 'So C is four.', speaker: '' }, { start: 381, end: 383, text: 'Why four?', speaker: 'Voice 2' }],
+    items: [{ start: 374, end: 380, text: 'So C is four.', speaker: '' }, { start: 381, end: 383, text: 'Why four?', speaker: 'Student 1' }],
     final: true,
   });
   assert.match(prompt, /§ Cyclomatic complexity {3}← current section/);
   assert.match(prompt, /\[n2\] equation "C": C = E - N \+ 2/);
-  assert.match(prompt, /\[06:14\] So C is four\.\n\[06:21\] Voice 2: Why four\?/);
+  assert.match(prompt, /\[06:14\] So C is four\.\n\[06:21\] Student 1: Why four\?/);
   assert.match(prompt, /already covered by the notes/);
   assert.match(prompt, /recording stopped/);
   assert.equal(core.describeOutline([]), '(nothing yet)');
