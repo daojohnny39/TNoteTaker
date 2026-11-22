@@ -20,24 +20,44 @@
 
   // The page is laid out at this width and scaled to fit the pane, so a note stays
   // where it was put whatever the window size.
+  // It's never drawn larger than MAX_ZOOM; a wider pane centers it.
   const PAGE_W = 960;
-  const MARGIN = 44;
-  const COL_GAP = 36;
+  const MAX_ZOOM = 1;
+  const MARGIN = 36;
+  const COL_GAP = 40;
   const COL_W = (PAGE_W - MARGIN * 2 - COL_GAP) / 2;
   const WIDE_W = PAGE_W - MARGIN * 2;
   const MIN_W = 220; // narrowest a note can be made
-  const NOTE_GAP = 30;
-  const SECTION_GAP = 44;
-  const TOP = 36;
+  const NOTE_PAD = 24; // a note's padding left and right (.note in notes.css)
+  const NOTE_GAP = 24;
+  const SECTION_GAP = 48;
+  const TOP = 28;
   const PAGE_PAD = 260; // room under the last note, to scroll and drag into
 
-  const HAND = '"TNT Hand", "Segoe Print", "Bradley Hand", cursive';
-  const PRINT = '"TNT Print", "Segoe Print", "Bradley Hand", cursive';
-  const LABEL_FONT = `20px ${PRINT}`;
-  const EDGE_FONT = `17px ${PRINT}`;
-  const CHART_LABEL_FONT = `15px ${PRINT}`; // .chart-label in notes.css
-  const LABEL_LINE = 24;
+  // Diagram and chart words are in the notes font (Settings), measured here to
+  // lay them out: sizes as in notes.css.
+  const LABEL_SIZE = 16;
+  const EDGE_SIZE = 13.5;
+  const CHART_LABEL_SIZE = 13;
+  const LABEL_LINE = 22;
   const LABEL_MAX = 160;
+  const FALLBACK_FONT = '"Segoe Print", "Bradley Hand", system-ui, sans-serif';
+  const noteFamily = () => getComputedStyle(document.documentElement).getPropertyValue('--note-font').trim() || FALLBACK_FONT;
+
+  // The small label above each note's title.
+  const KIND_LABELS = {
+    summary: 'Summary',
+    definition: 'Definition',
+    steps: 'Steps',
+    equation: 'Formula',
+    diagram: 'Diagram',
+    chart: 'Chart',
+    table: 'Table',
+    code: 'Code',
+    example: 'Example',
+    tip: 'Tip',
+    question: 'Question',
+  };
 
   // How fast the pen writes, and how long one note may take at most.
   const MS_PER_CHAR = 30;
@@ -679,9 +699,9 @@
   // --- Diagrams ---------------------------------------------------------------
 
   let measurer = null;
-  function measureText(text, font = LABEL_FONT) {
+  function measureText(text, size = LABEL_SIZE) {
     measurer ??= document.createElement('canvas').getContext('2d');
-    measurer.font = font;
+    measurer.font = `${size}px ${noteFamily()}`;
     return measurer.measureText(text).width;
   }
 
@@ -707,7 +727,7 @@
       return { ...n, lines, w, h: hh };
     });
     // Arrow labels need room between the rows (or columns) they sit between.
-    const labelW = Math.max(0, ...edges.map((e) => (e.label ? measureText(e.label, EDGE_FONT) : 0)));
+    const labelW = Math.max(0, ...edges.map((e) => (e.label ? measureText(e.label, EDGE_SIZE) : 0)));
     const lay = (dir) => Core.layoutGraph({ nodes: sized, edges, direction: dir, layerGap: dir === 'right' ? Math.max(46, labelW + 26) : labelW ? 54 : 46 });
     // Too wide for the page: the other way round, if that fits better.
     let layout = lay(direction);
@@ -824,7 +844,7 @@
     const plotW = W - left - right;
     const plotH = 186;
     // Room under the bars for the labels, however many lines they wrap to.
-    const labelLines = Math.min(4, Math.max(1, ...points.map((p) => Math.ceil(measureText(p.label, CHART_LABEL_FONT) / Math.max(24, plotW / points.length - 6)))));
+    const labelLines = Math.min(4, Math.max(1, ...points.map((p) => Math.ceil(measureText(p.label, CHART_LABEL_SIZE) / Math.max(24, plotW / points.length - 6)))));
     const bottom = 12 + labelLines * 17 + (xTitle ? 24 : 4);
     const H = top + plotH + bottom;
     const maxV = niceMax(Math.max(...points.map((p) => p.value), 0));
@@ -960,7 +980,6 @@
       wrap.append(lang);
     }
     const pre = h('pre');
-    const boxAt = d.ops.length;
     for (const line of data.code.text.split('\n')) {
       const row = h('span', 'code-line');
       const indent = /^ */.exec(line)[0];
@@ -981,20 +1000,10 @@
       pre.append(row, '\n');
     }
     wrap.append(pre);
-    d.after.push(() => {
-      const W = wrap.offsetWidth;
-      const H = wrap.offsetHeight;
-      const s = svg('svg', { class: 'box-svg', width: W + 8, height: H + 8, viewBox: `-4 -4 ${W + 8} ${H + 8}`, 'aria-hidden': 'true' });
-      s.dataset.deco = '';
-      const p = svg('path', { d: Core.roughRect(d.rand, 0, 0, W, H, 8) });
-      s.append(p);
-      wrap.append(s);
-      d.ops.splice(boxAt, 0, { kind: 'stroke', el: p });
-    });
     return wrap;
   }
 
-  // The whole note: title, body by type, and its decorations.
+  // The whole note: what kind it is, its title, and its body by type.
   function drawNote(note) {
     const data = note.data;
     const d = new Drawing(`${note.id}:${note.version}`);
@@ -1007,84 +1016,39 @@
     const inner = h('div', 'note-inner');
     el.append(inner);
 
-    if (data.type === 'tip') {
-      // A star in the margin, drawn first.
-      const r = d.rand;
-      const star = [];
-      for (let i = 0; i < 5; i++) {
-        const a = -Math.PI / 2 + (i * 4 * Math.PI) / 5;
-        star.push({ x: 11 + Math.cos(a) * 9, y: 12 + Math.sin(a) * 9 });
-      }
-      d.mark(el, 'tip-star', Core.roughPolygon(r, star), 24, 24);
-    }
+    // A note of your own, still a plain one, is just a note.
+    const kind = h('span', 'note-kind', data.type === 'summary' && !note.source ? 'Note' : KIND_LABELS[data.type] || 'Note');
+    kind.dataset.deco = '';
+    kind.setAttribute('aria-hidden', 'true');
+    inner.append(kind);
     const title = h('h3', 'note-title');
     if (data.title) {
-      if (data.type === 'example') {
-        const tag = h('span', 'note-tag');
-        d.words(tag, 'Ex:');
-        title.append(tag, ' ');
-      }
       d.words(title, data.title);
       inner.append(title);
     }
     const body = h('div', 'note-body');
     inner.append(body);
+    const pad = NOTE_PAD * 2;
     let width = COL_W;
     if (data.type === 'diagram' && data.diagram.nodes.length) {
       const drawn = drawDiagram(data, d);
       body.append(drawn.el);
       // At least a column wide, so the title has room; the drawing sits in the middle.
-      width = clamp(drawn.width + 24, COL_W, WIDE_W);
-      if (drawn.width + 24 > WIDE_W) drawn.el.style.zoom = String((WIDE_W - 24) / drawn.width);
+      width = clamp(drawn.width + pad, COL_W, WIDE_W);
+      if (drawn.width + pad > WIDE_W) drawn.el.style.zoom = String((WIDE_W - pad) / drawn.width);
     } else if (data.type === 'chart' && data.chart.points.length) {
       const drawn = drawChart(data, d);
       body.append(drawn.el);
-      width = clamp(drawn.width + 8, COL_W, WIDE_W);
+      width = clamp(drawn.width + pad, COL_W, WIDE_W);
     } else if (data.type === 'code' && data.code) {
       body.append(drawCode(data, d));
       const longest = Math.max(10, ...data.code.text.split('\n').map((l) => l.length));
-      width = clamp(longest * 10.2 + 48, COL_W, WIDE_W);
+      width = clamp(longest * 8.8 + pad + 30, COL_W, WIDE_W);
     }
     const extra = h('div', data.type === 'diagram' || data.type === 'chart' || data.type === 'code' ? 'note-caption' : 'note-text');
     drawBlocks(data.html, extra, d);
     if (extra.childNodes.length) body.append(extra);
     if (data.type === 'equation' || /<table/i.test(data.html)) width = Math.max(width, estimateWidth(data));
-
-    if (data.type === 'definition' || data.type === 'equation') {
-      // A box around a definition, or around the first formula, after the words.
-      d.after.push(() => {
-        const target = data.type === 'definition' ? inner : el.querySelector('.mx-display');
-        if (!target) return;
-        const pad = data.type === 'definition' ? 10 : 8;
-        // Handwriting leans right, so its last letter sticks out past its box.
-        const lean = data.type === 'definition' ? 0 : 10;
-        const W = target.offsetWidth + pad * 2 + lean;
-        const H = target.offsetHeight + pad * 2;
-        const s = svg('svg', { class: 'box-svg', width: W + 8, height: H + 8, viewBox: `-4 -4 ${W + 8} ${H + 8}`, 'aria-hidden': 'true' });
-        s.dataset.deco = '';
-        s.style.left = `${target.offsetLeft - pad - 4}px`;
-        s.style.top = `${target.offsetTop - pad - 4}px`;
-        const p = svg('path', { d: Core.roughRect(d.rand, 0, 0, W, H, data.type === 'definition' ? 10 : 6) });
-        s.append(p);
-        el.append(s);
-        d.ops.push({ kind: 'stroke', el: p });
-      });
-    }
-    if (data.title && data.type !== 'example' && data.type !== 'tip') {
-      // A quick underline under the title.
-      d.after.push(() => {
-        const W = Math.min(title.scrollWidth, title.offsetWidth);
-        const s = svg('svg', { class: 'underline-svg', width: W + 6, height: 10, viewBox: `-3 0 ${W + 6} 10`, 'aria-hidden': 'true' });
-        s.dataset.deco = '';
-        s.style.left = `${title.offsetLeft - 3}px`;
-        s.style.top = `${title.offsetTop + title.offsetHeight - 6}px`;
-        const p = svg('path', { d: Core.roughLine(d.rand, 0, 5, W * (0.55 + d.rand() * 0.15), 4 + d.rand() * 2, { wobble: 0.6 }) });
-        s.append(p);
-        inner.append(s);
-        const at = d.ops.findIndex((op) => !title.contains(op.el));
-        d.ops.splice(at === -1 ? d.ops.length : at, 0, { kind: 'stroke', el: p, fast: true });
-      });
-    }
     return { el, d, width };
   }
 
@@ -1092,11 +1056,11 @@
     const t = document.createElement('template');
     t.innerHTML = data.html;
     let w = COL_W;
-    for (const eq of t.content.querySelectorAll('eq')) w = Math.max(w, Math.min(WIDE_W, eq.textContent.length * 13 + 40));
+    for (const eq of t.content.querySelectorAll('eq')) w = Math.max(w, Math.min(WIDE_W, eq.textContent.length * 11 + NOTE_PAD * 2 + 20));
     for (const table of t.content.querySelectorAll('table')) {
       const columns = Math.max(...[...table.querySelectorAll('tr')].map((tr) => tr.children.length));
       const chars = Math.max(...[...table.querySelectorAll('tr')].map((tr) => tr.textContent.length));
-      w = Math.max(w, Math.min(WIDE_W, Math.max(columns * 150, chars * 9.5 + columns * 26)));
+      w = Math.max(w, Math.min(WIDE_W, Math.max(columns * 140, chars * 8.6 + columns * 26) + NOTE_PAD * 2));
     }
     return w;
   }
@@ -1350,11 +1314,7 @@
       this.generation = 0;
       this.chain = Promise.resolve();
       this.pen = new Pen(page, { onMove: (x, y) => this.follow(y) });
-      this.ready = Promise.all([
-        document.fonts.load(`26px ${HAND}`),
-        document.fonts.load(LABEL_FONT),
-        document.fonts.load('16px "TNT Mono"'),
-      ]).catch(() => {});
+      this.ready = this.loadFonts();
       this.buildUi();
       this.fit();
       new ResizeObserver(() => this.fit()).observe(scroller);
@@ -1362,6 +1322,36 @@
 
     get hasNotes() {
       return this.notes.length > 0;
+    }
+
+    // The notes font (and its bold) before anything is measured or drawn.
+    loadFonts() {
+      const family = noteFamily();
+      return Promise.all([
+        document.fonts.load(`400 ${LABEL_SIZE}px ${family}`),
+        document.fonts.load(`600 ${LABEL_SIZE}px ${family}`),
+        document.fonts.load('16px "TNT Mono"'),
+      ]).catch(() => {});
+    }
+
+    // The notes font changed (Settings): everything on the page is drawn again in
+    // it, where it was, and the notes the app placed close up or make room.
+    restyle() {
+      const generation = this.generation;
+      this.ready = this.loadFonts();
+      this.chain = this.chain.then(() => this.ready).then(() => {
+        if (generation !== this.generation) return;
+        this.finishInline(true);
+        this.finishEdit();
+        this.pen.finishAll();
+        for (const section of this.sections) if (section.el) this.renderSection(section, false);
+        // (A note the AI is redoing is drawn again when its new version comes.)
+        for (const note of this.readingOrder()) if (this.asking?.note !== note) this.render(note);
+        this.settle();
+        this.compact();
+        if (this.selected?.el) this.positionUi();
+      });
+      return this.chain;
     }
 
     // --- Model ------------------------------------------------------------
@@ -1566,6 +1556,7 @@
         grip.dataset.deco = '';
         el.append(grip);
       }
+      el.append(this.noteTools());
       note.w = width;
       if (!place) {
         // Wider than before (a diagram now, say): pulled back onto the page.
@@ -1785,7 +1776,7 @@
 
     fit() {
       const available = this.scroller.clientWidth;
-      const zoom = clamp(available / PAGE_W, 0.5, 1.5);
+      const zoom = clamp(available / PAGE_W, 0.5, MAX_ZOOM);
       if (Math.abs(zoom - this.zoom) < 0.002) return;
       this.zoom = zoom;
       this.page.style.zoom = String(zoom);
@@ -1969,6 +1960,28 @@
       });
     }
 
+    // The buttons that show on a note under the pointer: Rewrite (the toolbar's,
+    // one click closer) and a handle to drag it by. The toolbar and the keyboard
+    // reach both, so they're left out of the tab order.
+    noteTools() {
+      const tools = h('div', 'note-tools');
+      tools.dataset.deco = '';
+      tools.setAttribute('aria-hidden', 'true');
+      const tool = (className, icon, title) => {
+        const b = h(className === 'grip' ? 'span' : 'button', `note-tool ${className}`);
+        if (b.tagName === 'BUTTON') b.type = 'button';
+        b.tabIndex = -1;
+        b.title = title;
+        const s = svg('svg', { viewBox: '0 0 24 24', 'aria-hidden': 'true' });
+        s.append(svg('use', { href: `#${icon}` }));
+        b.append(s);
+        tools.append(b);
+      };
+      if (this.requestEdit) tool('rewrite', 'i-refresh', 'Have the AI redo this note');
+      tool('grip', 'i-grip', 'Drag to move');
+      return tools;
+    }
+
     // Notes in reading order, for the keyboard.
     readingOrder() {
       return [...this.notes].filter((n) => n.el).sort((a, b) => a.order - b.order);
@@ -1995,6 +2008,18 @@
       const sectionEl = e.target.closest?.('.section-head');
       if (this.editing && note === this.editing) return; // clicks inside the text place the cursor
       if (e.target.closest('.inline-editing')) return; // a label being retyped
+      if (note && e.target.closest('.note-tool.rewrite')) {
+        // The hover button: the note's toolbar, open at Rewrite.
+        e.preventDefault();
+        if (this.editing) this.finishEdit();
+        if (this.asking?.note === note) {
+          this.select(note);
+          return;
+        }
+        this.select(note);
+        this.showAsk('rewrite');
+        return;
+      }
       if (note && e.target.closest('.note-grip')) {
         e.preventDefault();
         if (this.asking?.note === note) this.toast?.('The AI is working on this note. Wait for it, or cancel.');
@@ -2179,8 +2204,8 @@
         return;
       }
       const page = this.page.getBoundingClientRect();
-      const x = clamp((e.clientX - page.left) / this.zoom - 20, 0, PAGE_W - COL_W);
-      const y = Math.max(0, (e.clientY - page.top) / this.zoom - 20);
+      const x = clamp((e.clientX - page.left) / this.zoom - NOTE_PAD, 0, PAGE_W - COL_W);
+      const y = Math.max(0, (e.clientY - page.top) / this.zoom - NOTE_PAD);
       this.addOwnNote({ x, y });
     }
 
@@ -2188,7 +2213,7 @@
     // where you clicked; a box, arrow label, value or chart label is retyped in
     // place; anywhere else on a diagram, chart or formula opens its form.
     editAt(note, e) {
-      if (this.editing === note || e.target.closest('.inline-editing, .note-grip')) return;
+      if (this.editing === note || e.target.closest('.inline-editing, .note-grip, .note-tool.rewrite')) return;
       if (this.asking?.note === note) {
         this.toast?.('The AI is working on this note. Wait for it, or cancel.');
         return;
@@ -2648,10 +2673,9 @@
       const body = note.el.querySelector(type === 'code' ? 'pre' : '.note-text') || note.el.querySelector('.note-body');
       // Formulas stay whole: edit them as text in the box that opens for them.
       for (const mx of note.el.querySelectorAll('.mx')) mx.contentEditable = 'false';
-      if (!title) note.el.querySelector('.note-inner').prepend(h('h3', 'note-title'));
+      // An empty title line goes in under the note's kind.
+      if (!title) note.el.querySelector('.note-kind').after(h('h3', 'note-title'));
       const titleEl = note.el.querySelector('.note-title');
-      // "Ex:" is drawn, not part of the title.
-      titleEl.querySelector('.note-tag')?.remove();
       titleEl.contentEditable = 'plaintext-only';
       titleEl.dataset.placeholder = 'Title';
       body.contentEditable = type === 'code' ? 'plaintext-only' : 'true';
@@ -3332,13 +3356,16 @@
       this.changed();
     }
 
-    // A web page with the notes as they look now, fonts and all.
-    toHTML({ title, css, fonts }) {
+    // A web page with the notes as they look now. `faces` are the @font-face
+    // rules for the fonts it uses, with the fonts in them; `noteFont` is the
+    // Settings choice (data-note-font).
+    toHTML({ title, css, faces = '', noteFont = '' }) {
       this.finishInline(true);
       this.finishEdit();
       this.pen.finishAll();
       const page = this.page.cloneNode(true);
       page.querySelector('.pen')?.remove();
+      for (const el of page.querySelectorAll('.note-tools, .note-grip')) el.remove();
       for (const el of page.querySelectorAll('[contenteditable], [tabindex]')) {
         el.removeAttribute('contenteditable');
         el.removeAttribute('tabindex');
@@ -3347,15 +3374,10 @@
         el.classList.remove('selected', 'drawing', 'editing', 'redrawing', 'erasing', 'gliding', 'placing', 'dragging');
       }
       page.style.zoom = '';
-      const faces = Object.entries(fonts || {})
-        .map(([file, data]) => {
-          const family = { 'Caveat.ttf': 'TNT Hand', 'PatrickHand.ttf': 'TNT Print', 'ComicMono.ttf': 'TNT Mono' }[file];
-          return family ? `@font-face{font-family:"${family}";src:url(data:font/ttf;base64,${data}) format("truetype");font-weight:${file === 'Caveat.ttf' ? '400 700' : '400'};}` : '';
-        })
-        .join('\n');
       const safeTitle = Core.escapeText(title || 'Notes');
+      const fontAttr = /^[a-z]+$/.test(noteFont) ? ` data-note-font="${noteFont}"` : '';
       return `<!doctype html>
-<html lang="en">
+<html lang="en"${fontAttr}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">

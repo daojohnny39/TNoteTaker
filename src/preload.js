@@ -36,7 +36,7 @@ contextBridge.exposeInMainWorld('tnt', {
   cancelNotes: (id) => ipcRenderer.invoke('notes:cancel', id),
   onNotesText: (callback) => ipcRenderer.on('notes:text', (_event, piece) => callback(piece)),
   saveNotes: (html, name) => ipcRenderer.invoke('notes:save', { html, name }),
-  getNoteFonts: () => ipcRenderer.invoke('notes:fonts'),
+  getNoteFonts: (files) => ipcRenderer.invoke('notes:fonts', files),
   // The TNoteTaker account (account.js).
   getAccount: () => ipcRenderer.invoke('account:status'),
   onAccount: (callback) => ipcRenderer.on('account:status', (_event, status) => callback(status)),

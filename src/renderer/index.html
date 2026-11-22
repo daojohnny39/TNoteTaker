@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-note-font="playpen">
 <head>
   <meta charset="utf-8">
   <meta http-equiv="Content-Security-Policy"
@@ -40,6 +40,9 @@
     <symbol id="i-redo" viewBox="0 0 24 24"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5A5.5 5.5 0 0 0 4 14.5A5.5 5.5 0 0 0 9.5 20H13"/></symbol>
     <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14"/><path d="M12 5v14"/></symbol>
     <symbol id="i-panel" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></symbol>
+    <symbol id="i-grip" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="9" cy="18" r="1.5"/><circle cx="15" cy="6" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="15" cy="18" r="1.5"/></symbol>
   </svg>
 
   <!-- Sign-in screen: covers the app until the TNoteTaker account is signed in. -->
@@ -106,16 +109,20 @@
           <svg class="i" aria-hidden="true"><use href="#i-panel"/></svg>
         </button>
         <span class="wordmark">TNoteTaker</span>
+        <!-- The lecture on screen: its file's name, or when it began. -->
+        <span class="session" id="session" hidden>
+          <span class="session-slash" aria-hidden="true">/</span>
+          <span class="session-name" id="session-name"></span>
+        </span>
         <button id="branch-badge" class="branch-badge" hidden></button>
       </div>
       <div class="toolbar">
+        <button id="update-btn" class="update-pill" hidden>
+          <span class="update-mark" aria-hidden="true"></span><span id="update-label"></span>
+        </button>
         <button id="clear-btn" class="icon-btn" title="Clear the transcript, recording and notes"
                 aria-label="Clear the transcript, recording and notes" disabled>
           <svg class="i" aria-hidden="true"><use href="#i-trash"/></svg>
-        </button>
-        <span class="divider" aria-hidden="true"></span>
-        <button id="update-btn" class="update-pill" hidden>
-          <span class="update-mark" aria-hidden="true"></span><span id="update-label"></span>
         </button>
         <button id="settings-btn" class="icon-btn" title="Settings (Ctrl+,)" aria-label="Settings"
                 aria-expanded="false" aria-controls="settings">
@@ -139,14 +146,14 @@
         <header class="pane-head">
           <h2 class="pane-title" id="transcript-heading">Transcript</h2>
           <span class="pane-actions">
-            <button id="copy-btn" class="icon-btn small swap" title="Copy transcript" aria-label="Copy transcript" disabled>
+            <button id="copy-btn" class="icon-btn swap" title="Copy transcript" aria-label="Copy transcript" disabled>
               <svg class="i i-main" aria-hidden="true"><use href="#i-copy"/></svg>
               <svg class="i i-alt" aria-hidden="true"><use href="#i-check"/></svg>
             </button>
-            <button id="save-btn" class="icon-btn small" title="Save as a text file" aria-label="Save transcript as a text file" disabled>
+            <button id="save-btn" class="icon-btn" title="Save as a text file" aria-label="Save transcript as a text file" disabled>
               <svg class="i" aria-hidden="true"><use href="#i-save"/></svg>
             </button>
-            <button id="save-audio-btn" class="icon-btn small" title="Save the recording as a WAV file"
+            <button id="save-audio-btn" class="icon-btn" title="Save the recording as a WAV file"
                     aria-label="Save recording as a WAV file" disabled>
               <svg class="i" aria-hidden="true"><use href="#i-audio"/></svg>
             </button>
@@ -160,6 +167,11 @@
               <p class="empty-text" id="empty-text">Loading the speech model.</p>
             </div>
           </article>
+          <!-- Under the newest words while transcribing: the input level, and what it's doing. -->
+          <div class="listening" id="listening" hidden>
+            <span class="wave" id="wave" aria-hidden="true"></span>
+            <span id="listening-text">Listening…</span>
+          </div>
         </main>
         <div class="pane-float">
           <button id="jump-btn" class="jump" hidden>
@@ -176,22 +188,22 @@
           <span class="notes-status" id="notes-status" role="status"><i class="status-dot" aria-hidden="true"></i><span id="notes-status-text"></span></span>
           <button id="notes-retry" class="btn ghost small-btn" hidden>Try again</button>
           <span class="pane-actions">
-            <button id="notes-undo" class="icon-btn small" data-keeps-edit title="Undo (Ctrl+Z)" aria-label="Undo" aria-disabled="true">
+            <button id="notes-undo" class="icon-btn" data-keeps-edit title="Undo (Ctrl+Z)" aria-label="Undo" aria-disabled="true">
               <svg class="i" aria-hidden="true"><use href="#i-undo"/></svg>
             </button>
-            <button id="notes-redo" class="icon-btn small" data-keeps-edit title="Redo (Ctrl+Shift+Z)" aria-label="Redo" aria-disabled="true">
+            <button id="notes-redo" class="icon-btn" data-keeps-edit title="Redo (Ctrl+Shift+Z)" aria-label="Redo" aria-disabled="true">
               <svg class="i" aria-hidden="true"><use href="#i-redo"/></svg>
             </button>
-            <span class="divider small-divider" aria-hidden="true"></span>
-            <button id="add-note-btn" class="icon-btn small" title="Add a note of your own (or double-click the page)"
-                    aria-label="Add a note">
-              <svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>
+            <span class="divider" aria-hidden="true"></span>
+            <button id="add-note-btn" class="text-btn" title="Add a note of your own (or double-click the page)">
+              <svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>Add note
             </button>
-            <button id="copy-notes-btn" class="icon-btn small swap" title="Copy notes as text" aria-label="Copy notes as text" disabled>
+            <span class="pane-gap" aria-hidden="true"></span>
+            <button id="copy-notes-btn" class="icon-btn swap" title="Copy notes as text" aria-label="Copy notes as text" disabled>
               <svg class="i i-main" aria-hidden="true"><use href="#i-copy"/></svg>
               <svg class="i i-alt" aria-hidden="true"><use href="#i-check"/></svg>
             </button>
-            <button id="save-notes-btn" class="icon-btn small" title="Save notes as a web page" aria-label="Save notes as a web page" disabled>
+            <button id="save-notes-btn" class="icon-btn" title="Save notes as a web page" aria-label="Save notes as a web page" disabled>
               <svg class="i" aria-hidden="true"><use href="#i-save"/></svg>
             </button>
           </span>
@@ -230,7 +242,6 @@
         <div class="dock-live" id="dock-live" hidden>
           <span class="live-dot" aria-hidden="true"></span>
           <span class="timer" id="timer" title="Recorded time in this transcript">00:00</span>
-          <div class="wave" id="wave" aria-hidden="true"></div>
         </div>
 
         <div class="dock-file" id="dock-file" hidden>
@@ -255,7 +266,7 @@
         <span class="dock-divider" aria-hidden="true"></span>
         <button id="file-btn" class="icon-btn" title="Transcribe a recording, or open a transcript (.txt)"
                 aria-label="Transcribe a recording, or open a transcript" disabled>
-          <svg class="i" aria-hidden="true"><use href="#i-file"/></svg>
+          <svg class="i" aria-hidden="true"><use href="#i-upload"/></svg>
         </button>
         <input type="file" id="file-input" accept="audio/*,video/*,.txt,text/plain" hidden>
       </section>
@@ -304,6 +315,15 @@
             <label><input type="radio" name="theme" value="system"><span>System</span></label>
             <label><input type="radio" name="theme" value="light"><span>Light</span></label>
             <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
+          </div>
+        </div>
+        <div class="row">
+          <span class="label" id="note-font-label">Notes font</span>
+          <div class="segmented fonts" role="radiogroup" aria-labelledby="note-font-label">
+            <span class="seg-thumb" aria-hidden="true"></span>
+            <label><input type="radio" name="note-font" value="playpen"><span class="font-playpen">Playpen</span></label>
+            <label><input type="radio" name="note-font" value="shantell"><span class="font-shantell">Shantell</span></label>
+            <label><input type="radio" name="note-font" value="inter"><span class="font-inter">Inter</span></label>
           </div>
         </div>
         <label class="row adv-only">

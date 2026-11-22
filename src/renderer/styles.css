@@ -1,30 +1,40 @@
+/* The app's own font, Inter (SIL Open Font License; license in fonts/). */
+@font-face { font-family: "TNT Inter"; src: url("fonts/Inter-latin.woff2") format("woff2"); font-weight: 100 900; font-display: swap; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: "TNT Inter"; src: url("fonts/Inter-latin-ext.woff2") format("woff2"); font-weight: 100 900; font-display: swap; unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF; }
+@font-face { font-family: "TNT Inter"; src: url("fonts/Inter-greek.woff2") format("woff2"); font-weight: 100 900; font-display: swap; unicode-range: U+0370-0377, U+037A-037F, U+0384-038A, U+038C, U+038E-03A1, U+03A3-03FF; }
+
 /* Theme. The main process sets Electron's nativeTheme from the Settings choice,
-   which drives prefers-color-scheme here, so light and dark need no extra class. */
+   which drives prefers-color-scheme here, so light and dark need no extra class.
+   Warm greys: the window is --bg, the notes page --paper (notes.css). */
 :root {
-  --bg: oklch(0.984 0.004 85); /* keep in sync with WINDOW_BACKGROUND in main.js */
-  --surface: oklch(0.997 0.002 85);
-  --raised: oklch(0.997 0.002 85);
-  --sunken: oklch(0.952 0.005 85);
-  --line: oklch(0.905 0.006 85);
-  --line-strong: oklch(0.84 0.008 85);
-  --text: oklch(0.23 0.01 70);
-  --muted: oklch(0.5 0.012 70);
-  --faint: oklch(0.54 0.01 70); /* 4.5:1 or better on --bg and --surface */
-  --partial: oklch(0.55 0.01 70);
-  --ink: oklch(0.25 0.012 70);
-  --on-ink: oklch(0.985 0.004 85);
-  --knob: oklch(0.995 0.002 85);
-  --rec: oklch(0.6 0.2 29);
-  --rec-text: oklch(0.52 0.18 29); /* red text on the tinted Stop button */
+  --bg: #f5f4f0; /* keep in sync with WINDOW_BACKGROUND in main.js */
+  --surface: #ffffff; /* the dock, Settings, menus */
+  --raised: #ffffff; /* a segmented control's thumb */
+  --sunken: #eceae4; /* hover */
+  --fill: #f3f1ec;
+  --chip: #e6e3dc; /* a voice's name tag */
+  --bubble: #ece9e3; /* what another voice said */
+  --line: #e6e3dc;
+  --line-strong: #d3cfc6;
+  --text: #1b1a18;
+  --text-2: #4a4741; /* older transcript text */
+  --muted: #6a665e;
+  --faint: #6a665e; /* 4.5:1 or better on --bg and --surface */
+  --partial: #6a665e;
+  --ink: #1b1a18; /* primary buttons */
+  --on-ink: #fffefb;
+  --knob: #ffffff;
+  --rec: #e5484d;
+  --rec-text: oklch(0.52 0.18 29);
   --warn: oklch(0.72 0.14 75);
   --warn-text: oklch(0.52 0.11 70);
   --ok: oklch(0.52 0.12 155);
   --err: oklch(0.55 0.19 27);
   --info: oklch(0.5 0.12 250);
-  --shadow: 0 1px 2px oklch(0.25 0.02 70 / 0.06), 0 10px 30px -10px oklch(0.25 0.02 70 / 0.18);
-  --scrim: oklch(0.2 0.01 70 / 0.12);
+  --shadow: 0 10px 30px rgb(40 32 20 / 0.1), 0 1px 2px rgb(40 32 20 / 0.08);
+  --scrim: rgb(27 26 24 / 0.14);
 
-  --font: "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --font: "TNT Inter", "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
   --mono: "Cascadia Mono", "SF Mono", Consolas, ui-monospace, monospace;
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
   --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
@@ -34,28 +44,32 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: oklch(0.185 0.006 70);
-    --surface: oklch(0.225 0.007 70);
-    --raised: oklch(0.33 0.008 70);
-    --sunken: oklch(0.26 0.008 70);
-    --line: oklch(0.3 0.008 70);
-    --line-strong: oklch(0.4 0.01 70);
-    --text: oklch(0.93 0.006 85);
-    --muted: oklch(0.72 0.01 80);
-    --faint: oklch(0.63 0.01 75);
-    --partial: oklch(0.62 0.01 75);
-    --ink: oklch(0.93 0.006 85);
-    --on-ink: oklch(0.2 0.006 70);
-    --knob: oklch(0.84 0.006 85);
-    --rec: oklch(0.67 0.19 29);
+    --bg: #121211;
+    --surface: #1e1e1b;
+    --raised: #34332f;
+    --sunken: #262522;
+    --fill: #20201d;
+    --chip: #2a2926;
+    --bubble: #1c1c1a;
+    --line: #2a2926;
+    --line-strong: #3a3935;
+    --text: #edebe6;
+    --text-2: #b9b5ac;
+    --muted: #949087;
+    --faint: #949087;
+    --partial: #949087;
+    --ink: #edebe6;
+    --on-ink: #121211;
+    --knob: #edebe6;
+    --rec: #ef5a5a;
     --rec-text: oklch(0.74 0.16 29);
     --warn: oklch(0.78 0.14 78);
     --warn-text: oklch(0.78 0.14 78);
     --ok: oklch(0.74 0.14 155);
     --err: oklch(0.71 0.17 27);
     --info: oklch(0.76 0.11 250);
-    --shadow: 0 1px 2px oklch(0 0 0 / 0.3), 0 12px 32px -10px oklch(0 0 0 / 0.55);
-    --scrim: oklch(0.1 0.005 70 / 0.5);
+    --shadow: 0 10px 30px rgb(0 0 0 / 0.45), 0 1px 2px rgb(0 0 0 / 0.4);
+    --scrim: rgb(0 0 0 / 0.5);
     color-scheme: dark;
   }
 }
@@ -88,6 +102,15 @@ body {
 
 button { font: inherit; color: inherit; }
 :focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+
+/* Thin scrollbars that don't compete with the text. */
+.transcript,
+.notes-scroll,
+.settings-body,
+.panel-content {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
 
 .i {
   width: 18px;
@@ -125,7 +148,7 @@ button { font: inherit; color: inherit; }
 /* ---------------------------------------------------------------------------
    Layout */
 
-.app { height: 100%; display: flex; flex-direction: column; }
+.app { position: relative; height: 100%; display: flex; flex-direction: column; }
 
 .topbar {
   flex: none;
@@ -136,11 +159,15 @@ button { font: inherit; color: inherit; }
   height: 52px; /* keep in sync with TOP_BAR_HEIGHT in main.js */
   /* On macOS, env(titlebar-area-x) is where the traffic lights end. It's 0 in
      full screen, where macOS hides them, and unset on Windows. */
-  padding: 0 12px 0 max(20px, env(titlebar-area-x, 0px));
+  padding: 0 12px 0 max(12px, env(titlebar-area-x, 0px));
+  border-bottom: 1px solid var(--line);
 }
 
 .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
-.wordmark { font-size: 15px; font-weight: 650; letter-spacing: -0.015em; white-space: nowrap; }
+.wordmark { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; }
+.session { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.session-slash { color: var(--line-strong); font-size: 18px; font-weight: 300; }
+.session-name { overflow: hidden; color: var(--text-2); font-size: 14px; text-overflow: ellipsis; white-space: nowrap; }
 
 /* Shown while this copy follows a branch other than main. */
 .branch-badge {
@@ -179,11 +206,11 @@ button { font: inherit; color: inherit; }
   position: relative;
   display: inline-grid;
   place-items: center;
-  width: 34px;
-  height: 34px;
+  width: 36px;
+  height: 36px;
   padding: 0;
   border: 0;
-  border-radius: 9px;
+  border-radius: 8px;
   background: transparent;
   color: var(--muted);
   cursor: pointer;
@@ -193,8 +220,30 @@ button { font: inherit; color: inherit; }
 .icon-btn:active:not(:disabled, [aria-disabled="true"]) { transform: scale(0.9); }
 .icon-btn:disabled,
 .icon-btn[aria-disabled="true"] { opacity: 0.35; cursor: default; }
-.icon-btn.small { width: 28px; height: 28px; border-radius: 7px; }
+.icon-btn.small { width: 30px; height: 30px; border-radius: 7px; }
 .icon-btn.small .i { width: 16px; height: 16px; }
+.pane-head .icon-btn .i { width: 17px; height: 17px; }
+
+/* A small outlined button with an icon and a word (Add note). */
+.text-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding: 0 12px 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 150ms, transform 120ms var(--ease-out);
+}
+.text-btn .i { width: 15px; height: 15px; stroke-width: 2; }
+.text-btn:hover { background: var(--sunken); }
+.text-btn:active { transform: scale(0.96); }
 
 /* Two stacked icons; .done swaps to the second (copy → check). */
 .swap .i { grid-area: 1 / 1; transition: opacity 160ms, transform 260ms var(--ease-out); }
@@ -210,10 +259,10 @@ button { font: inherit; color: inherit; }
   height: 32px;
   padding: 0 14px;
   border: 1px solid var(--line);
-  border-radius: 9px;
+  border-radius: 8px;
   background: var(--surface);
   font-size: 13px;
-  font-weight: 550;
+  font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
   transition: background-color 150ms, border-color 150ms, opacity 150ms, transform 120ms var(--ease-out);
@@ -269,7 +318,7 @@ button { font: inherit; color: inherit; }
   align-items: flex-start;
   gap: 10px;
   width: min(760px, calc(100% - 40px));
-  margin: 0 auto 6px;
+  margin: 8px auto 0;
   padding: 8px 8px 8px 12px;
   border: 1px solid color-mix(in oklab, var(--err) 28%, transparent);
   border-radius: 12px;
@@ -290,19 +339,19 @@ button { font: inherit; color: inherit; }
 /* ---------------------------------------------------------------------------
    Workspace: the transcript on the left, the notes on the right */
 
-.workspace { position: relative; flex: 1; min-height: 0; display: flex; border-top: 1px solid var(--line); }
+.workspace { position: relative; flex: 1; min-height: 0; display: flex; }
 
 .pane { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .transcript-pane {
   flex: none;
-  width: var(--transcript-w, 340px);
+  width: var(--transcript-w, 380px);
   border-right: 1px solid var(--line);
   background: var(--bg);
   transition: width 220ms var(--ease-out), margin 220ms var(--ease-out);
 }
 .notes-pane { flex: 1; background: var(--paper); }
 .workspace.resizing .transcript-pane { transition: none; }
-body.transcript-closed .transcript-pane { margin-left: calc(-1 * var(--transcript-w, 340px) - 1px); visibility: hidden; transition: margin 220ms var(--ease-out), visibility 0s 220ms; }
+body.transcript-closed .transcript-pane { margin-left: calc(-1 * var(--transcript-w, 380px) - 1px); visibility: hidden; transition: margin 220ms var(--ease-out), visibility 0s 220ms; }
 body.transcript-closed .splitter { display: none; }
 
 /* Drag to change the transcript's width. */
@@ -310,7 +359,7 @@ body.transcript-closed .splitter { display: none; }
   position: absolute;
   top: 0;
   bottom: 0;
-  left: calc(var(--transcript-w, 340px) - 4px);
+  left: calc(var(--transcript-w, 380px) - 4px);
   z-index: 3;
   width: 8px;
   cursor: col-resize;
@@ -336,31 +385,32 @@ body.transcript-closed .splitter { display: none; }
   display: flex;
   align-items: center;
   gap: 4px;
-  height: 40px;
-  padding: 0 8px 0 16px;
-  border-bottom: 1px solid var(--line);
-  background: var(--bg);
+  height: 48px;
+  padding: 0 12px 0 24px;
 }
-.pane-title { margin: 0 6px 0 0; color: var(--muted); font-size: 12px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; white-space: nowrap; }
+.notes-pane .pane-head { gap: 14px; padding-left: 32px; }
+.pane-title { margin: 0 6px 0 0; color: var(--text); font-size: 13px; font-weight: 600; white-space: nowrap; }
 .pane-actions { display: flex; align-items: center; gap: 2px; margin-left: auto; }
+.pane-gap { width: 6px; }
 
 /* What the notes model is doing, next to the Notes heading. */
-.notes-status { display: flex; align-items: center; gap: 7px; min-width: 0; color: var(--muted); font-size: 12.5px; }
+.notes-status { display: flex; align-items: center; gap: 7px; min-width: 0; color: var(--muted); font-size: 12px; }
 .notes-status span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .notes-status:not(:has(span:not(:empty))) { display: none; }
-.status-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--line-strong); }
-.notes-status[data-state="writing"] .status-dot { background: var(--ok); animation: breathe 1.4s ease-in-out infinite; }
-.notes-status[data-state="idle"] .status-dot { background: var(--ok); }
+.status-dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+.notes-status[data-state="writing"] .status-dot,
+.notes-status[data-state="idle"] .status-dot { animation: breathe 1.4s ease-in-out infinite; }
+.notes-status[data-state="off"] .status-dot { background: var(--line-strong); }
 .notes-status[data-state="error"] { color: var(--warn-text); }
 .notes-status[data-state="error"] .status-dot { background: var(--warn); }
-.small-btn { height: 26px; padding: 0 9px; font-size: 12.5px; }
-.small-divider { height: 16px; margin: 0 4px; }
+.small-btn { height: 28px; padding: 0 10px; font-size: 12.5px; }
 
-/* Buttons that float at the bottom of a pane (Back to live, Follow the notes). */
+/* Buttons that float at the bottom of a pane (Back to live, Follow the notes),
+   above the recording controls. */
 .pane-float {
   position: absolute;
   right: 0;
-  bottom: 14px;
+  bottom: 96px;
   left: 0;
   z-index: 4;
   display: flex;
@@ -381,7 +431,7 @@ body.transcript-closed .splitter { display: none; }
   animation: fade-in 300ms var(--ease-out);
 }
 .notes-empty-card { max-width: 400px; pointer-events: auto; }
-.notes-empty-title { margin: 0 0 8px; color: var(--pen); font: 700 42px/1.05 var(--hand); }
+.notes-empty-title { margin: 0 0 10px; color: var(--pen); font: 600 26px/1.25 var(--note-font); letter-spacing: -0.01em; }
 .notes-empty-text { max-width: 44ch; margin: 0 auto 16px; color: var(--muted); text-wrap: balance; }
 .notes-empty-text:empty { display: none; }
 
@@ -392,22 +442,31 @@ body.transcript-closed .splitter { display: none; }
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  padding: 16px 16px 56px 12px;
+  /* Room at the bottom for the recording controls floating over it. */
+  padding: 8px 24px 120px;
   /* Text fades out at the pane's edges. */
-  mask-image: linear-gradient(to bottom, transparent, black 12px, black calc(100% - 28px), transparent);
+  mask-image: linear-gradient(to bottom, transparent, black 10px, black calc(100% - 24px), transparent);
 }
 
 .doc { max-width: 760px; margin: 0 auto; }
 
+/* A paragraph: its time (and, for other voices, a name line) above the words.
+   The newest paragraph is in the text color, older ones a step softer. */
 .para {
+  --para-color: var(--text-2);
   display: grid;
-  grid-template-columns: 46px minmax(0, 1fr);
-  gap: 0 6px;
-  margin-bottom: 14px;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 6px 10px;
+  margin-bottom: 22px;
   border-radius: 8px;
   animation: rise 320ms var(--ease-out) both;
   transition: background-color 200ms, box-shadow 200ms;
 }
+.para:last-child,
+.para.playing,
+.para:has(.para-words:focus) { --para-color: var(--text); }
+.para-body { display: contents; }
 /* The words a note was made from: while its note is hovered, or briefly after
    the note's time is clicked. */
 .para.source .para-text {
@@ -417,15 +476,18 @@ body.transcript-closed .splitter { display: none; }
 .para.flash .para-text { animation: flash 1.6s var(--ease-out); }
 /* The timestamp is a button that plays the recording from there. */
 .para-time {
+  grid-row: 1;
+  grid-column: 1;
   justify-self: start;
-  height: 22px;
-  margin: 2px 0 0 -4px;
+  height: 20px;
+  margin: 0 0 0 -5px;
   padding: 0 5px;
   border: 0;
   border-radius: 6px;
   background: none;
-  color: var(--faint);
-  font: 11.5px/22px var(--mono);
+  color: var(--muted);
+  font: 500 12px/20px var(--font);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
   user-select: none;
   cursor: pointer;
@@ -434,14 +496,17 @@ body.transcript-closed .splitter { display: none; }
 .para-time:hover { background: var(--sunken); color: var(--text); }
 /* No playback while transcribing; clicking says why. */
 body:not([data-mode="idle"]) .para-time { cursor: default; }
-body:not([data-mode="idle"]) .para-time:hover { background: none; color: var(--faint); }
+body:not([data-mode="idle"]) .para-time:hover { background: none; color: var(--muted); }
 .para-text {
+  grid-row: 2;
+  grid-column: 1 / -1;
   margin: 0;
   border-radius: 6px;
-  font-size: 15px;
-  line-height: 1.6;
+  color: var(--para-color);
+  font-size: 14.5px;
+  line-height: 1.7;
   text-wrap: pretty;
-  transition: background-color 150ms, box-shadow 150ms;
+  transition: background-color 150ms, box-shadow 150ms, color 200ms;
 }
 .para-text .fresh { animation: settle 600ms var(--ease-out); } /* SETTLE_MS in app.js backs this up */
 .partial { color: var(--partial); }
@@ -470,50 +535,67 @@ body:not([data-mode="idle"]) .para-time:hover { background: none; color: var(--f
   box-shadow: 0 0 0 5px var(--sunken);
 }
 
-/* Voices other than the instructor's: a name line, and an indent so the lecture
-   reads as the main thread. Side talk folds down to its name line. */
+/* Voices other than the instructor's: a name line next to the time, and the
+   words in a soft bubble, so the lecture reads as the main thread. Side talk
+   folds down to its name line. */
 .para-voice {
+  grid-row: 1;
+  grid-column: 2;
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   gap: 2px 10px;
-  min-height: 29px;
-  padding-top: 5px;
+  min-width: 0;
+  min-height: 20px;
+  color: var(--muted);
   font-size: 12.5px;
   line-height: 1.4;
 }
 .para-voice[hidden] { display: none; }
 .voice-name {
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--sunken);
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 6px;
+  background: var(--chip);
   color: var(--text);
+  font-size: 11.5px;
   font-weight: 600;
+  white-space: nowrap;
 }
-.voice-note { color: var(--muted); }
+/* Show, Keep and Leave out sit at the right end of the line (or of the next
+   line, when they don't fit). */
+.voice-show:not([hidden]),
+.voice-show[hidden] + .voice-action { margin-left: auto; }
 .voice-btn {
-  padding: 0;
+  margin: 0;
+  padding: 2px;
   border: 0;
+  border-radius: 4px;
   background: none;
   color: var(--muted);
-  font: inherit;
+  font: 500 12.5px/1.2 var(--font);
   text-decoration: underline;
-  text-decoration-color: color-mix(in oklab, currentColor 40%, transparent);
-  text-underline-offset: 2px;
+  text-decoration-color: var(--line-strong);
+  text-underline-offset: 3px;
   cursor: pointer;
+  transition: color 150ms, text-decoration-color 150ms;
 }
 .voice-btn:hover { color: var(--text); text-decoration-color: currentColor; }
 .voice-btn[hidden] { display: none; }
 .para[data-role="other"] .para-text {
-  padding-left: 12px;
-  border-left: 2px solid var(--line-strong);
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--bubble);
+  color: var(--text-2);
+  line-height: 1.65;
 }
+.para[data-role="other"] { row-gap: 8px; }
 .para[data-role="other"][data-status="pending"] .para-text { color: var(--muted); }
-.para[data-status="ignored"] { margin-bottom: 10px; }
-.para[data-status="ignored"] .para-time,
-.para[data-status="ignored"] .voice-name { opacity: 0.75; }
+.para[data-status="ignored"] .voice-name { color: var(--text-2); }
 .para[data-status="ignored"]:not(.open) .para-text { display: none; }
-.para[data-status="ignored"] .para-text { color: var(--muted); font-size: 15px; }
+.para[data-status="ignored"] .para-text { color: var(--muted); }
 
 /* Playback: the paragraph being played, and the utterance under the playhead. */
 .para.playing .para-time,
@@ -532,15 +614,29 @@ body:not([data-mode="idle"]) .partial::after {
   content: "";
   display: inline-block;
   width: 2px;
-  height: 1.05em;
+  height: 1.15em;
   margin-left: 3px;
   border-radius: 1px;
   background: var(--rec);
-  vertical-align: -0.14em;
-  animation: blink 1.1s steps(1) infinite;
+  vertical-align: -0.22em;
+  animation: blink 1s steps(1) infinite;
+}
+
+/* Under the newest words while transcribing: the input level and what it's doing. */
+.listening {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: 760px;
+  margin: -4px auto 0;
+  color: var(--muted);
+  font-size: 13px;
+  animation: fade-in 300ms var(--ease-out);
 }
 
 .empty { margin: 12vh 8px 0; text-align: center; animation: fade-in 300ms var(--ease-out); }
+/* While transcribing, the line under the transcript says it's listening. */
+body:not([data-mode="idle"]) .empty { display: none; }
 .empty-mark {
   position: relative;
   display: grid;
@@ -570,18 +666,22 @@ body:not([data-mode="idle"]) .partial::after {
 /* ---------------------------------------------------------------------------
    Recording controls */
 
+/* The controls float over the bottom of the window, centered. */
 .bottom {
-  position: relative;
-  flex: none;
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  z-index: 7;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 8px;
-  padding: 10px 20px 14px;
-  border-top: 1px solid var(--line);
+  padding: 0 16px 24px;
+  pointer-events: none;
 }
+.bottom > * { pointer-events: auto; }
 
-/* Toast and "Back to live" float just above the controls. */
+/* Toasts float just above the controls. */
 .float-stack {
   position: absolute;
   bottom: 100%;
@@ -591,19 +691,19 @@ body:not([data-mode="idle"]) .partial::after {
   flex-direction: column;
   align-items: center;
   gap: 8px;
-  padding-bottom: 6px;
+  padding-bottom: 8px;
   pointer-events: none;
   z-index: 7;
 }
+.bottom > .float-stack { pointer-events: none; }
 .float-stack > * { pointer-events: auto; }
 
 .dock {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 4px;
   max-width: 100%;
-  min-height: 56px;
-  padding: 7px;
+  padding: 6px;
   border: 1px solid var(--line);
   border-radius: 999px;
   background: var(--surface);
@@ -615,31 +715,30 @@ body:not([data-mode="idle"]) .partial::after {
   align-items: center;
   gap: 10px;
   height: 40px;
-  padding: 0 20px 0 15px;
+  padding: 0 20px 0 16px;
   border: 0;
   border-radius: 999px;
   background: var(--ink);
   color: var(--on-ink);
   font-size: 14px;
-  font-weight: 600;
+  font-weight: 500;
   white-space: nowrap;
   cursor: pointer;
-  transition: background-color 240ms var(--ease-out), color 240ms var(--ease-out), opacity 150ms, transform 120ms var(--ease-out);
+  transition: opacity 150ms, transform 120ms var(--ease-out);
 }
-.record-btn:hover:not(:disabled) { background: color-mix(in oklab, var(--ink) 86%, var(--bg)); }
+.record-btn:hover:not(:disabled) { opacity: 0.88; }
 .record-btn:active:not(:disabled) { transform: scale(0.95); }
 .record-btn:disabled { opacity: 0.4; cursor: default; }
 .record-icon {
-  width: 12px;
-  height: 12px;
+  width: 10px;
+  height: 10px;
   border-radius: 50%;
   background: var(--rec);
-  transition: border-radius 260ms var(--ease-out), transform 260ms var(--ease-out);
+  transition: border-radius 260ms var(--ease-out), background-color 260ms var(--ease-out);
 }
-/* While transcribing, the button becomes Stop: the dot morphs into a square. */
-body:not([data-mode="idle"]) .record-btn { background: color-mix(in oklab, var(--rec) 14%, var(--surface)); color: var(--rec-text); }
-body:not([data-mode="idle"]) .record-btn:hover:not(:disabled) { background: color-mix(in oklab, var(--rec) 22%, var(--surface)); }
-body:not([data-mode="idle"]) .record-icon { border-radius: 3px; transform: scale(0.9); }
+/* While transcribing, the button becomes Stop: the red dot morphs into a square. */
+body:not([data-mode="idle"]) .record-btn { padding: 0 18px 0 16px; }
+body:not([data-mode="idle"]) .record-icon { border-radius: 2px; background: var(--on-ink); }
 
 .dock-live,
 .dock-file {
@@ -647,20 +746,23 @@ body:not([data-mode="idle"]) .record-icon { border-radius: 3px; transform: scale
   align-items: center;
   gap: 10px;
   min-width: 0;
-  padding: 0 4px;
+  height: 40px;
+  padding: 0 12px;
   animation: slide-in 300ms var(--ease-out);
 }
+.dock-file { gap: 14px; }
 
-.live-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--rec); animation: breathe 1.6s ease-in-out infinite; }
-.timer { min-width: 5ch; font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.live-dot { width: 10px; height: 10px; flex: none; border-radius: 50%; background: var(--rec); animation: breathe 1.4s ease-in-out infinite; }
+.timer { min-width: 40px; font-size: 14px; font-weight: 500; font-variant-numeric: tabular-nums; }
 
-.wave { display: flex; align-items: center; gap: 2px; height: 24px; }
+/* The input level, under the transcript: a few bars, newest on the right. */
+.wave { display: inline-flex; align-items: center; gap: 2px; height: 14px; }
 .wave span {
-  width: 3px;
+  width: 2px;
   height: 100%;
   border-radius: 2px;
   background: var(--muted);
-  transform: scaleY(0.1);
+  transform: scaleY(0.2);
   transition: transform 150ms linear;
 }
 
@@ -670,7 +772,7 @@ body:not([data-mode="idle"]) .record-icon { border-radius: 3px; transform: scale
   align-items: center;
   gap: 8px;
   min-width: 0;
-  padding-right: 4px;
+  padding-right: 8px;
   animation: slide-in 300ms var(--ease-out);
 }
 .play-btn .i { fill: currentColor; stroke-width: 1.5; }
@@ -692,8 +794,8 @@ body:not([data-mode="idle"]) .record-icon { border-radius: 3px; transform: scale
 }
 .seek::-webkit-slider-runnable-track {
   height: 4px;
-  border-radius: 2px;
-  background: linear-gradient(to right, var(--ink) var(--fill), var(--sunken) var(--fill));
+  border-radius: 4px;
+  background: linear-gradient(to right, var(--text) var(--fill), var(--line-strong) var(--fill));
 }
 .seek::-webkit-slider-thumb {
   width: 12px;
@@ -701,7 +803,7 @@ body:not([data-mode="idle"]) .record-icon { border-radius: 3px; transform: scale
   margin-top: -4px;
   border: 0;
   border-radius: 50%;
-  background: var(--ink);
+  background: var(--text);
   appearance: none;
   transition: transform 120ms var(--ease-out);
 }
@@ -709,10 +811,10 @@ body:not([data-mode="idle"]) .record-icon { border-radius: 3px; transform: scale
 .seek:active::-webkit-slider-thumb { transform: scale(1.25); }
 .seek:focus-visible { outline-offset: 4px; border-radius: 4px; }
 
-.file-name { max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 550; }
-.progress { width: 120px; height: 4px; flex: none; border-radius: 2px; background: var(--sunken); overflow: hidden; }
-.progress-fill { height: 100%; background: var(--ink); transform: scaleX(0); transform-origin: left; transition: transform 150ms linear; }
-.file-time { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.file-name { max-width: 200px; overflow: hidden; color: var(--text); font-size: 13px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.progress { width: 120px; height: 4px; flex: none; border-radius: 4px; background: var(--line-strong); overflow: hidden; }
+.progress-fill { height: 100%; border-radius: 4px; background: var(--text); transform: scaleX(0); transform-origin: left; transition: transform 150ms linear; }
+.file-time { color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 
 .dock-status {
   display: flex;
@@ -720,7 +822,7 @@ body:not([data-mode="idle"]) .record-icon { border-radius: 3px; transform: scale
   gap: 8px;
   min-width: 0;
   max-width: 340px;
-  margin: 0 4px;
+  margin: 0 8px;
   color: var(--muted);
   font-size: 13px;
   white-space: nowrap;
@@ -729,16 +831,21 @@ body:not([data-mode="idle"]) .record-icon { border-radius: 3px; transform: scale
 .dock-status span { overflow: hidden; text-overflow: ellipsis; }
 .dock-status[data-kind="error"] { color: var(--err); }
 
-.dock-divider { width: 1px; height: 22px; background: var(--line); }
+.dock-divider { display: none; width: 1px; height: 20px; margin: 0 4px; background: var(--line); }
+/* Only when there's more than Record before it. */
+:is(.dock-live, .dock-file, .dock-play, .dock-status):not([hidden]) ~ .dock-divider { display: block; }
 .dock .icon-btn { width: 40px; height: 40px; border-radius: 999px; }
 
+/* Performance stats, just under the controls. */
 .stats {
+  position: absolute;
+  bottom: 4px;
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
   gap: 4px 16px;
   color: var(--faint);
-  font-size: 12px;
+  font-size: 11.5px;
   font-variant-numeric: tabular-nums;
   animation: fade-in 200ms var(--ease-out);
 }
@@ -755,7 +862,7 @@ body:not([data-mode="idle"]) .record-icon { border-radius: 3px; transform: scale
   background: var(--surface);
   box-shadow: var(--shadow);
   font-size: 13px;
-  font-weight: 550;
+  font-weight: 500;
   cursor: pointer;
   animation: rise 240ms var(--ease-out);
   transition: background-color 150ms, transform 120ms var(--ease-out);
@@ -788,7 +895,7 @@ body:not([data-mode="idle"]) .record-icon { border-radius: 3px; transform: scale
   border-radius: 8px;
   background: transparent;
   color: var(--on-ink);
-  font-weight: 650;
+  font-weight: 600;
   cursor: pointer;
   transition: background-color 150ms, transform 120ms var(--ease-out);
 }
@@ -821,7 +928,7 @@ body:not([data-mode="idle"]) .record-icon { border-radius: 3px; transform: scale
   border-radius: 20px;
   color: var(--muted);
   font-size: 15px;
-  font-weight: 550;
+  font-weight: 500;
   transform: scale(0.98);
   transition: transform 260ms var(--ease-out);
 }
@@ -863,7 +970,7 @@ body.dragging .drop-box { transform: none; }
 .settings.open { transform: none; visibility: visible; transition: transform 320ms var(--ease-out-expo); }
 
 .settings-head { display: flex; align-items: center; justify-content: space-between; padding: 14px 12px 4px 24px; }
-.settings-head h2 { margin: 0; font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
+.settings-head h2 { margin: 0; font-size: 17px; font-weight: 600; letter-spacing: -0.01em; }
 .settings-body { flex: 1; overflow-y: auto; padding: 0 24px 32px; }
 
 /* Settings show a simple view unless Advanced settings, the switch pinned at the
@@ -880,7 +987,7 @@ body.dragging .drop-box { transform: none; }
 .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
 .row + .row { margin-top: 16px; }
 label.row { cursor: pointer; }
-.label { display: block; font-weight: 550; }
+.label { display: block; font-weight: 500; }
 .help { display: block; margin: 2px 0 0; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
 p.help:empty { display: none; }
 .voices-status[data-kind="warn"] { color: var(--warn-text); }
@@ -911,7 +1018,7 @@ p.help:empty { display: none; }
 }
 .segmented label:active { transform: scale(0.95); }
 .segmented input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
-.segmented label:has(input:checked) { color: var(--text); font-weight: 550; }
+.segmented label:has(input:checked) { color: var(--text); font-weight: 500; }
 .segmented label:has(input:focus-visible) { outline: 2px solid var(--text); outline-offset: 1px; }
 .seg-thumb {
   position: absolute;
@@ -929,6 +1036,13 @@ p.help:empty { display: none; }
 .segmented.two:has(label:nth-of-type(2) input:checked) .seg-thumb { transform: translateX(100%); }
 .segmented:has(input[value="light"]:checked) .seg-thumb { transform: translateX(100%); }
 .segmented:has(input[value="dark"]:checked) .seg-thumb { transform: translateX(200%); }
+.segmented:has(input[value="shantell"]:checked) .seg-thumb { transform: translateX(100%); }
+.segmented:has(input[value="inter"]:checked) .seg-thumb { transform: translateX(200%); }
+/* Each font's name in that font. */
+.segmented.fonts label { padding: 0 11px; font-size: 13.5px; }
+.font-playpen { font-family: var(--font-playpen); }
+.font-shantell { font-family: var(--font-shantell); }
+.font-inter { font-family: var(--font-inter); }
 
 .switch {
   position: relative;
@@ -1067,7 +1181,7 @@ p.help:empty { display: none; }
 .device:hover:not(:has(input:disabled)) { background: var(--sunken); }
 .device:has(input:checked) { background: color-mix(in oklab, var(--ink) 6%, transparent); }
 .device input { grid-row: span 2; margin: 0; accent-color: var(--ink); }
-.device-name { overflow: hidden; font-weight: 550; text-overflow: ellipsis; white-space: nowrap; }
+.device-name { overflow: hidden; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
 .device-tag { color: var(--muted); font-size: 12px; white-space: nowrap; }
 .device-tag.on { color: var(--ok); font-weight: 600; }
 .device-tag.warn { color: var(--warn-text); }
@@ -1111,7 +1225,7 @@ p.help:empty { display: none; }
 }
 .gate-card { width: min(360px, 100%); }
 .gate-brand { display: block; margin-bottom: 28px; text-align: center; }
-.gate-title { margin: 0; font-size: 22px; font-weight: 650; letter-spacing: -0.015em; text-align: center; text-wrap: balance; }
+.gate-title { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.015em; text-align: center; text-wrap: balance; }
 .gate-sub { margin: 8px 0 24px; color: var(--muted); text-align: center; text-wrap: pretty; overflow-wrap: anywhere; }
 .gate-sub:empty { display: none; }
 .gate-step + .gate-step { margin-top: 0; }
@@ -1149,7 +1263,7 @@ p.help:empty { display: none; }
 
 .gate-form { display: grid; gap: 12px; }
 .field { display: grid; gap: 5px; }
-.field-label { font-size: 13px; font-weight: 550; }
+.field-label { font-size: 13px; font-weight: 500; }
 .field-input { height: 38px; font: inherit; }
 .field-input:focus-visible { outline: none; border-color: var(--text); }
 .gate-submit { width: 100%; height: 40px; margin-top: 4px; }
@@ -1204,16 +1318,16 @@ p.help:empty { display: none; }
     bottom: 0;
     left: 0;
     z-index: 6;
-    width: min(var(--transcript-w, 340px), 86vw);
+    width: min(var(--transcript-w, 380px), 86vw);
     box-shadow: var(--shadow);
   }
   .splitter { display: none; }
 }
 
 @media (max-width: 680px) {
-  .para { grid-template-columns: 44px minmax(0, 1fr); }
-  .wave span:nth-child(-n + 10) { display: none; }
+  .session { display: none; }
+  .transcript { padding-right: 16px; padding-left: 16px; }
   .dock-status { max-width: 220px; }
-  .file-name { max-width: 120px; }
+  .file-name { display: none; }
   .seek { width: 90px; flex-basis: 90px; }
 }

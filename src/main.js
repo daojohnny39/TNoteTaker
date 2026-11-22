@@ -51,13 +51,14 @@ const UPDATE_CHECK_EVERY = 60_000;
 // Switching back to the window checks again, at most this often.
 const FOCUS_CHECK_GAP = 15_000;
 // Window background before the page paints; matches --bg in styles.css.
-const WINDOW_BACKGROUND = { light: '#fbfaf7', dark: '#141210' };
+const WINDOW_BACKGROUND = { light: '#f5f4f0', dark: '#121211' };
 // Height of the top bar (.topbar in styles.css). On macOS the window has no
 // title bar, and the traffic lights sit in the top bar instead.
 const TOP_BAR_HEIGHT = 52;
 const THEMES = ['system', 'light', 'dark'];
 const MAX_SAVE_CHARS = 50_000_000;
 const NOTES_PROVIDERS = ['claude', 'openai'];
+const NOTE_FONTS = ['playpen', 'shantell', 'inter'];
 const NOTES_TIMEOUT = 90_000;
 const MAX_NOTES_PROMPT = 40_000;
 
@@ -168,6 +169,8 @@ function cleanPrefs(input) {
   // The transcript column next to the notes: shown or not, and how wide.
   if (typeof input.transcriptOpen === 'boolean') out.transcriptOpen = input.transcriptOpen;
   if (Number.isFinite(input.transcriptWidth)) out.transcriptWidth = Math.round(Math.min(640, Math.max(240, input.transcriptWidth)));
+  // The font notes are written in.
+  if (NOTE_FONTS.includes(input.noteFont)) out.noteFont = input.noteFont;
   return out;
 }
 
@@ -184,7 +187,8 @@ function loadPrefs() {
     notesEnabled: true,
     notesProvider: '',
     transcriptOpen: true,
-    transcriptWidth: 340,
+    transcriptWidth: 380,
+    noteFont: 'playpen',
   };
   try {
     const saved = cleanPrefs(JSON.parse(fs.readFileSync(prefsFile(), 'utf8')));
@@ -298,11 +302,12 @@ async function saveNotes({ html, name } = {}) {
   return { ok: true, name: path.basename(filePath) };
 }
 
-// The handwriting fonts, for embedding in saved notes.
-async function noteFonts() {
+// Font files from renderer/fonts, by name, for embedding in saved notes.
+async function noteFonts(files) {
   const dir = path.join(__dirname, 'renderer', 'fonts');
   const out = {};
-  for (const file of ['Caveat.ttf', 'PatrickHand.ttf', 'ComicMono.ttf']) {
+  const names = Array.isArray(files) ? files.filter((f) => typeof f === 'string' && /^[A-Za-z0-9-]+\.(woff2|ttf)$/.test(f)).slice(0, 12) : [];
+  for (const file of names) {
     try {
       out[file] = (await fs.promises.readFile(path.join(dir, file))).toString('base64');
     } catch {
@@ -618,8 +623,8 @@ async function readStartupFile() {
 
 function createWindow() {
   win = new BrowserWindow({
-    width: 1040,
-    height: 760,
+    width: 1200,
+    height: 780,
     minWidth: 560,
     minHeight: 420,
     title: 'TNoteTaker',
@@ -686,7 +691,7 @@ app.whenReady().then(() => {
   ipcMain.handle('notes:write', (_event, request) => writeNotes(request));
   ipcMain.handle('notes:cancel', (_event, id) => cancelNotes(id));
   ipcMain.handle('notes:save', (_event, request) => saveNotes(request));
-  ipcMain.handle('notes:fonts', () => noteFonts());
+  ipcMain.handle('notes:fonts', (_event, files) => noteFonts(files));
   ipcMain.handle('account:status', () => account.status());
   ipcMain.handle('account:google', () => account.signInWithGoogle());
   ipcMain.handle('account:reopen', () => account.reopenGooglePage());

@@ -1084,6 +1084,14 @@ const transcript = {
     return `Lecture ${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}.${pad(d.getMinutes())}`;
   },
 
+  // What the top bar calls this lecture: its file's name, or when it began.
+  displayName() {
+    if (this.source) return this.source.replace(/\.[^.]+$/, '');
+    if (!this.startedAt) return '';
+    const when = this.startedAt.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    return `Lecture, ${when}`;
+  },
+
   passStats(ms, seconds, where) {
     lastPass = { ms, seconds, where };
     renderStats();
@@ -1192,7 +1200,8 @@ let prefs = {
   notesEnabled: true,
   notesProvider: '',
   transcriptOpen: true,
-  transcriptWidth: 340,
+  transcriptWidth: 380,
+  noteFont: 'playpen',
 };
 
 // Settings start in a simple view: plain words, without the technical details.
@@ -1251,6 +1260,8 @@ function refreshControls() {
 
   $('dock-live').hidden = mode !== 'mic';
   $('dock-file').hidden = mode !== 'file';
+  $('listening').hidden = !live;
+  $('listening-text').textContent = mode === 'file' ? 'Transcribing…' : 'Listening…';
   if (mode === 'file') $('file-name').textContent = fileName;
   if (!live) resetWave();
 
@@ -1312,6 +1323,10 @@ function renderToolbar() {
   document.body.classList.toggle('has-audio', hasAudio);
   $('copy-notes-btn').disabled = !board.hasNotes;
   $('save-notes-btn').disabled = !board.hasNotes;
+  const name = transcript.displayName();
+  $('session').hidden = !name;
+  $('session-name').textContent = name;
+  $('session-name').title = name;
 }
 
 // What the page says before there's any text.
@@ -2292,7 +2307,19 @@ $('notice-close').addEventListener('click', () => showNotice(''));
 // Preferences (stored by the main process, which also applies the theme).
 
 const themeInputs = [...document.querySelectorAll('input[name="theme"]')];
+const noteFontInputs = [...document.querySelectorAll('input[name="note-font"]')];
+const NOTE_FONTS = ['playpen', 'shantell', 'inter'];
 let themeFadeTimer = null;
+
+// The notes font: set on the root element for notes.css, and the page is drawn
+// again in it.
+function applyNoteFont() {
+  const font = NOTE_FONTS.includes(prefs.noteFont) ? prefs.noteFont : 'playpen';
+  for (const input of noteFontInputs) input.checked = input.value === font;
+  if (document.documentElement.dataset.noteFont === font) return;
+  document.documentElement.dataset.noteFont = font;
+  board.restyle();
+}
 let shownAdvanced = null; // which Settings view is on screen: true for advanced
 
 function renderPrefs() {
@@ -2302,6 +2329,7 @@ function renderPrefs() {
   $('share-toggle').checked = prefs.shareEngine !== false;
   $('advanced-toggle').checked = advanced();
   $('notes-toggle').checked = prefs.notesEnabled !== false;
+  applyNoteFont();
   applyTranscriptLayout();
   syncNotes();
   if (voices.enabled !== (prefs.filterVoices !== false)) transcript.renderTurns(voices.setEnabled(prefs.filterVoices !== false));
@@ -2335,6 +2363,7 @@ for (const input of themeInputs) {
     setPrefs({ theme: input.value });
   });
 }
+for (const input of noteFontInputs) input.addEventListener('change', () => setPrefs({ noteFont: input.value }));
 $('stats-toggle').addEventListener('change', (event) => setPrefs({ showStats: event.target.checked }));
 $('advanced-toggle').addEventListener('change', (event) => setPrefs({ advancedSettings: event.target.checked }));
 $('notes-toggle').addEventListener('change', (event) => setPrefs({ notesEnabled: event.target.checked }));
@@ -3112,7 +3141,7 @@ function renderNotesUi() {
     line = prefs.notesEnabled === false ? 'Off' : '';
     kind = 'off';
   } else if (state === 'writing') {
-    line = 'Writing…';
+    line = 'Writing notes';
   } else if (state === 'error') {
     line = say(`Couldn’t reach ${aiAccounts[account].name}. Trying again shortly.`, `${cleanRemoteError(message)} Trying again shortly.`);
   } else if (mode !== 'idle') {
@@ -3249,6 +3278,37 @@ $('copy-notes-btn').addEventListener('click', async () => {
   copyNotesTimer = setTimeout(() => button.classList.remove('done'), 1500);
 });
 
+// The @font-face rules a saved page needs (the notes font and the code font),
+// with each font file in them, so it looks the same on any computer.
+async function savedFontFaces(noteFont) {
+  const families = new Set([{ shantell: 'TNT Shantell', inter: 'TNT Inter' }[noteFont] || 'TNT Playpen', 'TNT Mono']);
+  const faces = [];
+  for (const sheet of document.styleSheets) {
+    let rules = [];
+    try {
+      rules = [...sheet.cssRules];
+    } catch {
+      continue;
+    }
+    for (const rule of rules) {
+      if (!(rule instanceof CSSFontFaceRule)) continue;
+      const family = rule.style.getPropertyValue('font-family').replace(/["']/g, '').trim();
+      const file = /url\(["']?(?:[^"')]*\/)?([^"')/]+)["']?\)/.exec(rule.style.getPropertyValue('src'))?.[1];
+      if (families.has(family) && file && !faces.some((f) => f.file === file && f.family === family)) faces.push({ family, file, rule });
+    }
+  }
+  const data = await window.tnt.getNoteFonts([...new Set(faces.map((f) => f.file))]);
+  return faces
+    .filter((f) => data[f.file])
+    .map(({ family, file, rule }) => {
+      const woff2 = file.endsWith('.woff2');
+      const range = rule.style.getPropertyValue('unicode-range');
+      const weight = rule.style.getPropertyValue('font-weight');
+      return `@font-face{font-family:"${family}";src:url(data:font/${woff2 ? 'woff2' : 'ttf'};base64,${data[file]}) format("${woff2 ? 'woff2' : 'truetype'}");${weight ? `font-weight:${weight};` : ''}${range ? `unicode-range:${range};` : ''}}`;
+    })
+    .join('\n');
+}
+
 // The notes styles, so a saved page looks like the app's.
 function notesCss() {
   const sheet = [...document.styleSheets].find((s) => /notes\.css$/.test(s.href || ''));
@@ -3262,8 +3322,9 @@ function notesCss() {
 $('save-notes-btn').addEventListener('click', async () => {
   let result;
   try {
-    const fonts = await window.tnt.getNoteFonts();
-    const html = board.toHTML({ title: transcript.title('notes'), css: notesCss(), fonts });
+    const noteFont = document.documentElement.dataset.noteFont || 'playpen';
+    const faces = await savedFontFaces(noteFont);
+    const html = board.toHTML({ title: transcript.title('notes'), css: notesCss(), faces, noteFont });
     result = await window.tnt.saveNotes(html, transcript.title('notes'));
   } catch (err) {
     result = { ok: false, message: cleanRemoteError(err) };
@@ -3289,7 +3350,7 @@ function setTranscriptOpen(open) {
   }
 }
 
-function applyTranscriptLayout(width = prefs.transcriptWidth || 340) {
+function applyTranscriptLayout(width = prefs.transcriptWidth || 380) {
   document.documentElement.style.setProperty('--transcript-w', `${width}px`);
   const open = transcriptOpen();
   document.body.classList.toggle('transcript-closed', !open);
@@ -3336,14 +3397,14 @@ $('splitter').addEventListener('keydown', (event) => {
   if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
   event.preventDefault();
   const [min, max] = widthLimits();
-  const width = Math.min(max, Math.max(min, (prefs.transcriptWidth || 340) + (event.key === 'ArrowRight' ? 20 : -20)));
+  const width = Math.min(max, Math.max(min, (prefs.transcriptWidth || 380) + (event.key === 'ArrowRight' ? 20 : -20)));
   setPrefs({ transcriptWidth: width });
 });
 
 // ---------------------------------------------------------------------------
 // Live readouts: level bars, timer, file progress, lag and playback, a few times a second.
 
-const WAVE_BARS = 24;
+const WAVE_BARS = 4;
 const waveBars = Array.from({ length: WAVE_BARS }, () => document.createElement('span'));
 $('wave').append(...waveBars);
 const waveLevels = new Array(WAVE_BARS).fill(0);
@@ -3356,10 +3417,12 @@ function resetWave() {
 setInterval(() => {
   const shown = Math.min(1, Math.sqrt(level) * 2.2);
   level *= 0.6;
-  if (mode === 'mic') {
+  if (mode !== 'idle') {
     waveLevels.push(shown);
     waveLevels.shift();
-    waveLevels.forEach((v, i) => (waveBars[i].style.transform = `scaleY(${(0.1 + v * 0.9).toFixed(3)})`));
+    waveLevels.forEach((v, i) => (waveBars[i].style.transform = `scaleY(${(0.2 + v * 0.8).toFixed(3)})`));
+  }
+  if (mode === 'mic') {
     $('timer').textContent = formatTime(transcriber.elapsedSeconds);
   } else if (mode === 'file') {
     const position = Math.min(audio.filePosition, audio.fileDuration || 0);

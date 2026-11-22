@@ -1,42 +1,61 @@
-/* The notes page: handwriting on dotted paper. notes.js draws into it.
-   Fonts: Caveat and Patrick Hand (SIL Open Font License), Comic Mono (MIT);
-   licenses in fonts/. */
+/* The notes page: notes on cards, written in by a pencil. notes.js draws into it.
+   Fonts: Playpen Sans, Shantell Sans and Inter (SIL Open Font License; Inter's
+   @font-face is in styles.css) for the notes, Comic Mono (MIT) for code;
+   licenses in fonts/. Settings picks the notes font, which sets data-note-font
+   on the root element. */
 
-@font-face { font-family: "TNT Hand"; src: url("fonts/Caveat.ttf") format("truetype"); font-weight: 400 700; font-display: block; }
-@font-face { font-family: "TNT Print"; src: url("fonts/PatrickHand.ttf") format("truetype"); font-display: block; }
+@font-face { font-family: "TNT Playpen"; src: url("fonts/PlaypenSans-latin.woff2") format("woff2"); font-weight: 100 800; font-display: block; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: "TNT Playpen"; src: url("fonts/PlaypenSans-latin-ext.woff2") format("woff2"); font-weight: 100 800; font-display: block; unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF; }
+@font-face { font-family: "TNT Playpen"; src: url("fonts/PlaypenSans-greek.woff2") format("woff2"); font-weight: 100 800; font-display: block; unicode-range: U+0370-0377, U+037A-037F, U+0384-038A, U+038C, U+038E-03A1, U+03A3-03FF; }
+@font-face { font-family: "TNT Shantell"; src: url("fonts/ShantellSans-latin.woff2") format("woff2"); font-weight: 300 800; font-display: block; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
+@font-face { font-family: "TNT Shantell"; src: url("fonts/ShantellSans-latin-ext.woff2") format("woff2"); font-weight: 300 800; font-display: block; unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF; }
 @font-face { font-family: "TNT Mono"; src: url("fonts/ComicMono.ttf") format("truetype"); font-display: block; }
 
 :root {
-  /* The page is the app's own background (--bg in styles.css), so the notes sit
-     in the window like the transcript does; the ink is close to the app's text.
-     Literal values, not var(--bg), so a saved page keeps them. */
-  --paper: oklch(0.984 0.004 85);
-  --paper-dot: oklch(0.885 0.006 85);
-  --pen: oklch(0.27 0.012 70);
-  --pen-soft: oklch(0.49 0.012 70);
+  /* The page is a shade lighter than the window around it. Literal values,
+     not styles.css variables, so a saved page keeps them. */
+  --paper: #fffefb;
+  --pen: #1f1d1a;
+  --pen-soft: #4a4741;
+  --pen-faint: #6a665e; /* labels, markers, a diagram's arrows */
   --pen-red: oklch(0.55 0.15 35);
   --pen-green: oklch(0.49 0.09 155);
-  --highlight: oklch(0.92 0.13 98 / 0.78);
-  --code-tint: oklch(0.952 0.005 85 / 0.85);
-  --pick: oklch(0.27 0.012 70 / 0.6); /* selection ring (3:1 or more on the page) */
-  --pick-strong: oklch(0.27 0.012 70 / 0.75);
-  --hand: "TNT Hand", "Segoe Print", "Bradley Hand", cursive;
-  --print: "TNT Print", "Segoe Print", "Bradley Hand", cursive;
-  --hand-mono: "TNT Mono", "Cascadia Mono", "SF Mono", ui-monospace, monospace;
+  --card: #f3f1ec; /* definitions and formulas */
+  --card-line: #e6e3dc;
+  --highlight: rgb(247 208 82 / 0.42);
+  --code-tint: #f3f1ec;
+  --pick: oklch(0.27 0.012 70 / 0.5); /* selection ring (3:1 or more on the page) */
+  --pick-strong: oklch(0.27 0.012 70 / 0.7);
+  --font-playpen: "TNT Playpen", "Segoe Print", "Bradley Hand", system-ui, sans-serif;
+  --font-shantell: "TNT Shantell", "Segoe Print", "Bradley Hand", system-ui, sans-serif;
+  --font-inter: "TNT Inter", "Segoe UI Variable Text", "Segoe UI", -apple-system, system-ui, sans-serif;
+  --label-font: var(--font-inter);
+  /* The notes font (Settings): Playpen Sans unless another is picked. */
+  --note-font: var(--font-playpen);
+  --note-size: 17px;
+  --note-mono: "TNT Mono", "Cascadia Mono", "SF Mono", ui-monospace, monospace;
+}
+:root[data-note-font="shantell"] { --note-font: var(--font-shantell); }
+:root[data-note-font="inter"] {
+  --note-font: var(--font-inter);
+  --note-size: 16px;
+  --note-mono: "Cascadia Mono", "SF Mono", Consolas, ui-monospace, monospace;
 }
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --paper: oklch(0.185 0.006 70);
-    --paper-dot: oklch(0.285 0.008 70);
-    --pen: oklch(0.92 0.006 85);
-    --pen-soft: oklch(0.71 0.01 80);
+    --paper: #181816;
+    --pen: #ece9e3;
+    --pen-soft: #b9b5ac;
+    --pen-faint: #949087;
     --pen-red: oklch(0.74 0.13 40);
     --pen-green: oklch(0.77 0.1 155);
-    --highlight: oklch(0.72 0.13 95 / 0.36);
-    --code-tint: oklch(0.245 0.007 70 / 0.9);
-    --pick: oklch(0.93 0.006 85 / 0.5);
-    --pick-strong: oklch(0.93 0.006 85 / 0.7);
+    --card: #20201d;
+    --card-line: #2a2926;
+    --highlight: rgb(222 190 90 / 0.24);
+    --code-tint: #20201d;
+    --pick: oklch(0.93 0.006 85 / 0.45);
+    --pick-strong: oklch(0.93 0.006 85 / 0.65);
   }
 }
 
@@ -57,13 +76,11 @@
 
 .page {
   position: relative;
-  width: 960px; /* PAGE_W in notes.js; scaled to the pane with zoom */
+  width: 960px; /* PAGE_W in notes.js; scaled to the pane with zoom, and centered */
   min-height: 100%;
-  background-image: radial-gradient(circle at 1px 1px, var(--paper-dot) 1px, transparent 1.5px);
-  background-size: 26px 26px;
-  background-position: 13px 13px;
+  margin: 0 auto;
   color: var(--pen);
-  font-family: var(--hand);
+  font-family: var(--note-font);
   -webkit-font-smoothing: antialiased;
 }
 
@@ -75,12 +92,13 @@
 /* ---------------------------------------------------------------------------
    Sections */
 
-.section-head { position: absolute; z-index: 1; }
+/* Lined up with the notes' text, inside their padding. */
+.section-head { position: absolute; z-index: 1; padding: 0 24px; }
 .section-title {
   margin: 0;
   overflow-wrap: anywhere;
-  font: 700 46px/1.08 var(--hand);
-  letter-spacing: 0.005em;
+  font: 600 28px/1.2 var(--note-font);
+  letter-spacing: -0.01em;
 }
 .section-title[contenteditable="plaintext-only"] {
   outline: none;
@@ -88,25 +106,28 @@
   background: color-mix(in oklab, var(--pen) 7%, transparent);
   cursor: text;
 }
-.section-rule { display: block; margin: -2px 0 0 -4px; overflow: visible; }
-.page .section-rule path { stroke: var(--pen-red); stroke-width: 2.6; opacity: 0.85; }
+.section-rule { display: block; margin: 4px 0 0 -2px; overflow: visible; }
+.page .section-rule path { stroke: var(--pen-faint); stroke-width: 1.6; opacity: 0.6; }
 
 /* ---------------------------------------------------------------------------
-   Notes */
+   Notes: a card each. Definitions and formulas are shaded; the rest show their
+   card on hover. */
 
 .note {
   position: absolute;
   z-index: 2;
-  padding: 6px 10px 8px;
-  border-radius: 12px;
+  padding: 22px 24px 24px;
+  border-radius: 14px;
   color: var(--pen);
   cursor: grab;
   outline: none;
   user-select: none;
   transition: box-shadow 160ms, background-color 160ms, opacity 220ms, transform 220ms var(--ease-out), filter 220ms;
 }
+.note[data-type="definition"],
+.note[data-type="equation"] { background: var(--card); }
 @media (hover: hover) {
-  .note:hover:not(.selected):not(.editing) { box-shadow: 0 0 0 1.5px color-mix(in oklab, var(--pen) 18%, transparent); }
+  .note:hover:not(.selected):not(.editing) { box-shadow: inset 0 0 0 1px var(--card-line); }
 }
 /* Sliding into a new spot when something above it changed (notes.js glide()). */
 .note.gliding,
@@ -116,7 +137,7 @@
 .note.dragging {
   z-index: 6;
   cursor: grabbing;
-  background: color-mix(in oklab, var(--paper) 92%, transparent);
+  background: color-mix(in oklab, var(--paper) 94%, transparent);
   box-shadow: 0 0 0 1.5px var(--pick-strong), 0 18px 36px -16px oklch(0.2 0.01 70 / 0.45);
   transform: rotate(-0.5deg) scale(1.01);
   transition: box-shadow 160ms, transform 160ms var(--ease-out);
@@ -128,87 +149,134 @@
   background: var(--paper);
   box-shadow: 0 0 0 1.5px var(--pick-strong), 0 10px 30px -14px oklch(0.2 0.01 70 / 0.35);
 }
+.note.dragging:is([data-type="definition"], [data-type="equation"]),
+.note.editing:is([data-type="definition"], [data-type="equation"]) { background: var(--card); }
 .note.redrawing { opacity: 0.4; animation: breathe 1.4s ease-in-out infinite; }
 .note.erasing { opacity: 0; filter: blur(3px); transform: scale(0.98); pointer-events: none; }
 .note:focus-visible { box-shadow: 0 0 0 2px var(--pick-strong); }
 
 .note-inner { position: relative; }
+/* What kind of note it is, in small capitals above the title. */
+.note-kind {
+  display: block;
+  margin: 0 0 10px;
+  color: var(--pen-faint);
+  font: 600 11px/1.2 var(--label-font);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.note[data-type="tip"] .note-kind { color: var(--pen-red); }
 .note-title {
   position: relative;
-  margin: 0 0 3px;
+  margin: 0 0 10px;
   overflow-wrap: anywhere;
-  font: 700 30px/1.12 var(--hand);
+  font: 600 22px/1.3 var(--note-font);
+  letter-spacing: -0.005em;
 }
-.note-body { font: 400 25px/1.27 var(--hand); overflow-wrap: anywhere; }
+.note-body { font: 400 var(--note-size)/1.62 var(--note-font); overflow-wrap: anywhere; text-wrap: pretty; }
 .note-text p,
-.note-caption p { margin: 0 0 4px; }
-.note-caption { margin-top: 4px; font-size: 22px; color: var(--pen-soft); }
-.note b { font-weight: 700; }
+.note-caption p { margin: 0 0 8px; }
+.note-text > :last-child,
+.note-caption > :last-child { margin-bottom: 0; }
+.note-caption { margin-top: 8px; font-size: 0.9em; color: var(--pen-soft); }
+.note b { font-weight: 600; }
 .note i { font-style: normal; color: var(--pen-soft); }
 .note u { text-decoration-thickness: 1.5px; text-underline-offset: 3px; }
-.note code { font: 0.76em var(--hand-mono); }
+.note code { font: 0.82em var(--note-mono); }
 .note sub,
 .note sup { font-size: 0.7em; }
+.note[data-type="question"] b { color: var(--pen-faint); }
 
 /* The highlighter, swept over the words after they're written. */
 .note mark,
 .note .marker {
   padding: 0 3px;
   margin: 0 -1px;
-  border-radius: 3px 8px 4px 9px;
+  border-radius: 4px;
   background-color: transparent;
   background-image: linear-gradient(var(--highlight), var(--highlight));
   background-repeat: no-repeat;
-  background-position: 0 55%;
-  background-size: 100% 78%;
+  background-position: 0 50%;
+  background-size: 100% 100%;
   color: inherit;
   -webkit-box-decoration-break: clone;
   box-decoration-break: clone;
 }
-.note .marker.unmarked { background-size: 0% 78%; }
+.note .marker.unmarked { background-size: 0% 100%; }
 
-/* Lists, with bullets and numbers drawn by hand. */
+/* Lists: a short dash for each bullet, and numbers, in the margin. */
 .note ul,
-.note ol { margin: 0 0 2px; padding: 0; list-style: none; }
-.note li { position: relative; margin: 1px 0; padding-left: 22px; }
-.note ol > li { padding-left: 30px; }
-.note li li { font-size: 0.92em; }
-.note .bullet { position: absolute; left: 1px; top: 0.4em; overflow: visible; }
-.note .bullet path { stroke-width: 2.4; }
-.note .num { position: absolute; left: 0; top: 0; font-weight: 700; }
+.note ol { margin: 2px 0 8px; padding: 0; list-style: none; }
+.note .note-text > ul:last-child,
+.note .note-text > ol:last-child { margin-bottom: 0; }
+.note li { position: relative; margin: 0 0 8px; padding-left: 26px; }
+.note li:last-child { margin-bottom: 0; }
+.note li li { font-size: 0.94em; }
+.note li ul,
+.note li ol { margin: 6px 0 0; }
+.note .bullet { position: absolute; left: 1px; top: 0.42em; overflow: visible; color: var(--pen-faint); }
+.note .bullet path { stroke-width: 1.8; }
+.note .num { position: absolute; left: 0; top: 0; color: var(--pen-faint); font-weight: 600; }
 /* While editing, new lines get plain marks until the note is drawn again. */
 .note.editing .bullet,
 .note.editing .num { display: none; }
-.note.editing ul > li::before { content: "–"; position: absolute; left: 3px; }
+.note.editing ul > li::before { content: "–"; position: absolute; left: 3px; color: var(--pen-faint); }
 .note.editing ol { counter-reset: step; }
 .note.editing ol > li { counter-increment: step; }
-.note.editing ol > li::before { content: counter(step) "."; position: absolute; left: 0; font-weight: 700; }
+.note.editing ol > li::before { content: counter(step) "."; position: absolute; left: 0; color: var(--pen-faint); font-weight: 600; }
 .note [contenteditable] { outline: none; cursor: text; }
 .note [contenteditable][data-placeholder]:empty::before { content: attr(data-placeholder); opacity: 0.45; }
 
-/* Decorations positioned over a note: boxes and underlines. */
-.box-svg,
-.underline-svg { position: absolute; overflow: visible; pointer-events: none; }
+/* Decorations positioned over a note. */
+.box-svg { position: absolute; overflow: visible; pointer-events: none; }
 .box-svg path { stroke-width: 1.9; }
-.page .underline-svg path { stroke-width: 2; opacity: 0.55; }
-.note[data-type="definition"] .box-svg path { stroke: var(--pen-soft); }
-.note[data-type="definition"] .note-inner { padding: 2px 4px; }
 
 /* Types */
-.note[data-type="tip"] { color: var(--pen-red); }
-.tip-star { position: absolute; left: -20px; top: 8px; overflow: visible; }
-.tip-star path { stroke-width: 2; }
-.note[data-type="example"] .note-tag { color: var(--pen-green); }
-.note[data-type="question"] b { color: var(--pen-red); }
-.note[data-type="equation"] .note-text > p { font-size: 22px; color: var(--pen-soft); }
-/* Room for the box drawn around the first formula. */
-.note[data-type="equation"] .note-text > .mx-display:first-child { margin-top: 14px; margin-bottom: 14px; margin-left: 12px; }
+.note[data-type="equation"] .note-text > p { font-size: 0.9em; color: var(--pen-soft); }
+.note[data-type="equation"] .note-text > .mx-display:first-child { margin-top: 2px; }
+
+/* Shown on hover: Rewrite with the AI, and a handle that drags the note. */
+.note-tools {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 1;
+  display: flex;
+  gap: 2px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 150ms;
+}
+@media (hover: hover) {
+  .note:hover .note-tools { opacity: 1; pointer-events: auto; }
+}
+.note.editing .note-tools,
+.note.dragging .note-tools,
+.note.redrawing .note-tools,
+.note.resizing .note-tools { display: none; }
+.note-tool {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: none;
+  color: var(--pen-faint);
+  cursor: pointer;
+  transition: background-color 150ms, color 150ms;
+}
+.note-tool:hover { background: color-mix(in oklab, var(--pen) 8%, transparent); color: var(--pen); }
+.note-tool.grip { cursor: grab; }
+.note-tool svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+.note-tool.grip svg { fill: currentColor; stroke: none; }
 
 /* ---------------------------------------------------------------------------
-   Formulas (notes.js lays out a small part of LaTeX in handwriting) */
+   Formulas (notes.js lays out a small part of LaTeX in the notes font) */
 
-.mx { font-family: var(--hand); white-space: nowrap; }
-.mx-display { display: block; width: fit-content; max-width: 100%; margin: 6px 0 8px 6px; overflow-x: auto; font-size: 32px; line-height: 1.3; }
+.mx { font-family: var(--note-font); white-space: nowrap; }
+.mx-display { display: block; width: fit-content; max-width: 100%; margin: 6px 0 10px; overflow-x: auto; font-size: 25px; line-height: 1.35; }
 .mx-row { display: inline; }
 .mx-num { font-variant-numeric: lining-nums; }
 .mx-op { margin: 0 0.16em; }
@@ -247,16 +315,16 @@
 .diagram,
 .chart { position: relative; margin: 4px auto 2px; }
 .ink-svg { position: absolute; top: 0; left: 0; overflow: visible; pointer-events: none; }
-.ink-svg path { stroke-width: 1.9; }
-.ink-svg .hatch { stroke-width: 1.15; opacity: 0.5; }
-.ink-svg .series { stroke-width: 2.3; }
-.ink-svg .edge path { stroke: var(--pen-soft); }
+.ink-svg path { stroke-width: 1.7; }
+.ink-svg .hatch { stroke-width: 1.1; opacity: 0.45; }
+.ink-svg .series { stroke-width: 2.2; }
+.ink-svg .edge path { stroke: var(--pen-faint); }
 .diagram-label {
   position: absolute;
   display: grid;
   place-items: center;
   padding: 0 6px;
-  font: 20px/24px var(--print); /* LABEL_FONT and LABEL_LINE in notes.js */
+  font: 16px/22px var(--note-font); /* LABEL_SIZE and LABEL_LINE in notes.js */
   text-align: center;
   overflow-wrap: anywhere;
 }
@@ -267,38 +335,37 @@
   border-radius: 4px;
   background: color-mix(in oklab, var(--paper) 85%, transparent);
   color: var(--pen-soft);
-  font: 17px/19px var(--print); /* EDGE_FONT in notes.js */
+  font: 13.5px/18px var(--note-font); /* EDGE_SIZE in notes.js */
   white-space: nowrap;
 }
-.chart-tick { position: absolute; color: var(--pen-soft); font: 15px/24px var(--print); text-align: right; }
-.chart-value { position: absolute; width: 80px; font: 16px/24px var(--print); text-align: center; }
-.chart-label { position: absolute; color: var(--pen-soft); font: 15px/17px var(--print); text-align: center; overflow-wrap: anywhere; }
-.chart-axis-title { position: absolute; color: var(--pen-soft); font: 16px/20px var(--print); white-space: nowrap; }
+.note[data-type="definition"] .diagram-edge-label,
+.note[data-type="equation"] .diagram-edge-label { background: color-mix(in oklab, var(--card) 85%, transparent); }
+.chart-tick { position: absolute; color: var(--pen-soft); font: 13px/24px var(--note-font); text-align: right; }
+.chart-value { position: absolute; width: 80px; font: 14px/24px var(--note-font); text-align: center; }
+.chart-label { position: absolute; color: var(--pen-soft); font: 13px/17px var(--note-font); text-align: center; overflow-wrap: anywhere; } /* CHART_LABEL_SIZE in notes.js */
+.chart-axis-title { position: absolute; color: var(--pen-soft); font: 13.5px/20px var(--note-font); white-space: nowrap; }
 .chart-y-title { top: -4px; left: 62px; }
 .chart-x-title { right: 18px; }
-.chart-legend { position: absolute; font: 19px/24px var(--print); white-space: nowrap; }
+.chart-legend { position: absolute; font: 15.5px/24px var(--note-font); white-space: nowrap; }
 .chart-legend-num,
-.chart-pie-num { color: var(--pen-red); font-weight: 700; }
-.chart-pie-num { position: absolute; width: 20px; font: 20px/26px var(--print); text-align: center; }
+.chart-pie-num { color: var(--pen-red); font-weight: 600; }
+.chart-pie-num { position: absolute; width: 20px; font: 16px/26px var(--note-font); text-align: center; }
 
 /* Code */
-.code-box { position: relative; margin: 8px 2px 4px; padding: 10px 14px; border-radius: 8px; background: var(--code-tint); }
-.code-box pre { margin: 0; overflow-x: auto; font: 15.5px/1.5 var(--hand-mono); white-space: pre; }
-.code-box .box-svg { top: -4px; left: -4px; }
-/* While the code is edited its box would lag behind; it's drawn again on Done. */
-.note.editing .code-box .box-svg { display: none; }
-.code-box .box-svg path { stroke: var(--pen-soft); stroke-width: 1.6; }
-.code-lang { position: absolute; top: -14px; right: 10px; z-index: 1; padding: 0 6px; background: var(--paper); color: var(--pen-soft); font: 18px/22px var(--hand); }
+.code-box { position: relative; margin: 8px 0 4px; padding: 12px 14px; border-radius: 10px; background: var(--code-tint); }
+.code-box:has(> .code-lang) { padding-top: 28px; }
+.code-box pre { margin: 0; overflow-x: auto; font: 14.5px/1.55 var(--note-mono); white-space: pre; }
+.code-lang { position: absolute; top: 10px; right: 12px; z-index: 1; color: var(--pen-faint); font: 600 10.5px/1.2 var(--label-font); letter-spacing: 0.08em; text-transform: uppercase; }
 
 /* Tables, with a hand-drawn grid */
 .hand-table { position: relative; display: inline-block; max-width: 100%; margin: 6px 0; }
-.hand-table table { border-collapse: collapse; font: 21px/1.2 var(--hand); }
+.hand-table table { border-collapse: collapse; font: 16px/1.4 var(--note-font); }
 .hand-table td,
-.hand-table th { padding: 6px 12px; overflow-wrap: normal; text-align: left; vertical-align: top; }
-.hand-table th { font-weight: 700; }
-.grid { position: absolute; top: -4px; left: -4px; overflow: visible; pointer-events: none; }
-.grid path { stroke-width: 1.2; opacity: 0.6; }
-.grid .strong { stroke-width: 1.8; opacity: 0.9; }
+.hand-table th { padding: 7px 12px; overflow-wrap: normal; text-align: left; vertical-align: top; }
+.hand-table th { font-weight: 600; }
+.grid { position: absolute; top: -4px; left: -4px; overflow: visible; pointer-events: none; color: var(--pen-faint); }
+.grid path { stroke-width: 1.1; opacity: 0.6; }
+.grid .strong { stroke-width: 1.5; opacity: 0.85; }
 
 /* The pencil that follows the writing. */
 .pen {
