@@ -418,6 +418,8 @@ body.transcript-closed .splitter { display: none; }
   pointer-events: none;
 }
 .pane-float > * { pointer-events: auto; }
+/* Performance stats make the controls taller. */
+body:has(.stats:not([hidden])) .pane-float { bottom: 132px; }
 
 /* What the notes page says before there are notes. */
 .notes-empty {

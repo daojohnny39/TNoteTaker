@@ -3283,7 +3283,8 @@ $('copy-notes-btn').addEventListener('click', async () => {
 // the notes (its basic letters will do), and the code font if there's code.
 async function savedFontFaces(noteFont) {
   const families = new Set([{ shantell: 'TNT Shantell', inter: 'TNT Inter' }[noteFont] || 'TNT Playpen', 'TNT Inter']);
-  if (board.page.querySelector('code, .code-box')) families.add('TNT Mono');
+  // (With Inter, code is in the system's own monospace font.)
+  if (noteFont !== 'inter' && board.page.querySelector('code, .code-box')) families.add('TNT Mono');
   const labelsOnly = noteFont !== 'inter';
   const faces = [];
   for (const sheet of document.styleSheets) {

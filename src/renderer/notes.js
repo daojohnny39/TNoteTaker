@@ -2214,7 +2214,7 @@
     // where you clicked; a box, arrow label, value or chart label is retyped in
     // place; anywhere else on a diagram, chart or formula opens its form.
     editAt(note, e) {
-      if (this.editing === note || e.target.closest('.inline-editing, .note-grip, .note-tool.rewrite')) return;
+      if (this.editing === note || e.target.closest('.inline-editing, .note-grip, .note-tool')) return;
       if (this.asking?.note === note) {
         this.toast?.('The AI is working on this note. Wait for it, or cancel.');
         return;
