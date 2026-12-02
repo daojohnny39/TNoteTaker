@@ -3739,13 +3739,17 @@ async function openLecture(id, { quiet = false } = {}) {
   const shown = lecture;
   await window.tnt.adoptedLecture(id, result.version).catch(() => {});
   shown.adopting = false;
-  // What the list said while it loaded (a newer version, say) is looked at now.
-  if (shown === lecture) applyLibrary(library);
+  if (shown !== lecture) return;
   refreshControls();
   if (scrolled) {
     scroller.scrollTop = scrolled.transcript;
     board.scroller.scrollTop = scrolled.notes;
-  } else {
+  }
+  // What the list said while it loaded (a newer version, say) is looked at
+  // now; that may reload it again, and then this version is done with.
+  applyLibrary(library);
+  if (lecture.stale || shown !== lecture) return;
+  if (!scrolled) {
     board.scroller.focus({ preventScroll: true });
     announce(`Opened ${lectureTitle()}`);
   }

@@ -556,9 +556,11 @@ test('the version open() gives is the one its body is, even if a refresh lands w
   // Opened again from this computer's copy, while a third version arrives.
   edit('third', '2026-12-09T00:00:01Z');
   const opening = library.open(id(1));
+  // The refresh lands while the body is decompressed (the stand-in account
+  // answers in microtasks; Brotli runs on the thread pool).
   library.refresh();
-  const opened = await opening;
   await timers.flush();
+  const opened = await opening;
   assert.deepEqual(opened.data, body('second'));
   assert.equal(opened.version, '2026-12-09T00:00:00Z');
   assert.equal(library.adopted(id(1), opened.version).ok, false);
