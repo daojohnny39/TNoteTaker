@@ -30,6 +30,7 @@ const { createAccount } = require('./account');
 const { createAi } = require('./ai');
 const { SYSTEM_PROMPT: NOTES_SYSTEM_PROMPT } = require('./renderer/notes-core');
 const { createDevices } = require('./devices');
+const { createLibrary } = require('./library');
 const { collectSpecs } = require('./specs');
 const { createUpdater } = require('./updater');
 const { encodeWav, WavWriter } = require('./wav');
@@ -86,6 +87,7 @@ let prefs = null; // loaded once the app is ready
 let ai = null; // AI accounts, created once the app is ready
 let account = null; // the TNoteTaker account, created once the app is ready
 let devices = null; // the account's other computers, created once the app is ready
+let library = null; // saved lectures, created once the app is ready
 let servingBlocker = null; // keeps this computer awake while it runs Whisper for another
 let status = {
   state: 'starting',
@@ -115,6 +117,8 @@ function setStatus(patch) {
 
 const updater = createUpdater({ root: ROOT, updatedFrom, switched, onChange: (update) => send('update:status', update) });
 let lastUpdateCheck = 0;
+let lastLibraryCheck = 0;
+const LIBRARY_CHECK_GAP = 60_000;
 
 function checkForUpdates() {
   lastUpdateCheck = Date.now();
@@ -650,6 +654,11 @@ function createWindow() {
   win.webContents.on('will-navigate', (event) => event.preventDefault());
   win.on('focus', () => {
     if (Date.now() - lastUpdateCheck > FOCUS_CHECK_GAP) checkForUpdates();
+    // Lectures saved on another computer meanwhile; at most once a minute.
+    if (Date.now() - lastLibraryCheck > LIBRARY_CHECK_GAP) {
+      lastLibraryCheck = Date.now();
+      library?.refresh();
+    }
   });
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 }
@@ -705,6 +714,20 @@ app.whenReady().then(() => {
   ipcMain.handle('devices:status', () => devices.status());
   ipcMain.handle('devices:signal', (_event, message) => devices.signal(message));
   ipcMain.handle('devices:serving', (_event, names) => setServing(names));
+  ipcMain.handle('library:status', () => library.status());
+  ipcMain.handle('library:refresh', () => library.refresh());
+  ipcMain.handle('library:save', (_event, request) => library.save(request));
+  ipcMain.handle('library:open', (_event, id) => library.open(id));
+  ipcMain.handle('library:rename', (_event, { id, title } = {}) => library.rename(id, title));
+  ipcMain.handle('library:delete', (_event, id) => library.remove(id));
+  ipcMain.on('library:closing', (event, request) => {
+    try {
+      for (const id of Array.isArray(request?.remove) ? request.remove : []) library.remove(id);
+      if (request?.save) library.saveNow(request.save);
+    } finally {
+      event.returnValue = true;
+    }
+  });
 
   prefs = loadPrefs();
   applyTheme();
@@ -717,6 +740,11 @@ app.whenReady().then(() => {
   });
   devices.update({ sharing: prefs.shareEngine });
   publishSpecs(null, '');
+  library = createLibrary({
+    dataDir: path.join(userData, 'lectures'),
+    getClient: () => account?.client,
+    onChange: (status) => send('library:status', status),
+  });
   account = createAccount({
     dataDir: path.join(userData, 'account'),
     configFile: path.join(__dirname, 'account-config.json'),
@@ -725,9 +753,14 @@ app.whenReady().then(() => {
     focusApp: focusWindow,
     onChange: (next) => {
       send('account:status', next);
-      // Signed in (even offline): find the account's other computers.
-      if (next.state === 'signed-in' || next.state === 'new-password') devices.start(next.user.id);
-      else if (next.state !== 'loading') devices.stop();
+      // Signed in (even offline): find the account's other computers, and its lectures.
+      if (next.state === 'signed-in' || next.state === 'new-password') {
+        library.start(next.user.id);
+        devices.start(next.user.id);
+      } else if (next.state !== 'loading') {
+        library.stop();
+        devices.stop();
+      }
     },
   });
   ai = createAi({

@@ -8,14 +8,16 @@
   <title>TNoteTaker</title>
   <link rel="stylesheet" href="styles.css">
   <link rel="stylesheet" href="notes.css">
+  <link rel="stylesheet" href="home.css">
   <script src="voices.js" defer></script>
+  <script src="library-core.js" defer></script>
   <script src="notes-core.js" defer></script>
   <script src="notes.js" defer></script>
   <script src="recording.js" defer></script>
   <script src="remote.js" defer></script>
   <script src="app.js" defer></script>
 </head>
-<body data-mode="idle">
+<body data-mode="idle" data-view="home">
   <!-- Icons (Lucide, ISC license), used with <use href="#i-…">. -->
   <svg xmlns="http://www.w3.org/2000/svg" hidden>
     <symbol id="i-gear" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></symbol>
@@ -42,6 +44,12 @@
     <symbol id="i-panel" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/><path d="M9 3v18"/></symbol>
     <symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5"/><path d="M12 3v12"/></symbol>
     <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></symbol>
+    <symbol id="i-back" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol>
+    <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></symbol>
+    <symbol id="i-cloud-check" viewBox="0 0 24 24"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/><path d="m9 14 2 2 4-4"/></symbol>
+    <symbol id="i-cloud-off" viewBox="0 0 24 24"><path d="m2 2 20 20"/><path d="M5.78 5.78A7 7 0 0 0 9 19h8.5a4.5 4.5 0 0 0 1.31-.19"/><path d="M21.53 16.5A4.5 4.5 0 0 0 17.5 10h-1.79A7.01 7.01 0 0 0 10 5.07"/></symbol>
+    <symbol id="i-notebook" viewBox="0 0 24 24"><path d="M2 6h4"/><path d="M2 10h4"/><path d="M2 14h4"/><path d="M2 18h4"/><rect width="16" height="20" x="4" y="2" rx="2"/><path d="M9.5 8h5"/><path d="M9.5 12H16"/><path d="M9.5 16H14"/></symbol>
     <symbol id="i-grip" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="9" cy="18" r="1.5"/><circle cx="15" cy="6" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="15" cy="18" r="1.5"/></symbol>
   </svg>
 
@@ -104,15 +112,23 @@
   <div class="app" id="app">
     <header class="topbar">
       <div class="brand">
-        <button id="transcript-toggle" class="icon-btn" title="Hide the transcript" aria-label="Show the transcript"
+        <!-- On the lecture screen: back to the list of lectures. -->
+        <button id="home-btn" class="back-btn lecture-only" title="Back to your lectures">
+          <svg class="i" aria-hidden="true"><use href="#i-back"/></svg><span>Lectures</span>
+        </button>
+        <button id="transcript-toggle" class="icon-btn lecture-only" title="Hide the transcript" aria-label="Show the transcript"
                 aria-controls="transcript-pane" aria-expanded="true">
           <svg class="i" aria-hidden="true"><use href="#i-panel"/></svg>
         </button>
-        <span class="wordmark">TNoteTaker</span>
-        <!-- The lecture on screen: its file's name, or when it began. -->
-        <span class="session" id="session" hidden>
-          <span class="session-slash" aria-hidden="true">/</span>
-          <span class="session-name" id="session-name"></span>
+        <span class="wordmark home-only">TNoteTaker</span>
+        <!-- The lecture on screen: its title (click to rename), and whether it's saved. -->
+        <span class="session lecture-only" id="session">
+          <button class="session-name" id="session-name" title="Rename this lecture"></button>
+          <input class="session-input" id="session-input" type="text" maxlength="200" spellcheck="false"
+                 aria-label="Lecture name" hidden>
+          <span class="save-state" id="save-state" role="status" hidden>
+            <svg class="i" aria-hidden="true"><use id="save-icon" href="#i-cloud-check"/></svg><span id="save-text"></span>
+          </span>
         </span>
         <button id="branch-badge" class="branch-badge" hidden></button>
       </div>
@@ -120,8 +136,8 @@
         <button id="update-btn" class="update-pill" hidden>
           <span class="update-mark" aria-hidden="true"></span><span id="update-label"></span>
         </button>
-        <button id="clear-btn" class="icon-btn" title="Clear the transcript, recording and notes"
-                aria-label="Clear the transcript, recording and notes" disabled>
+        <button id="delete-btn" class="icon-btn lecture-only" title="Delete this lecture"
+                aria-label="Delete this lecture" disabled>
           <svg class="i" aria-hidden="true"><use href="#i-trash"/></svg>
         </button>
         <button id="settings-btn" class="icon-btn" title="Settings (Ctrl+,)" aria-label="Settings"
@@ -139,6 +155,48 @@
         <svg class="i" aria-hidden="true"><use href="#i-x"/></svg>
       </button>
     </div>
+
+    <!-- The home screen: every saved lecture, the storage left, and New. -->
+    <section class="home" id="home" aria-labelledby="home-title">
+      <div class="home-scroll" id="home-scroll">
+        <div class="home-inner">
+          <header class="home-head">
+            <div class="home-heading">
+              <h1 class="home-title" id="home-title">Your lectures</h1>
+              <p class="home-count" id="home-count"></p>
+            </div>
+            <div class="storage" id="storage">
+              <div class="storage-line">
+                <span class="storage-label" id="storage-label">Storage</span>
+                <span class="storage-text" id="storage-text"></span>
+              </div>
+              <div class="meter" id="storage-meter" role="meter" aria-labelledby="storage-label" aria-valuemin="0"
+                   aria-valuemax="100" aria-valuenow="0">
+                <span class="meter-fill" id="storage-fill"></span>
+              </div>
+              <p class="storage-left" id="storage-left"></p>
+              <p class="sync-line" id="sync-line" role="status" hidden>
+                <svg class="i" aria-hidden="true"><use id="sync-icon" href="#i-cloud-off"/></svg><span id="sync-text"></span>
+              </p>
+            </div>
+          </header>
+          <div class="search" id="search-box" hidden>
+            <svg class="i" aria-hidden="true"><use href="#i-search"/></svg>
+            <input class="search-input" id="search" type="search" placeholder="Search lectures" aria-label="Search lectures"
+                   autocomplete="off" spellcheck="false">
+          </div>
+          <div class="lecture-groups" id="lecture-groups"></div>
+          <div class="home-empty" id="home-empty" hidden>
+            <div class="home-empty-mark" aria-hidden="true"><svg class="i"><use href="#i-notebook"/></svg></div>
+            <h2 class="home-empty-title" id="home-empty-title">No lectures yet</h2>
+            <p class="home-empty-text" id="home-empty-text"></p>
+          </div>
+        </div>
+      </div>
+      <button class="new-btn" id="new-btn" title="Start a new lecture (Ctrl+N)">
+        <svg class="i" aria-hidden="true"><use href="#i-plus"/></svg><span>New</span>
+      </button>
+    </section>
 
     <!-- The transcript on the left, the notes it turns into on the right. -->
     <div class="workspace" id="workspace">
@@ -303,6 +361,17 @@
             <span class="help" id="login-line"></span>
           </span>
           <button id="sign-out-btn" class="btn">Sign out</button>
+        </div>
+        <div class="settings-storage">
+          <div class="storage-line">
+            <span class="label" id="settings-storage-label">Lecture storage</span>
+            <span class="storage-text" id="settings-storage-text"></span>
+          </div>
+          <div class="meter" id="settings-storage-meter" role="meter" aria-labelledby="settings-storage-label"
+               aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+            <span class="meter-fill" id="settings-storage-fill"></span>
+          </div>
+          <p class="help" id="settings-storage-left"></p>
         </div>
       </section>
 

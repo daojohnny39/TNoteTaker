@@ -55,4 +55,14 @@ contextBridge.exposeInMainWorld('tnt', {
   sendSignal: (message) => ipcRenderer.invoke('devices:signal', message),
   onSignal: (callback) => ipcRenderer.on('devices:signal', (_event, message) => callback(message)),
   setServing: (names) => ipcRenderer.invoke('devices:serving', names),
+  // Saved lectures (library.js): the list and storage, and each lecture's transcript and notes.
+  getLibrary: () => ipcRenderer.invoke('library:status'),
+  onLibrary: (callback) => ipcRenderer.on('library:status', (_event, status) => callback(status)),
+  refreshLectures: () => ipcRenderer.invoke('library:refresh'),
+  saveLecture: (request) => ipcRenderer.invoke('library:save', request),
+  openLecture: (id) => ipcRenderer.invoke('library:open', id),
+  renameLecture: (id, title) => ipcRenderer.invoke('library:rename', { id, title }),
+  deleteLecture: (id) => ipcRenderer.invoke('library:delete', id),
+  // The window is closing: saved before it goes, so this one waits for the answer.
+  closingLectures: (request) => ipcRenderer.sendSync('library:closing', request),
 });

@@ -1,0 +1,342 @@
+'use strict';
+
+// Tests for src/library.js: saved lectures on this computer, and syncing them
+// with the account. A small in-memory stand-in plays the Supabase table, with
+// the same size sum and allowance check as the trigger in supabase/setup.sql.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { createLibrary, cleanMeta, classify, sizeOf, DEFAULT_QUOTA } = require('../src/library.js');
+
+const USER = '11111111-2222-4333-8444-555555555555';
+const OTHER = '99999999-2222-4333-8444-555555555555';
+const id = (n) => `aaaaaaaa-bbbb-4ccc-8ddd-${String(n).padStart(12, '0')}`;
+const tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'tnt-library-'));
+
+// The `lectures` table and lecture_quota(), for one signed-in account.
+function fakeAccount({ quota = DEFAULT_QUOTA } = {}) {
+  const rows = new Map();
+  let clock = 0;
+  const account = { rows, quota, offline: false, missing: false, requests: [] };
+  const bytes = (s) => Buffer.byteLength(s || '');
+  function write(row, existing) {
+    const next = { ...existing, ...row };
+    next.size = bytes(next.title) + bytes(next.preview) + bytes(next.body);
+    const others = [...rows.values()].filter((r) => r.id !== next.id).reduce((sum, r) => sum + r.size, 0);
+    if (next.size > (existing?.size ?? 0) && others + next.size > account.quota) {
+      return { error: { code: 'P0001', message: 'TNT_STORAGE_FULL' } };
+    }
+    next.updated_at = `2026-12-02T00:00:${String(++clock).padStart(2, '0')}Z`;
+    rows.set(next.id, next);
+    return { data: [next] };
+  }
+  function run(q) {
+    account.requests.push(q.op);
+    if (account.offline) return { data: null, error: { message: 'TypeError: fetch failed' } };
+    if (account.missing) return { data: null, error: { code: 'PGRST205', message: "Could not find the table 'public.lectures'" } };
+    const pick = (row) => (q.columns ? Object.fromEntries(q.columns.split(',').map((c) => [c, row[c]])) : row);
+    if (q.op === 'rpc') return { data: account.quota };
+    if (q.op === 'select') {
+      if (q.eq) {
+        const row = rows.get(q.eq);
+        return { data: row ? pick(row) : null };
+      }
+      const all = [...rows.values()].sort((a, b) => b.started_at.localeCompare(a.started_at));
+      return { data: all.slice(q.range[0], q.range[1] + 1).map(pick) };
+    }
+    if (q.op === 'upsert') {
+      const result = write(q.row, rows.get(q.row.id));
+      return result.error ? result : { data: result.data.map(pick) };
+    }
+    if (q.op === 'update') {
+      const existing = rows.get(q.eq);
+      if (!existing) return { data: [] };
+      const result = write(q.row, existing);
+      return result.error ? result : { data: result.data.map(pick) };
+    }
+    if (q.op === 'delete') {
+      rows.delete(q.eq);
+      return { data: null };
+    }
+    throw new Error(`unexpected ${q.op}`);
+  }
+  function builder(q) {
+    const b = {
+      select(columns) {
+        if (!q.op) q.op = 'select';
+        q.columns = columns;
+        return b;
+      },
+      upsert(row) {
+        q.op = 'upsert';
+        q.row = row;
+        return b;
+      },
+      update(row) {
+        q.op = 'update';
+        q.row = row;
+        return b;
+      },
+      delete() {
+        q.op = 'delete';
+        return b;
+      },
+      eq(_column, value) {
+        q.eq = value;
+        return b;
+      },
+      order: () => b,
+      range(from, to) {
+        q.range = [from, to];
+        return b;
+      },
+      maybeSingle: () => b,
+      then: (resolve, reject) => Promise.resolve().then(() => run(q)).then(resolve, reject),
+    };
+    return b;
+  }
+  account.client = {
+    from: () => builder({}),
+    rpc: () => builder({ op: 'rpc' }),
+  };
+  return account;
+}
+
+// Timers the test runs by hand.
+function fakeTimers() {
+  let next = 1;
+  const pending = new Map();
+  return {
+    setTimeout(fn) {
+      pending.set(next, fn);
+      return next++;
+    },
+    clearTimeout(handle) {
+      pending.delete(handle);
+    },
+    async flush() {
+      for (let round = 0; round < 20 && pending.size; round++) {
+        const fns = [...pending.values()];
+        pending.clear();
+        for (const fn of fns) fn();
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    },
+  };
+}
+
+function setup(t, { quota, dataDir } = {}) {
+  const dir = dataDir || tempDir();
+  if (!dataDir) t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const account = fakeAccount({ quota });
+  const timers = fakeTimers();
+  const changes = [];
+  const library = createLibrary({ dataDir: dir, getClient: () => account.client, onChange: (s) => changes.push(s), timers });
+  return { dir, account, timers, library, changes };
+}
+
+const meta = (n, extra = {}) => ({ id: id(n), title: `Lecture ${n}`, startedAt: `2026-12-0${n}T10:00:00Z`, duration: 3000, preview: 'Glycolysis · Krebs cycle', noteCount: 4, ...extra });
+const body = (words = 'the mitochondria is the powerhouse of the cell') => ({ v: 1, paragraphs: [{ s: 0, w: [[words, 0, 5, 1]] }] });
+
+test('a saved lecture is kept on this computer at once, then uploaded', async (t) => {
+  const { account, timers, library } = setup(t);
+  library.start(USER);
+  const saved = await library.save({ meta: meta(1), data: body() });
+  assert.equal(saved.ok, true);
+  assert.ok(saved.size > 0);
+  let status = library.status();
+  assert.equal(status.lectures.length, 1);
+  assert.equal(status.lectures[0].local, true);
+  assert.equal(status.used, saved.size);
+  await timers.flush();
+  status = library.status();
+  assert.equal(status.sync.state, 'synced');
+  assert.equal(status.lectures[0].local, false);
+  const row = account.rows.get(id(1));
+  assert.equal(row.title, 'Lecture 1');
+  // The size here is the same sum the table makes.
+  assert.equal(row.size, saved.size);
+  assert.equal(status.used, row.size);
+  const opened = await library.open(id(1));
+  assert.deepEqual(opened.data, body());
+});
+
+test('uploads after saves skip the list; opening the home screen reads it', async (t) => {
+  const { account, timers, library } = setup(t);
+  library.start(USER);
+  await timers.flush();
+  account.requests.length = 0;
+  await library.save({ meta: meta(1), data: body() });
+  await timers.flush();
+  assert.deepEqual(account.requests, ['upsert']);
+  account.requests.length = 0;
+  library.refresh();
+  await timers.flush();
+  assert.ok(account.requests.includes('select'));
+  assert.ok(account.requests.includes('rpc'));
+});
+
+test('another computer sees the lecture, downloads it when opened, and sees renames and deletes', async (t) => {
+  const first = setup(t);
+  first.library.start(USER);
+  await first.library.save({ meta: meta(1), data: body() });
+  await first.timers.flush();
+
+  // A second computer on the same account.
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const timers = fakeTimers();
+  const second = createLibrary({ dataDir: dir, getClient: () => first.account.client, timers });
+  second.start(USER);
+  await timers.flush();
+  assert.deepEqual(second.status().lectures.map((l) => [l.title, l.local]), [['Lecture 1', false]]);
+  const opened = await second.open(id(1));
+  assert.equal(opened.ok, true);
+  assert.deepEqual(opened.data, body());
+
+  await second.rename(id(1), '  Biology   101 ');
+  await timers.flush();
+  assert.equal(first.account.rows.get(id(1)).title, 'Biology 101');
+  first.library.refresh();
+  await first.timers.flush();
+  assert.equal(first.library.status().lectures[0].title, 'Biology 101');
+
+  second.remove(id(1));
+  await timers.flush();
+  assert.equal(first.account.rows.size, 0);
+  first.library.refresh();
+  await first.timers.flush();
+  assert.equal(first.library.status().lectures.length, 0);
+  assert.equal(fs.existsSync(path.join(first.dir, USER, `${id(1)}.br`)), false);
+});
+
+test('a lecture changed on another computer is downloaded again', async (t) => {
+  const { account, timers, library, dir } = setup(t);
+  library.start(USER);
+  await library.save({ meta: meta(1), data: body('first version') });
+  await timers.flush();
+  // Edited elsewhere: the account's copy is newer.
+  const newer = Buffer.from(require('node:zlib').brotliCompressSync(Buffer.from(JSON.stringify(body('second version'))))).toString('base64');
+  account.rows.set(id(1), { ...account.rows.get(id(1)), body: newer, updated_at: '2026-12-03T00:00:00Z' });
+  library.refresh();
+  await timers.flush();
+  assert.equal(fs.existsSync(path.join(dir, USER, `${id(1)}.br`)), false);
+  assert.deepEqual((await library.open(id(1))).data, body('second version'));
+});
+
+test('offline, lectures save here and upload once the account is back', async (t) => {
+  const { account, timers, library } = setup(t);
+  account.offline = true;
+  library.start(USER);
+  await timers.flush();
+  assert.equal(library.status().sync.state, 'offline');
+  await library.save({ meta: meta(1), data: body() });
+  await timers.flush();
+  assert.equal(library.status().lectures[0].local, true);
+  assert.equal((await library.open(id(1))).ok, true);
+  account.offline = false;
+  library.refresh();
+  await timers.flush();
+  assert.equal(library.status().sync.state, 'synced');
+  assert.equal(account.rows.size, 1);
+});
+
+test('without the table set up, lectures stay on this computer', async (t) => {
+  const { account, timers, library } = setup(t);
+  account.missing = true;
+  library.start(USER);
+  await library.save({ meta: meta(1), data: body() });
+  await timers.flush();
+  assert.equal(library.status().sync.state, 'unavailable');
+  assert.equal(library.status().lectures.length, 1);
+});
+
+test('a save over the allowance is refused by the account, and a delete makes room', async (t) => {
+  const { account, timers, library } = setup(t);
+  library.start(USER);
+  const big = (n) => ({ v: 1, filler: Array.from({ length: 200 }, (_, i) => `${n}-${i}-${Math.sin(i * n)}`) });
+  const { size } = await library.save({ meta: meta(1), data: big(1) });
+  account.quota = Math.round(size * 1.5);
+  await timers.flush();
+  assert.equal(library.status().sync.state, 'synced');
+  await library.save({ meta: meta(2), data: big(2) });
+  await timers.flush();
+  let status = library.status();
+  assert.equal(status.sync.state, 'full');
+  assert.equal(status.quota, account.quota);
+  assert.ok(status.used > status.quota);
+  assert.deepEqual(status.lectures.map((l) => [l.id, l.full]).sort(), [[id(1), false], [id(2), true]]);
+  assert.equal(account.rows.size, 1);
+  library.remove(id(1));
+  await timers.flush();
+  status = library.status();
+  assert.equal(status.sync.state, 'synced');
+  assert.deepEqual([...account.rows.keys()], [id(2)]);
+});
+
+test('saves land in order, and one after a delete is dropped', async (t) => {
+  const { timers, library } = setup(t);
+  library.start(USER);
+  const a = library.save({ meta: meta(1), data: body('one') });
+  const b = library.save({ meta: meta(1), data: body('two') });
+  await Promise.all([a, b]);
+  assert.deepEqual((await library.open(id(1))).data, body('two'));
+  const late = library.save({ meta: meta(1), data: body('three') });
+  library.remove(id(1));
+  assert.equal((await late).ok, false);
+  assert.equal(library.status().lectures.length, 0);
+  await timers.flush();
+});
+
+test('a save while the window closes lands at once and uploads next time', async (t) => {
+  const first = setup(t);
+  first.account.offline = true;
+  first.library.start(USER);
+  assert.equal(first.library.saveNow({ meta: meta(1), data: body() }).ok, true);
+  first.library.stop();
+  // The next launch.
+  const timers = fakeTimers();
+  const again = createLibrary({ dataDir: first.dir, getClient: () => first.account.client, timers });
+  first.account.offline = false;
+  again.start(USER);
+  assert.equal(again.status().lectures.length, 1);
+  await timers.flush();
+  assert.equal(first.account.rows.size, 1);
+  assert.deepEqual((await again.open(id(1))).data, body());
+});
+
+test('each account has its own lectures on a shared computer', async (t) => {
+  const { library, timers } = setup(t);
+  library.start(USER);
+  await library.save({ meta: meta(1), data: body() });
+  library.start(OTHER);
+  assert.equal(library.status().lectures.length, 0);
+  library.stop();
+  assert.equal(library.status().ready, false);
+  assert.equal((await library.save({ meta: meta(2), data: body() })).ok, false);
+  await timers.flush();
+});
+
+test('card details from the window are checked and trimmed', () => {
+  assert.equal(cleanMeta({ id: '../../etc' }), null);
+  assert.equal(cleanMeta(null), null);
+  const clean = cleanMeta({ id: id(1).toUpperCase(), title: ` ${'x'.repeat(300)} `, startedAt: 'never', duration: -5, preview: 'a\n\nb', noteCount: 2.7 });
+  assert.equal(clean.id, id(1));
+  assert.equal(clean.title.length, 200);
+  assert.ok(Number.isFinite(Date.parse(clean.startedAt)));
+  assert.equal(clean.duration, 0);
+  assert.equal(clean.preview, 'a b');
+  assert.equal(clean.noteCount, 2);
+  assert.equal(cleanMeta({ id: id(1), title: '   ' }).title, 'Untitled lecture');
+});
+
+test('errors from the account are sorted into what the home screen can say', () => {
+  assert.equal(classify({ message: 'TypeError: fetch failed' }), 'offline');
+  assert.equal(classify({ code: 'PGRST205', message: 'Could not find the table' }), 'unavailable');
+  assert.equal(classify({ code: 'P0001', message: 'TNT_STORAGE_FULL' }), 'full');
+  assert.equal(classify({ code: '23505', message: 'duplicate key' }), 'error');
+  assert.equal(sizeOf('ab', 'é', 3), 2 + 2 + 4);
+});

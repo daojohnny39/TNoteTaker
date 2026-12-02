@@ -448,3 +448,53 @@ test('terms() and topicScore() ignore everyday words', () => {
   assert.equal(topicScore(terms('the place on Main Street'), lecture), 0);
   assert.equal(topicScore(terms('does glycolysis need oxygen'), lecture), 1);
 });
+
+test('a saved filter comes back with the same views, and keeps going like the original', () => {
+  const filter = new VoiceFilter();
+  play(filter, [['ann', 'Did you go to the game on Saturday?', 3]]);
+  play(filter, LECTURE);
+  const { turns } = play(filter, [['cat', 'Sorry, does glycolysis need oxygen?', 3], ['prof', 'No, glycolysis does not need oxygen.', 4]]);
+  filter.override(turns[0].id, 'ignored');
+  const saved = JSON.parse(JSON.stringify(filter.toJSON()));
+  const copy = VoiceFilter.fromJSON(saved);
+  assert.deepEqual(
+    copy.turns.map((t) => copy.view(t)),
+    filter.turns.map((t) => filter.view(t)),
+  );
+  // The same voices are recognized afterwards: the professor stays the instructor.
+  const next = ['prof', 'The Krebs cycle happens in the mitochondria and makes carbon dioxide.', 8];
+  const a = filter.add({ text: next[1], start: 200, end: 208, embedding: print('prof'), seconds: 8 });
+  const b = copy.add({ text: next[1], start: 200, end: 208, embedding: print('prof'), seconds: 8 });
+  assert.equal(copy.view(b.turn).role, 'instructor');
+  assert.equal(copy.view(b.turn).role, filter.view(a.turn).role);
+  assert.equal(copy.nextTurn, filter.nextTurn);
+});
+
+test('a saved filter with a guest lecturer keeps both reigns', () => {
+  const filter = new VoiceFilter();
+  play(filter, LECTURE);
+  play(filter, Array.from({ length: 6 }, (_, i) => ['guest', `Guest lecture part ${i} about enzymes and their substrates.`, 9]));
+  const saved = JSON.parse(JSON.stringify(filter.toJSON()));
+  assert.ok(saved.reigns.some((r) => r.to === null));
+  const copy = VoiceFilter.fromJSON(saved);
+  assert.deepEqual(copy.reigns, filter.reigns);
+  assert.equal(copy.instructor, filter.instructor);
+});
+
+test('malformed saved voices are dropped instead of trusted', () => {
+  const copy = VoiceFilter.fromJSON({
+    speakers: [{ id: 'x', sum: [1] }, { id: 2, sum: [] }, { id: 3, sum: [1, 0, 'no'], seconds: -4 }],
+    alias: [[5, 5], [6, 3], 'bad'],
+    instructor: 3,
+    turns: [{ id: 1, speaker: 3, segments: [{ text: 'Hello', start: 0, end: 1 }], override: 'maybe' }, { id: 1, segments: [{ text: 'dup' }] }, { id: 2, segments: [] }],
+    nextTurn: -1,
+  });
+  assert.deepEqual(copy.speakers.map((s) => [s.id, s.seconds, s.sum.length]), [[3, 0, 3]]);
+  assert.deepEqual([...copy.alias], [[6, 3]]);
+  assert.equal(copy.turns.length, 1);
+  assert.equal(copy.turns[0].override, null);
+  assert.equal(copy.nextTurn, 2);
+  assert.ok(copy.nextSpeaker >= 7);
+  assert.ok(copy.view(copy.turns[0]));
+  assert.equal(VoiceFilter.fromJSON(null).turns.length, 0);
+});

@@ -3320,20 +3320,76 @@
       this.pen.finishAll();
     }
 
-    // Everything clear() removes, for Undo.
-    snapshot() {
-      this.finishInline(true);
-      this.finishEdit();
-      this.pen.finishAll();
-      const els = [...this.page.querySelectorAll('.note, .section-head')];
-      return { sections: this.sections, notes: this.notes, count: this.count, sectionCount: this.sectionCount, els, undo: this.undoStack, redo: this.redoStack };
+    // The page as plain data, for a saved lecture. `partIndex` maps the
+    // transcript's utterances to numbers, which stand in for them in each note's
+    // source. A note being edited is saved as it was before the edit.
+    toData(partIndex) {
+      const num = (x) => (Number.isFinite(x) ? Math.round(x * 100) / 100 : 0);
+      return {
+        count: this.count,
+        sectionCount: this.sectionCount,
+        sections: this.sections.map((s) => ({ id: s.id, title: s.title, start: num(s.start), y: num(s.y), order: s.order, renamed: Boolean(s.renamed) })),
+        notes: this.notes.map((n) => ({
+          id: n.id,
+          section: n.section.id,
+          markup: toMarkup(n.data),
+          source: n.source && {
+            start: num(n.source.start),
+            end: num(n.source.end),
+            parts: (n.source.parts || []).map((p) => partIndex.get(p)).filter((i) => i !== undefined),
+          },
+          x: num(n.x),
+          y: num(n.y),
+          customW: n.customW ? num(n.customW) : undefined,
+          moved: n.moved,
+          order: n.order,
+        })),
+      };
     }
 
-    restore(saved) {
+    // Puts a saved page back, drawn at once where it was. `parts` are the
+    // transcript's utterances, by the numbers toData() gave them. The markup
+    // goes through parseNote() like the AI's, so a saved lecture can't add
+    // anything the notes vocabulary doesn't allow.
+    async load(saved, parts = []) {
       this.clear();
-      Object.assign(this, { sections: saved.sections, notes: saved.notes, count: saved.count, sectionCount: saved.sectionCount, undoStack: saved.undo, redoStack: saved.redo });
-      this.page.append(...saved.els);
+      const generation = this.generation;
+      await this.ready;
+      if (generation !== this.generation || !saved || typeof saved !== 'object') return;
+      const list = (x) => (Array.isArray(x) ? x : []);
+      const num = (x, fallback = 0) => (typeof x === 'number' && Number.isFinite(x) ? x : fallback);
+      const sections = new Map();
+      for (const s of list(saved.sections)) {
+        const id = /^s\d+$/.test(s?.id) && !sections.has(s.id) ? s.id : `s${++this.sectionCount}`;
+        const section = { id, title: oneLine(String(s?.title || '')).slice(0, 120) || 'Notes', start: num(s?.start), el: null, y: Math.max(TOP, num(s?.y, TOP)), order: num(s?.order, this.sections.length), renamed: s?.renamed === true };
+        sections.set(id, section);
+        this.sections.push(section);
+        this.renderSection(section, false);
+      }
+      const ids = new Set();
+      for (const n of list(saved.notes)) {
+        const data = parseNote(String(n?.markup || ''));
+        if (!hasContent(data)) continue;
+        const section = sections.get(n.section) || this.sections.at(-1) || this.startSection('Notes', null, { animate: false });
+        const id = /^n\d+$/.test(n.id) && !ids.has(n.id) ? n.id : `n${++this.count}`;
+        ids.add(id);
+        const from = list(n.source?.parts).map((i) => parts[i]).filter(Boolean);
+        const source = n.source
+          ? { start: num(n.source.start), end: num(n.source.end), parts: from, text: from.map((p) => p.el.textContent).join(' ').replace(/\s+/g, ' ').trim() }
+          : null;
+        const customW = num(n.customW) > 0 ? clamp(n.customW, 120, PAGE_W) : undefined;
+        const note = { id, data, section, source, x: clamp(num(n.x, MARGIN), 0, PAGE_W), y: Math.max(0, num(n.y, TOP)), w: COL_W, h: 0, customW, moved: n.moved === true, version: 0, el: null, order: num(n.order, this.notes.length + 1) };
+        this.notes.push(note);
+        this.render(note);
+      }
+      // New notes and sections number on from the highest saved one.
+      const highest = (items, prefix) => Math.max(0, ...items.map((x) => Number(x.id.slice(prefix.length)) || 0));
+      this.count = Math.max(num(saved.count), highest(this.notes, 'n'));
+      this.sectionCount = Math.max(num(saved.sectionCount), highest(this.sections, 's'));
+      this.settle();
       this.resizePage();
+      this.scroller.scrollTop = 0;
+      this.updateTabStops();
       this.changed();
     }
 

@@ -247,6 +247,66 @@
       return this.shown.get(turn.id);
     }
 
+    // Everything it knows, as JSON-safe data, for a saved lecture. Voice prints
+    // are rounded; four decimals tell voices apart as well as the full floats.
+    toJSON() {
+      const round = (x) => Math.round(x * 1e4) / 1e4;
+      return {
+        speakers: this.speakers.map((s) => ({ id: s.id, sum: Array.from(s.sum, round), seconds: s.seconds })),
+        alias: [...this.alias],
+        nextSpeaker: this.nextSpeaker,
+        instructor: this.instructor,
+        reigns: this.reigns.map((r) => ({ speaker: r.speaker, from: r.from, to: Number.isFinite(r.to) ? r.to : null })),
+        turns: this.turns.map((t) => ({ id: t.id, speaker: t.speaker, segments: t.segments, override: t.override })),
+        nextTurn: this.nextTurn,
+        ended: this.ended,
+      };
+    }
+
+    // A filter that picks up where a saved one left off. Anything malformed is
+    // dropped rather than trusted: a saved lecture is only data.
+    static fromJSON(data, { enabled = true } = {}) {
+      const filter = new VoiceFilter({ enabled });
+      if (!data || typeof data !== 'object') return filter;
+      const int = (x) => (Number.isSafeInteger(x) && x > 0 ? x : null);
+      const num = (x, fallback = 0) => (typeof x === 'number' && Number.isFinite(x) ? x : fallback);
+      const list = (x) => (Array.isArray(x) ? x : []);
+      for (const s of list(data.speakers)) {
+        const id = int(s?.id);
+        const sum = list(s?.sum);
+        if (id === null || !sum.length || sum.length > 4096) continue;
+        const speaker = { id, sum: Float32Array.from(sum, (x) => num(x)), center: null, seconds: Math.max(0, num(s.seconds)) };
+        speaker.center = normalize(speaker.sum);
+        filter.speakers.push(speaker);
+      }
+      for (const pair of list(data.alias)) {
+        const [from, to] = list(pair);
+        if (int(from) !== null && int(to) !== null && from !== to) filter.alias.set(from, to);
+      }
+      filter.instructor = int(data.instructor);
+      for (const r of list(data.reigns)) {
+        if (int(r?.speaker) === null) continue;
+        filter.reigns.push({ speaker: r.speaker, from: Math.max(0, num(r.from)), to: r.to === null ? Infinity : num(r.to, Infinity) });
+      }
+      const ids = new Set();
+      for (const t of list(data.turns)) {
+        const id = int(t?.id);
+        const segments = list(t?.segments)
+          .filter((s) => typeof s?.text === 'string')
+          .map((s) => ({ text: s.text, start: num(s.start), end: num(s.end) }));
+        if (id === null || ids.has(id) || !segments.length) continue;
+        ids.add(id);
+        const override = t.override === 'kept' || t.override === 'ignored' ? t.override : null;
+        filter.turns.push({ id, speaker: int(t.speaker), segments, override });
+      }
+      const highest = (items) => Math.max(0, ...items.map((x) => x.id));
+      filter.nextSpeaker = Math.max(int(data.nextSpeaker) ?? 1, highest(filter.speakers) + 1, ...[...filter.alias.keys()].map((id) => id + 1));
+      filter.nextTurn = Math.max(int(data.nextTurn) ?? 1, highest(filter.turns) + 1);
+      filter.ended = data.ended === true;
+      filter.changes();
+      return filter;
+    }
+
     // Plain data, for tests and debugging.
     summary() {
       const views = this.judgeAll();
