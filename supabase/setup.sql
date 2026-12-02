@@ -41,6 +41,10 @@ with check (
 -- 50 MB, or what lecture_quotas says for that account. To give someone more,
 -- add a row there in the Table Editor (user_id from Authentication → Users,
 -- bytes like 104857600 for 100 MB). The app shows the bar from these numbers.
+--
+-- A new column goes in an `alter table public.lectures add column if not exists`
+-- further down, not in the list below: `create table if not exists` leaves a
+-- table that's already there as it is, so rerunning the file wouldn't add it.
 
 create table if not exists public.lectures (
   id uuid primary key,

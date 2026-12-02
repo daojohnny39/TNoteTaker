@@ -1,0 +1,87 @@
+#!/bin/sh
+# Stops a push whose supabase/setup.sql makes a table, column or function the
+# Supabase project doesn't have yet, or whose code asks for one setup.sql doesn't
+# make. People's copies update from GitHub, so code that gets there before the
+# database does tells them "Saving to your account isn't set up yet". Run the
+# file in the SQL editor first, then push.
+#
+# Each pushed commit is checked as committed (not this folder's files), in a
+# copy under .git. `npm install` turns this on (scripts/use-hooks.js sets
+# core.hooksPath). It only warns when it can't ask the project (offline, or
+# paused). A branch nobody updates from can skip it: git push --no-verify
+
+node=$(command -v node || command -v node.exe)
+# WSL with only the Windows install.
+if [ -z "$node" ] && [ -x "/mnt/c/Program Files/nodejs/node.exe" ]; then
+  node="/mnt/c/Program Files/nodejs/node.exe"
+fi
+if [ -z "$node" ]; then
+  echo "pre-push: Node.js isn't on PATH, so the Supabase check didn't run (npm run check:supabase)." >&2
+  exit 0
+fi
+# A checkout from before the check existed.
+[ -f scripts/check-supabase.js ] || exit 0
+# The project the app uses (src/account-config.json), not one set in this shell.
+unset TNT_SUPABASE_URL TNT_SUPABASE_KEY
+
+# This run's own folder, so two pushes at once can't check each other's files.
+copy=$(mktemp -d "$(git rev-parse --absolute-git-dir)/pre-push-check.XXXXXX") || exit 1
+trap 'rm -rf "$copy"' EXIT
+# Ctrl-C and the like exit through the trap above too.
+trap 'exit 1' INT TERM HUP
+# What the check and tests need from a commit.
+files="src supabase scripts/check-supabase.js test/supabase.test.js test/library.test.js"
+
+blocked=0
+checked=" "
+# Each line: <local ref> <sha> <remote ref> <sha>. (Nothing inside reads stdin.)
+while read -r local_ref local_sha remote_ref remote_sha; do
+  # A deleted branch, or a commit already checked.
+  case "$local_sha" in *[!0]*) ;; *) continue ;; esac
+  case "$checked" in *" $local_sha "*) continue ;; esac
+  checked="$checked$local_sha "
+  branch=${remote_ref#refs/heads/}
+
+  if git cat-file -e "$local_sha:scripts/check-supabase.js" 2>/dev/null; then
+    for file in $files supabase/setup.sql; do
+      if ! git cat-file -e "$local_sha:$file" 2>/dev/null; then
+        echo "pre-push: not pushing $branch. It has scripts/check-supabase.js but not $file, so it can't be checked." >&2
+        blocked=1
+        continue 2
+      fi
+    done
+    rm -rf "${copy:?}"/* && mkdir -p "$copy"
+    # shellcheck disable=SC2086 # $files is a list of paths
+    if ! git archive "$local_sha" $files | tar -xf - -C "$copy"; then
+      echo "pre-push: couldn't copy $branch's files to check them." >&2
+      blocked=1
+      continue
+    fi
+    # The app asks only for tables and columns setup.sql makes.
+    if ! out=$(cd "$copy" && "$node" --test test/supabase.test.js test/library.test.js </dev/null 2>&1); then
+      # What it asks for that setup.sql doesn't make (from the tests' messages), then which tests fail.
+      asks=$(printf '%s\n' "$out" | grep -oE "'(column|table|function) [^' ]+'" | tr -d "'" | awk '!seen[$0]++' | head -n 5)
+      failed=$(printf '%s\n' "$out" | grep '^not ok' | grep -v '# SKIP' | sed 's/^not ok [0-9]* - //')
+      echo "pre-push: not pushing $branch. Its tests fail:" >&2
+      [ -n "$asks" ] && printf '%s\n' "$asks" | sed "s|^|    asks for |; s|\$|, which its supabase/setup.sql doesn't make|" >&2
+      printf '%s\n' "${failed:-$(printf '%s\n' "$out" | tail -n 5)}" | head -n 5 | sed 's/^/    failing: /' >&2
+      echo "  More: node --test test/supabase.test.js test/library.test.js (on that commit)" >&2
+      blocked=1
+      continue
+    fi
+    (cd "$copy" && "$node" scripts/check-supabase.js </dev/null)
+  else
+    # From before the check: only its setup.sql (if any), with this folder's script.
+    git cat-file -e "$local_sha:supabase/setup.sql" 2>/dev/null || continue
+    git show "$local_sha:supabase/setup.sql" | "$node" scripts/check-supabase.js --stdin
+  fi
+  case $? in
+    0) ;;
+    2) echo "pre-push: couldn't ask the Supabase project; pushing $branch anyway." >&2 ;;
+    *)
+      echo "pre-push: not pushing $branch. Run supabase/setup.sql first, or push with --no-verify if nobody updates from this branch." >&2
+      blocked=1
+      ;;
+  esac
+done
+exit $blocked

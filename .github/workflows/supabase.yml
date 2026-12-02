@@ -1,0 +1,49 @@
+# Checks that the Supabase project has every table, column and function that
+# supabase/setup.sql makes (scripts/check-supabase.js), and that the app asks only for
+# ones setup.sql makes (test/supabase.test.js, test/library.test.js). On 2026-12-02
+# saved lectures reached people before setup.sql was run, and the app told them
+# "Saving to your account isn't set up yet". A red run here means setup.sql still
+# needs running in the SQL editor (or the code asks for something it doesn't make).
+# It uses the app's public key, so it needs no secrets. The pre-push hook
+# (.githooks/pre-push) runs the same check before a push leaves the computer; this
+# catches pushes from clones without it, and (daily) a project that was paused or
+# changed in the dashboard.
+name: Supabase
+
+on:
+  # Every branch, so a change shows red before it's merged into main.
+  push:
+    paths:
+      - src/**
+      - supabase/**
+      - scripts/check-supabase.js
+      - test/supabase.test.js
+      - test/library.test.js
+      - .github/workflows/supabase.yml
+  # Daily. GitHub runs schedules only from main (so not until this file is there)
+  # and pauses them after 60 days without commits.
+  schedule:
+    - cron: '23 14 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: supabase-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      # Neither needs npm install: they use only Node's own modules.
+      - name: The app asks only for what setup.sql makes
+        run: node --test test/supabase.test.js test/library.test.js
+      - name: The project has what setup.sql makes
+        run: node scripts/check-supabase.js

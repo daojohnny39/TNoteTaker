@@ -7,3 +7,6 @@
 
 # The Mac installer is a bash script, which fails on CRLF line endings.
 *.command text eol=lf
+
+# Git hooks are sh scripts too, and a CRLF one would stop every push.
+.githooks/* text eol=lf

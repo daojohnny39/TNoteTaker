@@ -3,6 +3,7 @@
 // Tests for src/library.js: saved lectures on this computer, and syncing them
 // with the account. A small in-memory stand-in plays the Supabase table, with
 // the same size sum and allowance check as the trigger in supabase/setup.sql.
+// Like the real API, it refuses tables and columns setup.sql doesn't make.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -10,6 +11,11 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { createLibrary, cleanMeta, classify, sizeOf, DEFAULT_QUOTA } = require('../src/library.js');
+const { parseSetup } = require('../scripts/check-supabase.js');
+
+const SCHEMA = parseSetup(fs.readFileSync(path.join(__dirname, '..', 'supabase', 'setup.sql'), 'utf8'));
+// Everything a query named that setup.sql doesn't make; the last test checks it's empty.
+const strays = new Set();
 
 const USER = '11111111-2222-4333-8444-555555555555';
 const OTHER = '99999999-2222-4333-8444-555555555555';
@@ -17,6 +23,15 @@ const id = (n) => `aaaaaaaa-bbbb-4ccc-8ddd-${String(n).padStart(12, '0')}`;
 const tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'tnt-library-'));
 
 // The `lectures` table and lecture_quota(), for one signed-in account.
+// The names in a query that setup.sql doesn't make.
+function strayNames(q) {
+  if (q.op === 'rpc') return SCHEMA.functions.some((f) => f.name === q.fn) ? [] : [`function ${q.fn}()`];
+  const table = SCHEMA.tables.find((t) => t.name === q.table);
+  if (!table) return [`table ${q.table}`];
+  const named = [...(q.columns ? q.columns.split(',') : []), ...Object.keys(q.row ?? {}), ...Object.keys(q.filters), ...q.order, ...(q.conflict ? [q.conflict] : [])];
+  return named.filter((column) => !table.columns.includes(column)).map((column) => `column ${q.table}.${column}`);
+}
+
 function fakeAccount({ quota = DEFAULT_QUOTA } = {}) {
   const rows = new Map();
   let clock = 0;
@@ -35,6 +50,11 @@ function fakeAccount({ quota = DEFAULT_QUOTA } = {}) {
   }
   function run(q) {
     account.requests.push(q.op);
+    const stray = strayNames(q);
+    if (stray.length) {
+      for (const name of stray) strays.add(name);
+      return { data: null, error: { code: stray[0].startsWith('column') ? '42703' : 'PGRST205', message: `${stray[0]} doesn't exist` } };
+    }
     if (account.offline) return { data: null, error: { message: 'TypeError: fetch failed' } };
     if (account.missing) return { data: null, error: { code: 'PGRST205', message: "Could not find the table 'public.lectures'" } };
     const pick = (row) => (q.columns ? Object.fromEntries(q.columns.split(',').map((c) => [c, row[c]])) : row);
@@ -71,9 +91,10 @@ function fakeAccount({ quota = DEFAULT_QUOTA } = {}) {
         q.columns = columns;
         return b;
       },
-      upsert(row) {
+      upsert(row, options) {
         q.op = 'upsert';
         q.row = row;
+        q.conflict = options?.onConflict;
         return b;
       },
       update(row) {
@@ -89,7 +110,10 @@ function fakeAccount({ quota = DEFAULT_QUOTA } = {}) {
         q.filters[column] = value;
         return b;
       },
-      order: () => b,
+      order(column) {
+        q.order.push(column);
+        return b;
+      },
       range(from, to) {
         q.range = [from, to];
         return b;
@@ -100,8 +124,8 @@ function fakeAccount({ quota = DEFAULT_QUOTA } = {}) {
     return b;
   }
   account.client = {
-    from: () => builder({ filters: {} }),
-    rpc: () => builder({ op: 'rpc', filters: {} }),
+    from: (table) => builder({ table, filters: {}, order: [] }),
+    rpc: (fn) => builder({ op: 'rpc', fn, filters: {}, order: [] }),
   };
   return account;
 }
@@ -364,10 +388,10 @@ test('one lecture the account refuses does not hold up the others', async (t) =>
   library.start(USER);
   await timers.flush();
   const upsert = account.client.from;
-  account.client.from = () => {
-    const b = upsert();
+  account.client.from = (table) => {
+    const b = upsert(table);
     const original = b.upsert;
-    b.upsert = (row) => (row.id === id(1) ? { select: async () => ({ error: { code: '22P05', message: 'unsupported Unicode escape sequence' } }) } : original(row));
+    b.upsert = (row, options) => (row.id === id(1) ? { select: async () => ({ error: { code: '22P05', message: 'unsupported Unicode escape sequence' } }) } : original(row, options));
     return b;
   };
   await library.save({ meta: meta(1), data: body('bad') });
@@ -515,8 +539,8 @@ test('an upload that went through but whose reply was lost is not taken for a ch
   // The next update reaches the account, but its reply doesn't come back.
   const from = account.client.from;
   let dropped = false;
-  account.client.from = () => {
-    const b = from();
+  account.client.from = (table) => {
+    const b = from(table);
     const update = b.update;
     b.update = (row) => {
       const q = update(row);
@@ -564,4 +588,9 @@ test('the version open() gives is the one its body is, even if a refresh lands w
   assert.deepEqual(opened.data, body('second'));
   assert.equal(opened.version, '2026-12-09T00:00:00Z');
   assert.equal(library.adopted(id(1), opened.version).ok, false);
+});
+
+// Last, so it sees every query the tests above made.
+test('every query names only tables and columns that supabase/setup.sql makes', () => {
+  assert.deepEqual([...strays], []);
 });
