@@ -3748,14 +3748,15 @@ async function openLecture(id, { quiet = false } = {}) {
   // What the list said while it loaded (a newer version, say) is looked at
   // now; that may reload it again, and then this version is done with.
   applyLibrary(library);
-  if (lecture.stale || shown !== lecture) return;
+  if (shown !== lecture) return;
   if (!scrolled) {
     board.scroller.focus({ preventScroll: true });
     announce(`Opened ${lectureTitle()}`);
   }
   // A lecture with notes whose end has none (the app closed mid-lecture) gets
-  // the rest now. One recorded with notes off stays as it is.
-  if (board.hasNotes) notesEngine.finish();
+  // the rest now. One recorded with notes off stays as it is, and so does one
+  // that's about to be reloaded with a newer version.
+  if (board.hasNotes && !lecture.stale) notesEngine.finish();
 }
 
 // Deleting asks nothing: the card goes, and the toast offers Undo until it
