@@ -378,15 +378,19 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     }
   }
 
-  // The window has put the lecture on screen as open() gave it (`version`):
-  // saves go to it again, not to a copy. Not if a newer version came meanwhile.
+  // The window has put the lecture on screen as open() gave it (`version`).
+  // That's no longer this computer's older version, so its saves stop going to
+  // an earlier copy. They go to the lecture again, unless a newer version came
+  // meanwhile: then they still become a (new) copy.
   function adopted(id, version) {
     const meta = index?.lectures[id];
-    if (!meta || (!meta.copiedTo && !meta.replaced) || meta.serverUpdatedAt !== String(version || '')) return { ok: false };
+    if (!meta || (!meta.copiedTo && !meta.replaced)) return { ok: false };
+    const newest = meta.serverUpdatedAt === String(version || '');
     delete meta.copiedTo;
-    meta.replaced = false;
+    if (newest) meta.replaced = false;
     writeIndex();
-    return { ok: true };
+    emit();
+    return { ok: newest };
   }
 
   // --- the account -----------------------------------------------------------------

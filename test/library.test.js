@@ -503,6 +503,7 @@ test('adopting a version that is no longer the newest leaves the protection on',
   library.refresh();
   await timers.flush();
   assert.equal(library.adopted(id(1), opened.version).ok, false);
+  assert.equal(library.status().lectures.find((l) => l.id === id(1)).copiedTo, null);
   assert.notEqual((await library.save({ meta: meta(1), data: body('second, edited') })).id, id(1));
 });
 

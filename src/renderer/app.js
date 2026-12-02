@@ -1280,6 +1280,7 @@ const newLectureState = () => ({
   pending: 0, // saves sent and not yet on disk
   error: '', // why the last save failed
   loading: false, // being put on screen; that isn't a change
+  adopting: false, // put on screen, and the main process not yet told (copies aren't followed meanwhile)
   paused: false, // deleted, with Undo still offered: not saved meanwhile
   changedAt: 0, // when the version on screen came from another computer
   stale: false, // another computer changed it since it was opened here
@@ -3715,6 +3716,7 @@ async function openLecture(id, { quiet = false } = {}) {
   lecture.title = result.meta?.title || '';
   lecture.changedAt = result.meta?.changedAt || 0;
   lecture.loading = true;
+  lecture.adopting = true;
   try {
     const { parts, done } = transcript.load(result.data);
     notesEngine.restoreProgress(done);
@@ -3734,7 +3736,9 @@ async function openLecture(id, { quiet = false } = {}) {
   lecture.listed = true;
   // On screen as the account has it: its saves go to it again (not to a copy).
   // Before any save here, which the main process takes in order.
+  const shown = lecture;
   await window.tnt.adoptedLecture(id, result.version).catch(() => {});
+  shown.adopting = false;
   refreshControls();
   if (scrolled) {
     scroller.scrollTop = scrolled.transcript;
@@ -4069,12 +4073,19 @@ function renderStorage() {
 function applyLibrary(next) {
   library = next;
   const meta = lecture.id && library.lectures.find((l) => l.id === lecture.id);
-  if (meta?.copiedTo) followCopy(lecture, meta.copiedTo);
-  else if (meta) lecture.listed = true;
-  else if (lecture.id && lecture.listed && library.ready && !deleting.has(lecture.id) && !lecture.dirty && !lecture.pending) deletedElsewhere();
+  // While a lecture is being put on screen, the list may still describe the
+  // version it replaces (a copy made on the way): nothing is followed then.
+  const settled = !lecture.loading && !lecture.adopting;
+  if (meta?.copiedTo) {
+    if (settled) followCopy(lecture, meta.copiedTo);
+  } else if (meta) {
+    lecture.listed = true;
+  } else if (settled && lecture.id && lecture.listed && library.ready && !deleting.has(lecture.id) && !lecture.dirty && !lecture.pending) {
+    deletedElsewhere();
+  }
   renderHome();
   renderTitle();
-  if (meta && !meta.copiedTo && meta.changedAt > lecture.changedAt) changedElsewhere(meta);
+  if (settled && meta && !meta.copiedTo && meta.changedAt > lecture.changedAt) changedElsewhere(meta);
 }
 
 // This computer's version was saved as a copy, since another computer changed
@@ -4112,8 +4123,8 @@ function changedElsewhere(meta) {
   if (busy || editing) return;
   lecture.stale = true;
   if (currentView !== 'lecture') return; // it's shown as it is now when it's opened
-  if (transcriber.recording.length > savedSamples || player.playing) {
-    // Showing it means letting the recording go, so that's the student's call.
+  if (transcriber.recording.length > 0) {
+    // Showing it means letting the recording on screen go, so that's the student's call.
     const id = lecture.id;
     toast('This lecture was changed on another computer.', {
       action: 'Show changes',
