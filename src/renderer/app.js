@@ -3739,6 +3739,8 @@ async function openLecture(id, { quiet = false } = {}) {
   const shown = lecture;
   await window.tnt.adoptedLecture(id, result.version).catch(() => {});
   shown.adopting = false;
+  // What the list said while it loaded (a newer version, say) is looked at now.
+  if (shown === lecture) applyLibrary(library);
   refreshControls();
   if (scrolled) {
     scroller.scrollTop = scrolled.transcript;

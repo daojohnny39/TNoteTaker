@@ -329,9 +329,12 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     if (!meta) return { ok: false, message: 'That lecture isn’t here anymore.' };
     const forUser = user;
     let packed = null;
+    // Which version the body is, taken with it (a refresh may come while it's read).
+    let version = '';
     if (meta.hasBody) {
       try {
         packed = fs.readFileSync(bodyFile(id));
+        version = meta.serverUpdatedAt;
       } catch {
         meta.hasBody = false;
       }
@@ -356,6 +359,7 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
         return { ok: false, message: 'This lecture was deleted on another computer.' };
       }
       packed = Buffer.from(String(data.body || ''), 'base64');
+      version = String(data.updated_at || '');
       const current = index.lectures[id];
       if (current && !current.dirty) {
         try {
@@ -368,11 +372,12 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
         }
       }
     }
+    // The card as it is now, with the body it goes with.
+    const card = status().lectures.find((m) => m.id === id) || null;
     try {
       const data = JSON.parse((await decompress(packed)).toString('utf8'));
-      // Which version this is, for adopted() once it's on screen.
-      const version = index?.lectures[id]?.serverUpdatedAt || '';
-      return { ok: true, meta: status().lectures.find((m) => m.id === id) || null, data, version };
+      // `version` is for adopted(), once it's on screen.
+      return { ok: true, meta: card, data, version };
     } catch {
       return { ok: false, message: 'This lecture couldn’t be read. It may be damaged.' };
     }

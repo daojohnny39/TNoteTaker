@@ -541,3 +541,25 @@ test('an upload that went through but whose reply was lost is not taken for a ch
   const zlib = require('node:zlib');
   assert.deepEqual(JSON.parse(zlib.brotliDecompressSync(Buffer.from(account.rows.get(id(1)).body, 'base64'))), body('third'));
 });
+
+test('the version open() gives is the one its body is, even if a refresh lands while it is read', async (t) => {
+  const { account, timers, library } = setup(t);
+  library.start(USER);
+  await library.save({ meta: meta(1), data: body('first') });
+  await timers.flush();
+  const zlib = require('node:zlib');
+  const edit = (words, stamp) => account.rows.set(id(1), { ...account.rows.get(id(1)), body: zlib.brotliCompressSync(Buffer.from(JSON.stringify(body(words)))).toString('base64'), updated_at: stamp });
+  edit('second', '2026-12-09T00:00:00Z');
+  library.refresh();
+  await timers.flush();
+  await library.open(id(1)); // downloads the second version
+  // Opened again from this computer's copy, while a third version arrives.
+  edit('third', '2026-12-09T00:00:01Z');
+  const opening = library.open(id(1));
+  library.refresh();
+  const opened = await opening;
+  await timers.flush();
+  assert.deepEqual(opened.data, body('second'));
+  assert.equal(opened.version, '2026-12-09T00:00:00Z');
+  assert.equal(library.adopted(id(1), opened.version).ok, false);
+});
