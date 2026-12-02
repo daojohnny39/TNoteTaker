@@ -24,7 +24,7 @@ function fakeAccount({ quota = DEFAULT_QUOTA } = {}) {
   const bytes = (s) => Buffer.byteLength(s || '');
   function write(row, existing) {
     const next = { ...existing, ...row };
-    next.size = bytes(next.title) + bytes(next.preview) + bytes(next.body);
+    next.size = 256 + bytes(next.title) + bytes(next.preview) + bytes(next.body);
     const others = [...rows.values()].filter((r) => r.id !== next.id).reduce((sum, r) => sum + r.size, 0);
     if (next.size > (existing?.size ?? 0) && others + next.size > account.quota) {
       return { error: { code: 'P0001', message: 'TNT_STORAGE_FULL' } };
@@ -329,6 +329,7 @@ test('card details from the window are checked and trimmed', () => {
   assert.ok(Number.isFinite(Date.parse(clean.startedAt)));
   assert.equal(clean.duration, 0);
   assert.equal(clean.preview, 'a b');
+  assert.equal(cleanMeta({ id: id(1), title: 'Null\u0000byte' }).title, 'Null byte');
   assert.equal(clean.noteCount, 2);
   assert.equal(cleanMeta({ id: id(1), title: '   ' }).title, 'Untitled lecture');
 });
@@ -338,5 +339,65 @@ test('errors from the account are sorted into what the home screen can say', () 
   assert.equal(classify({ code: 'PGRST205', message: 'Could not find the table' }), 'unavailable');
   assert.equal(classify({ code: 'P0001', message: 'TNT_STORAGE_FULL' }), 'full');
   assert.equal(classify({ code: '23505', message: 'duplicate key' }), 'error');
-  assert.equal(sizeOf('ab', 'é', 3), 2 + 2 + 4);
+  assert.equal(sizeOf('ab', 'é', 3), 256 + 2 + 2 + 4);
+});
+
+test('a lecture deleted while its first upload is on its way is deleted from the account too', async (t) => {
+  const { account, timers, library } = setup(t);
+  library.start(USER);
+  await timers.flush();
+  await library.save({ meta: meta(1), data: body() });
+  // The upload starts, and the delete comes before it's done.
+  const flushing = timers.flush();
+  library.remove(id(1));
+  await flushing;
+  await timers.flush();
+  assert.equal(account.rows.size, 0);
+  library.refresh();
+  await timers.flush();
+  assert.equal(library.status().lectures.length, 0);
+});
+
+test('one lecture the account refuses does not hold up the others', async (t) => {
+  const { account, timers, library } = setup(t);
+  library.start(USER);
+  await timers.flush();
+  const upsert = account.client.from;
+  account.client.from = () => {
+    const b = upsert();
+    const original = b.upsert;
+    b.upsert = (row) => (row.id === id(1) ? { select: async () => ({ error: { code: '22P05', message: 'unsupported Unicode escape sequence' } }) } : original(row));
+    return b;
+  };
+  await library.save({ meta: meta(1), data: body('bad') });
+  await library.save({ meta: meta(2), data: body('good') });
+  await timers.flush();
+  assert.deepEqual([...account.rows.keys()], [id(2)]);
+  assert.equal(library.status().sync.state, 'error');
+  assert.equal(library.status().lectures.find((l) => l.id === id(1)).local, true);
+});
+
+test('a lecture changed on another computer says when', async (t) => {
+  const { account, timers, library } = setup(t);
+  library.start(USER);
+  await library.save({ meta: meta(1), data: body() });
+  await timers.flush();
+  assert.equal(library.status().lectures[0].changedAt, 0);
+  account.rows.set(id(1), { ...account.rows.get(id(1)), title: 'Edited elsewhere', updated_at: '2026-12-03T00:00:00Z' });
+  library.refresh();
+  await timers.flush();
+  const [lecture] = library.status().lectures;
+  assert.equal(lecture.title, 'Edited elsewhere');
+  assert.ok(lecture.changedAt > 0);
+});
+
+test('an offline state stays on show while it is tried again', async (t) => {
+  const { account, timers, library, changes } = setup(t);
+  account.offline = true;
+  library.start(USER);
+  await timers.flush();
+  changes.length = 0;
+  library.refresh();
+  await timers.flush();
+  assert.ok(changes.every((s) => s.sync.state === 'offline'));
 });

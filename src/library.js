@@ -10,9 +10,9 @@
 //
 // A lecture's body is whatever app.js saves (transcript, voices and notes) as
 // JSON, compressed with Brotli and stored as base64 text. Its size is what it
-// takes in the table, title and preview included, the same sum the table's
-// trigger makes; the trigger also refuses a save that would go over the
-// account's allowance.
+// takes in the table (title, preview and body, plus a fixed amount per row),
+// the same sum the table's trigger makes; the trigger also refuses a save that
+// would go over the account's allowance.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -23,6 +23,7 @@ const compress = promisify(zlib.brotliCompress);
 const decompress = promisify(zlib.brotliDecompress);
 
 const DEFAULT_QUOTA = 50 * 1024 * 1024; // keep in sync with lecture_quota() in supabase/setup.sql
+const ROW_BYTES = 256; // what every row counts for besides its text; the same in setup.sql
 const MAX_BODY = 8 * 1024 * 1024; // base64 characters; the table allows the same
 const MAX_TITLE = 200;
 const MAX_PREVIEW = 300;
@@ -41,8 +42,10 @@ const BROTLI = {
 };
 
 const base64Length = (bytes) => 4 * Math.ceil(bytes / 3);
-const sizeOf = (title, preview, packedBytes) => Buffer.byteLength(title) + Buffer.byteLength(preview) + base64Length(packedBytes);
-const text = (value, max) => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : '');
+const sizeOf = (title, preview, packedBytes) => ROW_BYTES + Buffer.byteLength(title) + Buffer.byteLength(preview) + base64Length(packedBytes);
+// One line of text, without control characters (Postgres refuses \u0000).
+const text = (value, max) =>
+  typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max) : '';
 const number = (value) => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0);
 const isoDate = (value) => (typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null);
 
@@ -122,6 +125,7 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
           onServer: meta.onServer === true,
           hasBody: meta.hasBody === true && fs.existsSync(bodyFile(id)),
           serverUpdatedAt: String(meta.serverUpdatedAt || ''),
+          changedAt: Math.floor(number(meta.changedAt)),
           full: meta.full === true,
         };
       }
@@ -163,6 +167,8 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
       // Not on the account yet (offline, not set up, or no room).
       local: m.dirty || !m.onServer,
       full: m.full,
+      // When another computer's changes last replaced this computer's copy.
+      changedAt: m.changedAt || 0,
     }));
     const used = lectures.reduce((sum, m) => sum + m.size, 0);
     return { ready: true, lectures, used, quota: index.quota, sync };
@@ -200,6 +206,7 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
       onServer: before?.onServer === true,
       hasBody: true,
       serverUpdatedAt: before?.serverUpdatedAt || '',
+      changedAt: before?.changedAt || 0,
       full: false,
     };
     index.lectures[id] = meta;
@@ -256,7 +263,11 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     const clean = text(title, MAX_TITLE);
     if (!meta || !clean) return { ok: false };
     meta.title = clean;
-    meta.size = meta.hasBody ? sizeOf(clean, meta.preview, fs.statSync(bodyFile(id)).size) : meta.size;
+    try {
+      if (meta.hasBody) meta.size = sizeOf(clean, meta.preview, fs.statSync(bodyFile(id)).size);
+    } catch {
+      meta.hasBody = false; // gone from disk: only the card uploads
+    }
     meta.rev++;
     meta.dirty = true;
     writeIndex();
@@ -268,8 +279,9 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
   function remove(id) {
     if (!index || !ID.test(String(id))) return { ok: false };
     gone.add(id);
-    const meta = index.lectures[id];
-    if (meta?.onServer && !index.deleted.includes(id)) index.deleted.push(id);
+    // Deleted from the account too, even if it seems never to have got there:
+    // its first upload may be on its way.
+    if (!index.deleted.includes(id)) index.deleted.push(id);
     delete index.lectures[id];
     dropBody(id);
     writeIndex();
@@ -382,14 +394,14 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
       if (gone.has(remote.id) || index.deleted.includes(remote.id)) continue;
       const local = index.lectures[remote.id];
       if (!local) {
-        index.lectures[remote.id] = { ...remote, rev: 0, dirty: false, onServer: true, hasBody: false, full: false };
+        index.lectures[remote.id] = { ...remote, rev: 0, dirty: false, onServer: true, hasBody: false, changedAt: 0, full: false };
         continue;
       }
       local.onServer = true;
       // Changes made here win; they upload next.
       if (local.dirty || local.serverUpdatedAt === remote.serverUpdatedAt) continue;
       // Changed on another computer since this one last saw it.
-      Object.assign(local, remote, { hasBody: false });
+      Object.assign(local, remote, { hasBody: false, changedAt: Date.now() });
       dropBody(remote.id);
     }
     for (const [id, local] of Object.entries(index.lectures)) {
@@ -456,7 +468,8 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     }
     const list = wantList || sync.state !== 'synced';
     wantList = false;
-    setSync('syncing');
+    // A problem stays on show while it's tried again, until it's gone.
+    if (['idle', 'synced'].includes(sync.state)) setSync('syncing');
     try {
       // Deletes first: they make room.
       for (const id of [...index.deleted]) {
@@ -476,14 +489,22 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
         emit();
       }
       let full = false;
+      let problem = null;
       const waiting = Object.values(index.lectures)
         .filter((m) => (m.dirty || !m.onServer) && (m.hasBody || m.onServer))
         .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
       for (const meta of waiting) {
         if (!index.lectures[meta.id]) continue;
-        if ((await upload(client, meta.id)) === 'full') full = true;
+        try {
+          if ((await upload(client, meta.id)) === 'full') full = true;
+        } catch (err) {
+          // One lecture the account refuses doesn't hold up the others.
+          if (classify(err) !== 'error') throw err;
+          problem = err;
+        }
         if (user !== forUser) return;
       }
+      if (problem) throw problem;
       failures = 0;
       setSync(full ? 'full' : 'synced');
     } catch (err) {

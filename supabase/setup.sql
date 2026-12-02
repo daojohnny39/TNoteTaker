@@ -35,7 +35,8 @@ with check (
 -- account can read or change. `body` is the transcript, voices and notes as
 -- JSON, Brotli-compressed and base64-encoded by the app.
 --
--- `size` is what a row takes (title, preview and body, in bytes). The trigger
+-- `size` is what a row takes (title, preview and body, in bytes, plus 256 for
+-- the row itself, so empty rows aren't free). The trigger
 -- sets it, and refuses a save that would take the account past its allowance:
 -- 50 MB, or what lecture_quotas says for that account. To give someone more,
 -- add a row there in the Table Editor (user_id from Authentication → Users,
@@ -100,7 +101,8 @@ declare
   others bigint;
   allowed bigint;
 begin
-  new.size := octet_length(new.title) + octet_length(new.preview) + octet_length(new.body);
+  -- 256: the row itself, as ROW_BYTES in src/library.js.
+  new.size := 256 + octet_length(new.title) + octet_length(new.preview) + octet_length(new.body);
   new.updated_at := now();
   if tg_op = 'UPDATE' then
     -- A row stays with its lecture and its account.

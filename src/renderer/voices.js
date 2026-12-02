@@ -281,7 +281,11 @@
       }
       for (const pair of list(data.alias)) {
         const [from, to] = list(pair);
-        if (int(from) !== null && int(to) !== null && from !== to) filter.alias.set(from, to);
+        if (int(from) === null || int(to) === null || filter.alias.has(from)) continue;
+        // An alias that would lead back to itself is dropped.
+        let end = to;
+        for (let steps = filter.alias.size; filter.alias.has(end) && steps > 0; steps--) end = filter.alias.get(end);
+        if (end !== from) filter.alias.set(from, to);
       }
       filter.instructor = int(data.instructor);
       for (const r of list(data.reigns)) {
@@ -316,7 +320,8 @@
     // --- voices -------------------------------------------------------------
 
     resolve(id) {
-      while (id !== null && this.alias.has(id)) id = this.alias.get(id);
+      // At most one step per alias, so a loop (only a damaged saved lecture has one) can't hang.
+      for (let steps = this.alias.size; id !== null && this.alias.has(id) && steps > 0; steps--) id = this.alias.get(id);
       return id;
     }
 

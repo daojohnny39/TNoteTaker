@@ -491,6 +491,10 @@ test('malformed saved voices are dropped instead of trusted', () => {
   });
   assert.deepEqual(copy.speakers.map((s) => [s.id, s.seconds, s.sum.length]), [[3, 0, 3]]);
   assert.deepEqual([...copy.alias], [[6, 3]]);
+  // Aliases that loop are dropped, so nothing hangs.
+  const looped = VoiceFilter.fromJSON({ alias: [[1, 2], [2, 3], [3, 1]], turns: [{ id: 1, speaker: 1, segments: [{ text: 'Hi', start: 0, end: 1 }] }] });
+  assert.deepEqual([...looped.alias], [[1, 2], [2, 3]]);
+  assert.equal(looped.resolve(1), 3);
   assert.equal(copy.turns.length, 1);
   assert.equal(copy.turns[0].override, null);
   assert.equal(copy.nextTurn, 2);

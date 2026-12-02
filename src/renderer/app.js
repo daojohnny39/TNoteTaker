@@ -685,6 +685,10 @@ const transcript = {
   lastEnd: -Infinity, // end of the last finished utterance, in seconds
   startedAt: null, // when the first paragraph appeared; names saved files
   source: '', // recording the transcript came from, if any
+  // Where the recording's 0:00 falls in the transcript: after a saved lecture
+  // (or a transcript file), recording on picks up its clock, so new words come
+  // after the old ones. Paragraphs before it have no recording.
+  offset: 0,
   previewEl: document.createElement('span'),
 
   get hasText() {
@@ -849,6 +853,7 @@ const transcript = {
   },
 
   showPreview(text, start) {
+    start += this.offset;
     this.withScroll(() => {
       if (text) this.place(start);
       const current = this.paragraphs.at(-1);
@@ -875,6 +880,8 @@ const transcript = {
 
   // `voice` is the voice print from Transcriber.voicePrint().
   commit(text, start, end, voice) {
+    start += this.offset;
+    end += this.offset;
     const { turn, changed } = voices.add({
       text,
       start,
@@ -940,8 +947,14 @@ const transcript = {
     this.source = name;
     this.placedStart = null;
     this.previewEl.textContent = '';
+    this.offset = this.clockAfter();
     renderToolbar();
     touchLecture();
+  },
+
+  // Where a recording that goes on from here starts: a paragraph's pause after the end.
+  clockAfter() {
+    return this.paragraphs.length ? Math.ceil(Math.max(0, this.lastEnd) + NEW_PARAGRAPH_GAP) : 0;
   },
 
   // Moves an utterance that has turned solid into the paragraph's editable words,
@@ -1090,6 +1103,7 @@ const transcript = {
     this.source = typeof saved?.source === 'string' ? saved.source : '';
     this.placedStart = null;
     this.previewEl.textContent = '';
+    this.offset = this.clockAfter();
     transcriber.history = this.recentText(HISTORY_CHARS);
     renderToolbar();
     return { parts, done };
@@ -1102,6 +1116,7 @@ const transcript = {
     this.lastEnd = -Infinity;
     this.startedAt = null;
     this.source = '';
+    this.offset = 0;
     this.previewEl.textContent = '';
     voices = newVoiceFilter();
     $('empty').hidden = false;
@@ -1258,12 +1273,15 @@ const newLectureState = () => ({
   id: null,
   title: '', // what the student named it; the automatic name otherwise
   created: new Date(),
-  dirty: false, // changed since the last save
+  dirty: false, // changed since the last save that worked
   timer: null,
-  saving: Promise.resolve(),
+  saving: Promise.resolve({ ok: true }), // the latest save, resolving to its result
+  pending: 0, // saves sent and not yet on disk
   error: '', // why the last save failed
   loading: false, // being put on screen; that isn't a change
   paused: false, // deleted, with Undo still offered: not saved meanwhile
+  changedAt: 0, // when the version on screen came from another computer
+  stale: false, // another computer changed it since it was opened here
 });
 let lecture = newLectureState();
 
@@ -1372,6 +1390,7 @@ function renderDockStatus() {
 
 let toolbarHasAudio = false; // whether renderToolbar() last saw any recorded audio
 let savingRecording = false;
+let savedSamples = 0; // how much of the recording was last saved to a file
 
 function renderToolbar() {
   const hasAudio = transcriber.recording.length > 0;
@@ -1502,13 +1521,15 @@ async function startMic() {
 async function startFile(name, data, muted = false) {
   if (codeLocked() || startingInput || !signedIn()) return;
   try {
-    await opening(async () => {
-      await freshLecture();
+    const opened = await opening(async () => {
+      if (!(await freshLecture(`transcribe ${name}`))) return false;
       showView('lecture');
       player.pause();
       showNotice('');
       await audio.startFile(data, { muted, onEnded: stopInput });
+      return true;
     });
+    if (!opened) return;
   } catch (err) {
     showNotice(`Couldn't play ${name}: ${err.message || 'unsupported format'}`);
     return;
@@ -1629,7 +1650,7 @@ async function openTranscript(name, text) {
     showNotice(`${name} has no text in it.`);
     return;
   }
-  await opening(() => freshLecture());
+  if (!(await opening(() => freshLecture(`open ${name}`)))) return;
   showView('lecture');
   showNotice('');
   transcript.importText(paragraphs, name);
@@ -1694,12 +1715,14 @@ saveAudioBtn.addEventListener('click', async () => {
   if (savingRecording || !transcriber.recording.length) return;
   savingRecording = true;
   renderToolbar();
+  const samples = transcriber.recording.length;
   let result;
   try {
     result = await saveRecording();
   } catch (err) {
     result = { ok: false, message: err.message };
   }
+  if (result.ok) savedSamples = Math.max(savedSamples, samples);
   savingRecording = false;
   renderToolbar();
   if (result.ok) toast(`Saved ${result.name}`);
@@ -1718,7 +1741,7 @@ let playingPart = null;
 // Plays from `seconds`, or on from where it paused.
 function startPlayback(seconds) {
   if (!canPlay()) return;
-  const at = seconds === undefined ? undefined : Math.round(seconds * SAMPLE_RATE);
+  const at = seconds === undefined ? undefined : Math.max(0, Math.round((seconds - transcript.offset) * SAMPLE_RATE));
   player.play(transcriber.recording, at).catch((err) => {
     showNotice(`Couldn't play the recording: ${err.message}`);
     renderPlayer();
@@ -1728,6 +1751,7 @@ function startPlayback(seconds) {
 
 function playParagraph(paragraph) {
   if (mode !== 'idle' || startingInput) toast('Stop transcribing to play the recording.');
+  else if (!transcriber.recording.length || paragraph.start < transcript.offset) toast('There’s no recording of this part. Recordings aren’t saved with lectures.');
   else startPlayback(paragraph.start);
 }
 
@@ -1739,7 +1763,7 @@ function renderPlayer() {
   const playing = current && player.playing;
   const duration = recording.seconds;
   const seconds = current ? Math.min(player.position / SAMPLE_RATE, duration) : 0;
-  highlightPlayback(current ? seconds : null);
+  highlightPlayback(current ? seconds + transcript.offset : null);
   if (!show) return;
 
   playBtn.classList.toggle('playing', playing);
@@ -2740,6 +2764,9 @@ function renderLoginSettings() {
 
 $('sign-out-btn').addEventListener('click', async () => {
   if (isTranscribing()) return;
+  // Saved to this account's lectures before it signs out.
+  commitEdits();
+  await saveLecture();
   const result = await loginAction(() => window.tnt.signOutAccount());
   if (result && !result.ok && result.message) showNotice(`Couldn’t sign out: ${result.message}`);
 });
@@ -3415,6 +3442,8 @@ $('splitter').addEventListener('keydown', (event) => {
 // account; this part turns the screen into data and back, and draws the list.
 
 const SAVE_DELAY = 3000; // a change is saved within this long
+const RETRY_SAVE = 15_000; // after a save fails
+const LECTURE_VERSION = 1; // of what lectureData() writes; newer ones need an update to open
 const deleting = new Map(); // id → title, while the toast still offers Undo
 const cardEls = new Map(); // id → its card on the home screen
 let searchText = '';
@@ -3451,29 +3480,31 @@ function lectureMeta() {
 function lectureData() {
   const partIndex = new Map(); // the transcript numbers its utterances; notes point at them
   const data = transcript.toData(partIndex);
-  return { version: 1, ...data, notes: board.toData(partIndex) };
+  return { version: LECTURE_VERSION, ...data, notes: board.toData(partIndex) };
 }
 
 // Called after every change to the lecture on screen.
 function touchLecture() {
-  if (!signedIn() || lecture.loading || lecture.paused) return;
+  if (lecture.loading) return;
   lecture.dirty = true;
+  if (lecture.paused || !signedIn()) return;
   // Not pushed back by more changes, so a lecture in progress saves every few seconds.
   if (!lecture.timer) lecture.timer = setTimeout(saveLecture, SAVE_DELAY);
 }
 
-// Saves the lecture on screen now if it changed. Resolves once it's saved on
-// this computer; the upload to the account follows.
+// Saves the lecture on screen now if it changed. Resolves to the result once
+// it's saved on this computer (or failed); the upload to the account follows.
 function saveLecture() {
-  clearTimeout(lecture.timer);
-  lecture.timer = null;
-  if (!lecture.dirty || lecture.paused || !signedIn()) return lecture.saving;
-  lecture.dirty = false;
-  if (!worthSaving()) return lecture.saving;
-  const first = !lecture.id;
-  if (first) lecture.id = crypto.randomUUID();
   const target = lecture;
+  clearTimeout(target.timer);
+  target.timer = null;
+  if (!target.dirty || target.paused || !signedIn()) return target.saving;
+  target.dirty = false;
+  if (!worthSaving()) return target.saving;
+  const first = !target.id;
+  if (first) target.id = crypto.randomUUID();
   const request = { meta: lectureMeta(), data: lectureData() };
+  target.pending++;
   target.saving = target.saving.then(async () => {
     let result;
     try {
@@ -3481,12 +3512,27 @@ function saveLecture() {
     } catch (err) {
       result = { ok: false, message: cleanRemoteError(err) };
     }
-    if (result.gone) return;
+    target.pending--;
+    if (result.gone) return { ok: true };
     target.error = result.ok ? '' : result.message || 'Couldn’t save this lecture.';
+    if (!result.ok) {
+      // Still to be saved: tried again shortly, and on the way out.
+      target.dirty = true;
+      if (target === lecture && !target.timer) target.timer = setTimeout(saveLecture, RETRY_SAVE);
+    }
     if (target === lecture) renderTitle();
+    return result;
   });
   if (first) renderToolbar(); // Delete needs a saved lecture
   return target.saving;
+}
+
+// Edits still open (a note, a name) go into the lecture before it's saved and put away.
+function commitEdits() {
+  finishTitleEdit(true);
+  finishCardRename(true);
+  board.finishInline(true);
+  board.finishEdit();
 }
 
 // Empties the lecture screen for another lecture. The one that was there must
@@ -3495,6 +3541,7 @@ function resetWorkspace() {
   clearTimeout(lecture.timer);
   finishTitleEdit(false);
   lecture = newLectureState();
+  savedSamples = 0;
   player.reset();
   transcript.clear();
   transcriber.reset();
@@ -3509,13 +3556,36 @@ function resetWorkspace() {
 }
 
 // Puts the lecture on screen away, saved, so another can start, unless there's
-// nothing in it. Transcription stops and finishes first.
-async function freshLecture() {
+// nothing in it. `action` says what comes next ("start a new lecture"), for
+// the question asked when that stops a recording or leaves its audio behind.
+// Resolves to false if it stays: the student said no, or it couldn't be saved.
+async function freshLecture(action) {
+  commitEdits();
+  if (!worthSaving() && !transcriber.recording.length && !lecture.id && mode === 'idle') return true;
+  if (!confirmLeave(action)) return false;
   if (mode !== 'idle') stopInput();
   while (transcriber.busy) await transcriber.loopPromise?.catch(() => {});
-  if (!worthSaving() && !transcriber.recording.length && !lecture.id) return;
-  await saveLecture();
+  const result = await saveLecture();
+  if (!result.ok && worthSaving()) {
+    showNotice(`“${lectureTitle()}” couldn’t be saved, so it’s still open. ${result.message || ''}`.trim());
+    return false;
+  }
   resetWorkspace();
+  return true;
+}
+
+// Before a lecture is put away: stopping a recording, or leaving behind audio
+// that isn't saved (it isn't kept with the lecture), is asked about first.
+function confirmLeave(action) {
+  const live = mode !== 'idle';
+  const audio = transcriber.recording.length > savedSamples;
+  if (!live && !audio) return true;
+  const what = mode === 'file' ? `Stop transcribing ${fileName}` : 'Stop recording';
+  const question = live ? `${what} and ${action}?` : `${action.charAt(0).toUpperCase()}${action.slice(1)}?`;
+  const detail = audio
+    ? 'The transcript and notes are saved, but the recording isn’t kept with the lecture. To keep it, press Cancel and save it with the audio button above the transcript.'
+    : 'Everything so far is saved.';
+  return window.confirm(`${question}\n\n${detail}`);
 }
 
 // --- Moving between the two screens -------------------------------------------
@@ -3559,8 +3629,7 @@ function nameForTransition(id) {
 
 async function newLecture() {
   if (codeLocked() || startingInput || !signedIn()) return;
-  if (mode !== 'idle' && !confirmStop()) return;
-  await opening(() => freshLecture());
+  if (!(await opening(() => freshLecture('start a new lecture')))) return;
   await showView('lecture');
   recordBtn.focus({ preventScroll: true });
   announce('New lecture');
@@ -3575,10 +3644,8 @@ async function goHome() {
     if (!confirmStop()) return;
     stopInput();
   }
-  finishTitleEdit(true);
   // A note still open for editing keeps what was typed.
-  board.finishInline(true);
-  board.finishEdit();
+  commitEdits();
   player.pause();
   saveLecture();
   const id = lecture.id && library.lectures.some((l) => l.id === lecture.id) ? lecture.id : null;
@@ -3589,8 +3656,9 @@ async function goHome() {
 
 async function openLecture(id) {
   if (openingId || codeLocked() || startingInput) return;
-  // Still on the lecture screen behind this one, recording and all.
-  if (id === lecture.id) {
+  // Still on the lecture screen behind this one, recording and all, unless
+  // another computer has changed it since.
+  if (id === lecture.id && !lecture.stale) {
     await showView('lecture', { card: id });
     return;
   }
@@ -3603,29 +3671,43 @@ async function openLecture(id) {
     result = { ok: false, message: cleanRemoteError(err) };
   }
   openingId = null;
-  if (!result.ok || currentView !== 'home' || !signedIn() || deleting.has(id)) {
+  if (result.ok && !(result.data?.version <= LECTURE_VERSION)) {
+    result = { ok: false, message: 'This lecture was saved by a newer TNoteTaker. Update this one (Settings → Updates) to open it.' };
+  }
+  if (!result.ok || !signedIn() || deleting.has(id)) {
     renderHome();
     if (result.message) toast(result.message, { duration: 6000 });
     return;
   }
-  await opening(() => freshLecture());
+  const title = result.meta?.title || 'this lecture';
+  if (!(await opening(() => freshLecture(`open “${title}”`)))) {
+    renderHome();
+    return;
+  }
   lecture.id = id;
   lecture.title = result.meta?.title || '';
+  lecture.changedAt = result.meta?.changedAt || 0;
   lecture.loading = true;
   try {
     const { parts, done } = transcript.load(result.data);
     notesEngine.restoreProgress(done);
     await showView('lecture', { card: id });
     await board.load(result.data?.notes, parts);
+  } catch (err) {
+    // Half on screen: nothing of it may be saved over the lecture.
+    resetWorkspace();
+    await showView('home');
+    toast(`Couldn’t open “${title}”: ${err.message}`, { duration: 8000 });
+    return;
   } finally {
     lecture.loading = false;
   }
   refreshControls();
   board.scroller.focus({ preventScroll: true });
   announce(`Opened ${lectureTitle()}`);
-  // Anything that has no notes yet (the app closed mid-lecture, or notes were
-  // off) gets them now, if notes are on.
-  notesEngine.finish();
+  // A lecture with notes whose end has none (the app closed mid-lecture) gets
+  // the rest now. One recorded with notes off stays as it is.
+  if (board.hasNotes) notesEngine.finish();
 }
 
 // Deleting asks nothing: the card goes, and the toast offers Undo until it
@@ -3636,9 +3718,10 @@ function deleteLecture(id, { keyboard = false } = {}) {
   if (!meta || deleting.has(id)) return;
   if (id === lecture.id) {
     if (isTranscribing()) return;
+    // Saved as it is now, in case of Undo; changes meanwhile wait.
+    commitEdits();
+    saveLecture();
     lecture.paused = true;
-    clearTimeout(lecture.timer);
-    lecture.timer = null;
   }
   if (renaming?.id === id) finishCardRename(false);
   deleting.set(id, meta.title);
@@ -3660,7 +3743,11 @@ function deleteLecture(id, { keyboard = false } = {}) {
       cardEls.get(id)?.classList.remove('leaving');
       if (id === lecture.id) {
         lecture.paused = false;
-        if (lecture.dirty) touchLecture();
+        if (lecture.dirty) {
+          clearTimeout(lecture.timer);
+          lecture.timer = null;
+          touchLecture();
+        }
       }
       renderHome({ added: id });
       announce('Lecture restored');
@@ -3697,6 +3784,10 @@ function renderSaveState() {
   let icon = 'i-cloud-check';
   let kind = '';
   let tip = 'Saved to your account. It’s on every computer you sign in to.';
+  if (!meta || meta.local) {
+    // On this computer, and on its way to the account.
+    [text, icon, tip] = ['Saving…', 'i-cloud-up', 'Saved on this computer. Uploading to your account…'];
+  }
   if (lecture.error) {
     [text, icon, kind, tip] = ['Not saved', 'i-alert', 'error', lecture.error];
   } else if (meta?.full) {
@@ -3941,6 +4032,25 @@ function applyLibrary(next) {
   library = next;
   renderHome();
   renderTitle();
+  // Changed on another computer since it was opened here. With nothing unsaved
+  // here, it can be shown as it is now; otherwise the next save here wins.
+  const meta = lecture.id && library.lectures.find((l) => l.id === lecture.id);
+  if (meta && meta.changedAt > lecture.changedAt) {
+    lecture.changedAt = meta.changedAt;
+    if (lecture.dirty || lecture.pending || isTranscribing()) return;
+    lecture.stale = true;
+    if (currentView === 'lecture') {
+      const id = lecture.id;
+      toast('This lecture was changed on another computer.', {
+        action: 'Show changes',
+        duration: 12_000,
+        onAction: () => {
+          if (lecture.id === id && lecture.stale) openLecture(id);
+          return true;
+        },
+      });
+    }
+  }
 }
 
 function startCardRename(id) {
@@ -4015,7 +4125,11 @@ $('search').addEventListener('keydown', (event) => {
 // A new account on this computer (or the first sign-in): its own lectures, from the home screen.
 function syncLibraryUser() {
   const id = signedIn() ? login.user?.id || null : signedInUser;
-  if (id === signedInUser) return;
+  if (id === signedInUser) {
+    // Signed back in: what changed meanwhile is saved now.
+    if (signedIn() && lecture.dirty && !lecture.timer) touchLecture();
+    return;
+  }
   const switching = signedInUser !== null;
   signedInUser = id;
   if (!switching) return;
@@ -4037,10 +4151,11 @@ window.addEventListener('keydown', (event) => {
 // The window is closing: whatever changed since the last save is saved now,
 // and lectures deleted with Undo still offered are deleted.
 window.addEventListener('beforeunload', () => {
-  finishTitleEdit(true);
+  commitEdits();
   clearTimeout(lecture.timer);
   const request = { remove: [...deleting.keys()], save: null };
-  if (lecture.dirty && !lecture.paused && signedIn() && worthSaving()) {
+  // Also when a save is still on its way: this one lands first and wins.
+  if ((lecture.dirty || lecture.pending) && !lecture.paused && signedIn() && worthSaving()) {
     if (!lecture.id) lecture.id = crypto.randomUUID();
     request.save = { meta: lectureMeta(), data: lectureData() };
   }
@@ -4069,7 +4184,7 @@ setInterval(() => {
     waveLevels.forEach((v, i) => (waveBars[i].style.transform = `scaleY(${(0.2 + v * 0.8).toFixed(3)})`));
   }
   if (mode === 'mic') {
-    $('timer').textContent = formatTime(transcriber.elapsedSeconds);
+    $('timer').textContent = formatTime(transcript.offset + transcriber.elapsedSeconds);
   } else if (mode === 'file') {
     const position = Math.min(audio.filePosition, audio.fileDuration || 0);
     $('progress-fill').style.transform = `scaleX(${audio.fileDuration ? (position / audio.fileDuration).toFixed(4) : 0})`;
