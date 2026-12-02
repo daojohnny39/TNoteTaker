@@ -327,12 +327,6 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
   async function open(id) {
     const meta = index?.lectures[id];
     if (!meta) return { ok: false, message: 'That lecture isn’t here anymore.' };
-    // Opened from the account again: saves go to it, not to the copy.
-    if (meta.copiedTo || meta.replaced) {
-      delete meta.copiedTo;
-      meta.replaced = false;
-      writeIndex();
-    }
     const forUser = user;
     let packed = null;
     if (meta.hasBody) {
@@ -376,10 +370,23 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     }
     try {
       const data = JSON.parse((await decompress(packed)).toString('utf8'));
-      return { ok: true, meta: status().lectures.find((m) => m.id === id) || null, data };
+      // Which version this is, for adopted() once it's on screen.
+      const version = index?.lectures[id]?.serverUpdatedAt || '';
+      return { ok: true, meta: status().lectures.find((m) => m.id === id) || null, data, version };
     } catch {
       return { ok: false, message: 'This lecture couldn’t be read. It may be damaged.' };
     }
+  }
+
+  // The window has put the lecture on screen as open() gave it (`version`):
+  // saves go to it again, not to a copy. Not if a newer version came meanwhile.
+  function adopted(id, version) {
+    const meta = index?.lectures[id];
+    if (!meta || (!meta.copiedTo && !meta.replaced) || meta.serverUpdatedAt !== String(version || '')) return { ok: false };
+    delete meta.copiedTo;
+    meta.replaced = false;
+    writeIndex();
+    return { ok: true };
   }
 
   // --- the account -----------------------------------------------------------------
@@ -644,7 +651,7 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     later(0, { list: true });
   }
 
-  return { start, stop, status, save, saveNow, rename, remove, open, refresh };
+  return { start, stop, status, save, saveNow, rename, remove, open, adopted, refresh };
 }
 
 module.exports = { createLibrary, cleanMeta, classify, sizeOf, DEFAULT_QUOTA };

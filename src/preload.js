@@ -61,6 +61,8 @@ contextBridge.exposeInMainWorld('tnt', {
   refreshLectures: () => ipcRenderer.invoke('library:refresh'),
   saveLecture: (request) => ipcRenderer.invoke('library:save', request),
   openLecture: (id) => ipcRenderer.invoke('library:open', id),
+  // The lecture open() gave is on screen now (library.js adopted()).
+  adoptedLecture: (id, version) => ipcRenderer.invoke('library:adopted', { id, version }),
   renameLecture: (id, title) => ipcRenderer.invoke('library:rename', { id, title }),
   deleteLecture: (id) => ipcRenderer.invoke('library:delete', id),
   // The window is closing: saved before it goes, so this one waits for the answer.

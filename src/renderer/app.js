@@ -3732,6 +3732,9 @@ async function openLecture(id, { quiet = false } = {}) {
   // As saved: unchanged, it isn't saved again.
   lecture.lastSaved = JSON.stringify({ meta: lectureMeta(), data: lectureData() });
   lecture.listed = true;
+  // On screen as the account has it: its saves go to it again (not to a copy).
+  // Before any save here, which the main process takes in order.
+  await window.tnt.adoptedLecture(id, result.version).catch(() => {});
   refreshControls();
   if (scrolled) {
     scroller.scrollTop = scrolled.transcript;

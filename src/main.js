@@ -718,6 +718,7 @@ app.whenReady().then(() => {
   ipcMain.handle('library:refresh', () => library.refresh());
   ipcMain.handle('library:save', (_event, request) => library.save(request));
   ipcMain.handle('library:open', (_event, id) => library.open(id));
+  ipcMain.handle('library:adopted', (_event, { id, version } = {}) => library.adopted(id, version));
   ipcMain.handle('library:rename', (_event, { id, title } = {}) => library.rename(id, title));
   ipcMain.handle('library:delete', (_event, id) => library.remove(id));
   ipcMain.on('library:closing', (event, request) => {

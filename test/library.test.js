@@ -424,7 +424,10 @@ test('a lecture changed on another computer since this one saw it is kept as a c
   // A save still meant for the original goes to the copy, until the original is opened again.
   const late = await library.save({ meta: meta(1), data: body('typo fixed again') });
   assert.equal(late.id, copy.id);
-  assert.deepEqual((await library.open(id(1))).data, body('thirty more minutes'));
+  const opened = await library.open(id(1));
+  assert.deepEqual(opened.data, body('thirty more minutes'));
+  assert.equal((await library.save({ meta: meta(1), data: body('not on screen yet') })).id, copy.id);
+  library.adopted(id(1), opened.version);
   assert.equal((await library.save({ meta: meta(1), data: body('on top of theirs') })).id, id(1));
   await timers.flush();
   assert.notEqual(account.rows.get(id(1)).body, theirs);
@@ -458,9 +461,49 @@ test('a save from a screen that still shows the old version, after the list says
   await timers.flush();
   assert.equal(account.rows.get(id(1)).body, theirs);
   assert.equal(account.rows.get(result.id).title, 'Lecture 1 (this computer’s copy)');
-  // Opened again from the account, it saves to itself.
-  assert.deepEqual((await library.open(id(1))).data, body('thirty more minutes'));
+  // Opened again from the account and on screen, it saves to itself.
+  const opened = await library.open(id(1));
+  assert.deepEqual(opened.data, body('thirty more minutes'));
+  library.adopted(id(1), opened.version);
   assert.equal((await library.save({ meta: meta(1), data: body('on top of theirs') })).id, id(1));
+});
+
+test('a reload that fails leaves the protection on', async (t) => {
+  const { account, timers, library } = setup(t);
+  library.start(USER);
+  await library.save({ meta: meta(1), data: body('first') });
+  await timers.flush();
+  const zlib = require('node:zlib');
+  const theirs = zlib.brotliCompressSync(Buffer.from(JSON.stringify(body('theirs')))).toString('base64');
+  account.rows.set(id(1), { ...account.rows.get(id(1)), body: theirs, updated_at: '2026-12-09T00:00:00Z' });
+  library.refresh();
+  await timers.flush();
+  account.offline = true;
+  assert.equal((await library.open(id(1))).ok, false);
+  account.offline = false;
+  const saved = await library.save({ meta: meta(1), data: body('old screen') });
+  assert.notEqual(saved.id, id(1));
+  await timers.flush();
+  assert.equal(account.rows.get(id(1)).body, theirs);
+});
+
+test('adopting a version that is no longer the newest leaves the protection on', async (t) => {
+  const { account, timers, library } = setup(t);
+  library.start(USER);
+  await library.save({ meta: meta(1), data: body('first') });
+  await timers.flush();
+  const zlib = require('node:zlib');
+  const edit = (words, stamp) => account.rows.set(id(1), { ...account.rows.get(id(1)), body: zlib.brotliCompressSync(Buffer.from(JSON.stringify(body(words)))).toString('base64'), updated_at: stamp });
+  edit('second', '2026-12-09T00:00:00Z');
+  library.refresh();
+  await timers.flush();
+  const opened = await library.open(id(1));
+  // Changed again before it's on screen.
+  edit('third', '2026-12-09T00:00:01Z');
+  library.refresh();
+  await timers.flush();
+  assert.equal(library.adopted(id(1), opened.version).ok, false);
+  assert.notEqual((await library.save({ meta: meta(1), data: body('second, edited') })).id, id(1));
 });
 
 test('an upload that went through but whose reply was lost is not taken for a change elsewhere', async (t) => {
