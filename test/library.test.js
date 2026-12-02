@@ -39,10 +39,11 @@ function fakeAccount({ quota = DEFAULT_QUOTA } = {}) {
     if (account.missing) return { data: null, error: { code: 'PGRST205', message: "Could not find the table 'public.lectures'" } };
     const pick = (row) => (q.columns ? Object.fromEntries(q.columns.split(',').map((c) => [c, row[c]])) : row);
     if (q.op === 'rpc') return { data: account.quota };
+    const matches = (row) => Boolean(row) && Object.entries(q.filters).every(([column, value]) => row[column] === value);
     if (q.op === 'select') {
-      if (q.eq) {
-        const row = rows.get(q.eq);
-        return { data: row ? pick(row) : null };
+      if (q.filters.id) {
+        const row = rows.get(q.filters.id);
+        return { data: matches(row) ? pick(row) : null };
       }
       const all = [...rows.values()].sort((a, b) => b.started_at.localeCompare(a.started_at));
       return { data: all.slice(q.range[0], q.range[1] + 1).map(pick) };
@@ -52,13 +53,13 @@ function fakeAccount({ quota = DEFAULT_QUOTA } = {}) {
       return result.error ? result : { data: result.data.map(pick) };
     }
     if (q.op === 'update') {
-      const existing = rows.get(q.eq);
-      if (!existing) return { data: [] };
+      const existing = rows.get(q.filters.id);
+      if (!matches(existing)) return { data: [] };
       const result = write(q.row, existing);
       return result.error ? result : { data: result.data.map(pick) };
     }
     if (q.op === 'delete') {
-      rows.delete(q.eq);
+      rows.delete(q.filters.id);
       return { data: null };
     }
     throw new Error(`unexpected ${q.op}`);
@@ -84,8 +85,8 @@ function fakeAccount({ quota = DEFAULT_QUOTA } = {}) {
         q.op = 'delete';
         return b;
       },
-      eq(_column, value) {
-        q.eq = value;
+      eq(column, value) {
+        q.filters[column] = value;
         return b;
       },
       order: () => b,
@@ -99,8 +100,8 @@ function fakeAccount({ quota = DEFAULT_QUOTA } = {}) {
     return b;
   }
   account.client = {
-    from: () => builder({}),
-    rpc: () => builder({ op: 'rpc' }),
+    from: () => builder({ filters: {} }),
+    rpc: () => builder({ op: 'rpc', filters: {} }),
   };
   return account;
 }
@@ -400,4 +401,43 @@ test('an offline state stays on show while it is tried again', async (t) => {
   library.refresh();
   await timers.flush();
   assert.ok(changes.every((s) => s.sync.state === 'offline'));
+});
+
+test('a lecture changed on another computer since this one saw it is kept as a copy, not written over', async (t) => {
+  const { account, timers, library } = setup(t);
+  library.start(USER);
+  await library.save({ meta: meta(1), data: body('first') });
+  await timers.flush();
+  // Another computer records more; this one, not having looked, fixes a typo.
+  const zlib = require('node:zlib');
+  const theirs = zlib.brotliCompressSync(Buffer.from(JSON.stringify(body('thirty more minutes')))).toString('base64');
+  account.rows.set(id(1), { ...account.rows.get(id(1)), body: theirs, updated_at: '2026-12-09T00:00:00Z' });
+  await library.save({ meta: meta(1), data: body('first, typo fixed') });
+  await timers.flush();
+  assert.equal(account.rows.get(id(1)).body, theirs);
+  const status = library.status();
+  const original = status.lectures.find((l) => l.id === id(1));
+  const copy = status.lectures.find((l) => l.id === original.copiedTo);
+  assert.equal(copy.title, 'Lecture 1 (this computer’s copy)');
+  assert.ok(account.rows.has(copy.id));
+  assert.deepEqual((await library.open(copy.id)).data, body('first, typo fixed'));
+  // A save still meant for the original goes to the copy, until the original is opened again.
+  const late = await library.save({ meta: meta(1), data: body('typo fixed again') });
+  assert.equal(late.id, copy.id);
+  assert.deepEqual((await library.open(id(1))).data, body('thirty more minutes'));
+  assert.equal((await library.save({ meta: meta(1), data: body('on top of theirs') })).id, id(1));
+  await timers.flush();
+  assert.notEqual(account.rows.get(id(1)).body, theirs);
+});
+
+test('a lecture deleted on another computer but changed here goes back up', async (t) => {
+  const { account, timers, library } = setup(t);
+  library.start(USER);
+  await library.save({ meta: meta(1), data: body('first') });
+  await timers.flush();
+  account.rows.delete(id(1));
+  await library.save({ meta: meta(1), data: body('changed here') });
+  await timers.flush();
+  assert.ok(account.rows.has(id(1)));
+  assert.equal(library.status().lectures.length, 1);
 });

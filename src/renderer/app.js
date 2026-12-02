@@ -1094,6 +1094,7 @@ const transcript = {
       }
       paragraph.heard = true;
       paragraph.edited = p?.edited === true;
+      this.lastEnd = Math.max(this.lastEnd, paragraph.start);
       this.settle(paragraph, null);
       this.syncText(paragraph);
       this.renderParagraph(paragraph);
@@ -1282,6 +1283,8 @@ const newLectureState = () => ({
   paused: false, // deleted, with Undo still offered: not saved meanwhile
   changedAt: 0, // when the version on screen came from another computer
   stale: false, // another computer changed it since it was opened here
+  lastSaved: '', // what the last save sent, so an unchanged lecture isn't saved again
+  listed: false, // it has been in the list of saved lectures
 });
 let lecture = newLectureState();
 
@@ -2764,9 +2767,15 @@ function renderLoginSettings() {
 
 $('sign-out-btn').addEventListener('click', async () => {
   if (isTranscribing()) return;
-  // Saved to this account's lectures before it signs out.
+  // Saved to this account's lectures before it signs out; if that fails, it
+  // stays signed in. A delete with Undo still offered goes through first.
+  if (deleting.size) hideToast();
   commitEdits();
-  await saveLecture();
+  const saved = await saveLecture();
+  if (!saved.ok && (worthSaving() || lecture.id)) {
+    showNotice(`Didn’t sign out: “${lectureTitle()}” couldn’t be saved. ${saved.message || ''}`.trim());
+    return;
+  }
   const result = await loginAction(() => window.tnt.signOutAccount());
   if (result && !result.ok && result.message) showNotice(`Couldn’t sign out: ${result.message}`);
 });
@@ -3500,10 +3509,15 @@ function saveLecture() {
   target.timer = null;
   if (!target.dirty || target.paused || !signedIn()) return target.saving;
   target.dirty = false;
-  if (!worthSaving()) return target.saving;
+  // A new lecture with nothing in it isn't saved; a saved one emptied out is.
+  if (!worthSaving() && !target.id) return target.saving;
   const first = !target.id;
   if (first) target.id = crypto.randomUUID();
   const request = { meta: lectureMeta(), data: lectureData() };
+  // Opening a note and closing it unchanged, say: nothing to save or upload.
+  const snapshot = JSON.stringify(request);
+  if (snapshot === target.lastSaved) return target.saving;
+  target.lastSaved = snapshot;
   target.pending++;
   target.saving = target.saving.then(async () => {
     let result;
@@ -3515,7 +3529,10 @@ function saveLecture() {
     target.pending--;
     if (result.gone) return { ok: true };
     target.error = result.ok ? '' : result.message || 'Couldn’t save this lecture.';
+    // Saved to this computer's copy of it (another computer changed the original).
+    if (result.ok && result.id && result.id !== target.id) followCopy(target, result.id);
     if (!result.ok) {
+      target.lastSaved = '';
       // Still to be saved: tried again shortly, and on the way out.
       target.dirty = true;
       if (target === lecture && !target.timer) target.timer = setTimeout(saveLecture, RETRY_SAVE);
@@ -3566,7 +3583,7 @@ async function freshLecture(action) {
   if (mode !== 'idle') stopInput();
   while (transcriber.busy) await transcriber.loopPromise?.catch(() => {});
   const result = await saveLecture();
-  if (!result.ok && worthSaving()) {
+  if (!result.ok && (worthSaving() || lecture.id)) {
     showNotice(`“${lectureTitle()}” couldn’t be saved, so it’s still open. ${result.message || ''}`.trim());
     return false;
   }
@@ -3657,10 +3674,14 @@ async function goHome() {
 async function openLecture(id) {
   if (openingId || codeLocked() || startingInput) return;
   // Still on the lecture screen behind this one, recording and all, unless
-  // another computer has changed it since.
-  if (id === lecture.id && !lecture.stale) {
-    await showView('lecture', { card: id });
-    return;
+  // another computer has changed it since and nothing here is unsaved.
+  if (id === lecture.id) {
+    commitEdits();
+    if (!lecture.stale || lecture.dirty || lecture.pending) {
+      lecture.stale = false;
+      await showView('lecture', { card: id });
+      return;
+    }
   }
   openingId = id;
   renderHome();
@@ -3671,8 +3692,11 @@ async function openLecture(id) {
     result = { ok: false, message: cleanRemoteError(err) };
   }
   openingId = null;
-  if (result.ok && !(result.data?.version <= LECTURE_VERSION)) {
+  const version = result.data?.version;
+  if (result.ok && typeof version === 'number' && version > LECTURE_VERSION) {
     result = { ok: false, message: 'This lecture was saved by a newer TNoteTaker. Update this one (Settings → Updates) to open it.' };
+  } else if (result.ok && !(typeof version === 'number' && version >= 1)) {
+    result = { ok: false, message: 'This lecture couldn’t be read. It may be damaged.' };
   }
   if (!result.ok || !signedIn() || deleting.has(id)) {
     renderHome();
@@ -3702,6 +3726,9 @@ async function openLecture(id) {
   } finally {
     lecture.loading = false;
   }
+  // As saved: unchanged, it isn't saved again.
+  lecture.lastSaved = JSON.stringify({ meta: lectureMeta(), data: lectureData() });
+  lecture.listed = true;
   refreshControls();
   board.scroller.focus({ preventScroll: true });
   announce(`Opened ${lectureTitle()}`);
@@ -4030,27 +4057,66 @@ function renderStorage() {
 
 function applyLibrary(next) {
   library = next;
+  const meta = lecture.id && library.lectures.find((l) => l.id === lecture.id);
+  if (meta?.copiedTo) followCopy(lecture, meta.copiedTo);
+  else if (meta) lecture.listed = true;
+  else if (lecture.id && lecture.listed && library.ready && !deleting.has(lecture.id) && !lecture.dirty && !lecture.pending) deletedElsewhere();
   renderHome();
   renderTitle();
-  // Changed on another computer since it was opened here. With nothing unsaved
-  // here, it can be shown as it is now; otherwise the next save here wins.
-  const meta = lecture.id && library.lectures.find((l) => l.id === lecture.id);
-  if (meta && meta.changedAt > lecture.changedAt) {
-    lecture.changedAt = meta.changedAt;
-    if (lecture.dirty || lecture.pending || isTranscribing()) return;
-    lecture.stale = true;
-    if (currentView === 'lecture') {
-      const id = lecture.id;
-      toast('This lecture was changed on another computer.', {
-        action: 'Show changes',
-        duration: 12_000,
-        onAction: () => {
-          if (lecture.id === id && lecture.stale) openLecture(id);
-          return true;
-        },
-      });
-    }
+  if (meta && !meta.copiedTo && meta.changedAt > lecture.changedAt) changedElsewhere(meta);
+}
+
+// This computer's version was saved as a copy, since another computer changed
+// the lecture meanwhile; what's on screen is that copy from now on.
+function followCopy(target, copyId) {
+  if (target.id === copyId) return;
+  const before = target.title || lectureTitle();
+  target.id = copyId;
+  target.title = library.lectures.find((l) => l.id === copyId)?.title || `${before} (this computer’s copy)`;
+  target.lastSaved = '';
+  if (target !== lecture) return;
+  renderTitle();
+  toast(`“${before}” was changed on another computer too, so this one is saved as “${lecture.title}”.`, { duration: 10_000 });
+}
+
+// Deleted on another computer while it was open here: it stays on screen, and
+// saves again (as a new lecture) if it's changed.
+function deletedElsewhere() {
+  const title = lectureTitle();
+  lecture.id = null;
+  lecture.title = title;
+  lecture.listed = false;
+  lecture.lastSaved = '';
+  renderToolbar();
+  if (currentView === 'lecture') toast(`“${title}” was deleted on another computer. It stays open here; change anything to save it again.`, { duration: 10_000 });
+}
+
+// Changed on another computer since it was opened here. With nothing unsaved
+// or open for editing here, the new version is shown; otherwise the next save
+// here becomes a copy (library.js), so neither version is lost.
+function changedElsewhere(meta) {
+  lecture.changedAt = meta.changedAt;
+  const busy = lecture.dirty || lecture.pending || isTranscribing() || startingInput;
+  const editing = board.editing || board.inlineEditing || !$('session-input').hidden || isEditing();
+  if (busy || editing) return;
+  lecture.stale = true;
+  if (currentView !== 'lecture') return; // it's shown as it is now when it's opened
+  if (transcriber.recording.length > savedSamples) {
+    // Showing it means letting the recording go, so that's the student's call.
+    const id = lecture.id;
+    toast('This lecture was changed on another computer.', {
+      action: 'Show changes',
+      duration: 12_000,
+      onAction: () => {
+        if (lecture.id === id && lecture.stale) openLecture(id);
+        return true;
+      },
+    });
+    return;
   }
+  openLecture(lecture.id).then(() => {
+    if (!lecture.stale) toast('Updated with changes from another computer.');
+  });
 }
 
 function startCardRename(id) {
@@ -4155,9 +4221,10 @@ window.addEventListener('beforeunload', () => {
   clearTimeout(lecture.timer);
   const request = { remove: [...deleting.keys()], save: null };
   // Also when a save is still on its way: this one lands first and wins.
-  if ((lecture.dirty || lecture.pending) && !lecture.paused && signedIn() && worthSaving()) {
+  if ((lecture.dirty || lecture.pending) && !lecture.paused && signedIn() && (worthSaving() || lecture.id)) {
     if (!lecture.id) lecture.id = crypto.randomUUID();
-    request.save = { meta: lectureMeta(), data: lectureData() };
+    const save = { meta: lectureMeta(), data: lectureData() };
+    if (lecture.pending || JSON.stringify(save) !== lecture.lastSaved) request.save = save;
   }
   if (request.save || request.remove.length) window.tnt.closingLectures(request);
 });
