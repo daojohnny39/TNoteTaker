@@ -44,6 +44,7 @@ const BROTLI = {
 };
 
 const base64Length = (bytes) => 4 * Math.ceil(bytes / 3);
+const hashOf = (text) => crypto.createHash('sha256').update(text).digest('base64').slice(0, 22);
 const sizeOf = (title, preview, packedBytes) => ROW_BYTES + Buffer.byteLength(title) + Buffer.byteLength(preview) + base64Length(packedBytes);
 // One line of text, without control characters (Postgres refuses \u0000).
 const text = (value, max) =>
@@ -129,6 +130,8 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
           serverUpdatedAt: String(meta.serverUpdatedAt || ''),
           changedAt: Math.floor(number(meta.changedAt)),
           copiedTo: ID.test(String(meta.copiedTo)) ? meta.copiedTo : undefined,
+          replaced: meta.replaced === true,
+          sent: Array.isArray(meta.sent) ? meta.sent.filter((h) => typeof h === 'string').slice(-5) : [],
           full: meta.full === true,
         };
       }
@@ -212,6 +215,9 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
       hasBody: true,
       serverUpdatedAt: before?.serverUpdatedAt || '',
       changedAt: before?.changedAt || 0,
+      copiedTo: before?.copiedTo,
+      replaced: before?.replaced === true,
+      sent: before?.sent || [],
       full: false,
     };
     index.lectures[id] = meta;
@@ -219,21 +225,33 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     return meta;
   }
 
-  // A lecture whose version here became a copy saves to the copy from then on
-  // (until it's opened again from the account).
-  function redirect(clean) {
-    const copy = clean && index.lectures[index.lectures[clean.id]?.copiedTo];
-    return copy ? { ...clean, id: copy.id, title: copy.title } : clean;
+  // Where a save for `clean.id` goes. A lecture whose version here became a
+  // copy saves to the copy from then on (until it's opened again from the
+  // account). One that another computer changed since the screen here loaded
+  // it (merge() replaced it) becomes a copy now, so the screen's older version
+  // can't go up over the newer one.
+  function route(clean) {
+    const original = index.lectures[clean.id];
+    if (!original) return clean;
+    let copy = index.lectures[original.copiedTo];
+    if (!copy && original.replaced) {
+      const id = crypto.randomUUID();
+      original.copiedTo = id;
+      copy = { id, title: copyTitle(clean.title) };
+    }
+    return copy ? { ...clean, id: copy.id, title: index.lectures[copy.id] ? copy.title : copyTitle(clean.title) } : clean;
   }
+
+  const copyTitle = (title) => `${title} (this computer’s copy)`.slice(0, MAX_TITLE);
 
   async function save(request) {
     if (!index) return { ok: false, message: 'Sign in to save lectures.' };
-    const clean = redirect(cleanMeta(request?.meta));
-    if (!clean) return { ok: false, message: 'That isn’t a lecture.' };
+    const asked = cleanMeta(request?.meta);
+    if (!asked) return { ok: false, message: 'That isn’t a lecture.' };
     const forUser = user;
     const seq = ++sequence;
-    return inOrder(clean.id, async () => {
-      if (gone.has(clean.id)) return { ok: false, gone: true };
+    return inOrder(asked.id, async () => {
+      if (gone.has(asked.id)) return { ok: false, gone: true };
       let packed;
       try {
         packed = await compress(Buffer.from(JSON.stringify(request.data ?? null)), BROTLI);
@@ -241,7 +259,9 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
         return { ok: false, message: err.message };
       }
       if (base64Length(packed.length) > MAX_BODY) return { ok: false, message: 'This lecture is too long to save.' };
-      if (user !== forUser || !index || gone.has(clean.id)) return { ok: false, gone: true };
+      if (user !== forUser || !index || gone.has(asked.id)) return { ok: false, gone: true };
+      // Routed only now, so a copy made while this was compressed is followed.
+      const clean = route(asked);
       let meta;
       try {
         meta = store(clean, packed, seq);
@@ -257,8 +277,9 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
 
   // The window is closing: saved here right away, uploaded next time.
   function saveNow(request) {
-    const clean = index ? redirect(cleanMeta(request?.meta)) : null;
-    if (!clean || gone.has(clean.id)) return { ok: false };
+    const asked = index ? cleanMeta(request?.meta) : null;
+    if (!asked || gone.has(asked.id)) return { ok: false };
+    const clean = route(asked);
     try {
       const packed = zlib.brotliCompressSync(Buffer.from(JSON.stringify(request.data ?? null)), BROTLI);
       if (base64Length(packed.length) > MAX_BODY) return { ok: false };
@@ -307,8 +328,9 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     const meta = index?.lectures[id];
     if (!meta) return { ok: false, message: 'That lecture isn’t here anymore.' };
     // Opened from the account again: saves go to it, not to the copy.
-    if (meta.copiedTo) {
+    if (meta.copiedTo || meta.replaced) {
       delete meta.copiedTo;
+      meta.replaced = false;
       writeIndex();
     }
     const forUser = user;
@@ -417,8 +439,9 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
       local.onServer = true;
       // Changes made here win; they upload next.
       if (local.dirty || local.serverUpdatedAt === remote.serverUpdatedAt) continue;
-      // Changed on another computer since this one last saw it.
-      Object.assign(local, remote, { hasBody: false, changedAt: Date.now() });
+      // Changed on another computer since this one last saw it. A screen here
+      // may still show the old version; its saves become a copy (route()).
+      Object.assign(local, remote, { hasBody: false, changedAt: Date.now(), replaced: true, sent: [] });
       dropBody(remote.id);
     }
     for (const [id, local] of Object.entries(index.lectures)) {
@@ -439,7 +462,7 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
   function keepAsCopy(id) {
     const meta = index.lectures[id];
     const copyId = crypto.randomUUID();
-    const title = `${meta.title} (this computer’s copy)`.slice(0, MAX_TITLE);
+    const title = copyTitle(meta.title);
     fs.renameSync(bodyFile(id), bodyFile(copyId));
     index.lectures[copyId] = {
       ...meta,
@@ -451,9 +474,11 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
       serverUpdatedAt: '',
       changedAt: 0,
       copiedTo: undefined,
+      replaced: false,
+      sent: [],
       full: false,
     };
-    Object.assign(meta, { dirty: false, hasBody: false, copiedTo: copyId, changedAt: Date.now() });
+    Object.assign(meta, { dirty: false, hasBody: false, copiedTo: copyId, changedAt: Date.now(), sent: [] });
     writeIndex();
     emit();
     later(0, { list: true });
@@ -475,6 +500,9 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     let request;
     if (guarded) {
       row.body = fs.readFileSync(bodyFile(id)).toString('base64');
+      // What was sent, in case the reply is lost but the update went through.
+      meta.sent = [...(meta.sent || []), hashOf(row.body)].slice(-5);
+      writeIndex();
       request = client.from('lectures').update(row).eq('id', id).eq('updated_at', meta.serverUpdatedAt);
     } else if (meta.hasBody) {
       row.body = fs.readFileSync(bodyFile(id)).toString('base64');
@@ -487,10 +515,15 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     const current = index?.lectures[id];
     if (!current) return 'ok'; // deleted meanwhile
     if (guarded && !error && !data?.length && current.rev === rev && current.hasBody) {
-      // Not the copy this computer last saw: changed on another computer, or deleted there.
-      const { data: still, error: lookup } = await client.from('lectures').select('id').eq('id', id).maybeSingle();
+      // Not the copy this computer last saw: changed on another computer, or
+      // deleted there, or an earlier upload from here went through unanswered.
+      const { data: still, error: lookup } = await client.from('lectures').select('body,updated_at').eq('id', id).maybeSingle();
       if (lookup) throw lookup;
       if (!index?.lectures[id]) return 'ok';
+      if (still && current.sent?.includes(hashOf(String(still.body || '')))) {
+        current.serverUpdatedAt = String(still.updated_at || '');
+        return upload(client, id);
+      }
       if (still) {
         keepAsCopy(id);
         return 'ok';
@@ -510,6 +543,7 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     const saved = data?.[0];
     if (saved) {
       current.onServer = true;
+      current.sent = [];
       current.serverUpdatedAt = String(saved.updated_at || '');
       if (current.rev === rev) current.size = Math.floor(number(saved.size)) || current.size;
     }

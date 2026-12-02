@@ -3671,8 +3671,11 @@ async function goHome() {
   if (back.isConnected) back.focus({ preventScroll: true });
 }
 
-async function openLecture(id) {
+// `quiet`: the same lecture reloading with another computer's changes, so the
+// view stays where it was and focus isn't moved.
+async function openLecture(id, { quiet = false } = {}) {
   if (openingId || codeLocked() || startingInput) return;
+  const scrolled = quiet ? { transcript: scroller.scrollTop, notes: board.scroller.scrollTop } : null;
   // Still on the lecture screen behind this one, recording and all, unless
   // another computer has changed it since and nothing here is unsaved.
   if (id === lecture.id) {
@@ -3730,8 +3733,13 @@ async function openLecture(id) {
   lecture.lastSaved = JSON.stringify({ meta: lectureMeta(), data: lectureData() });
   lecture.listed = true;
   refreshControls();
-  board.scroller.focus({ preventScroll: true });
-  announce(`Opened ${lectureTitle()}`);
+  if (scrolled) {
+    scroller.scrollTop = scrolled.transcript;
+    board.scroller.scrollTop = scrolled.notes;
+  } else {
+    board.scroller.focus({ preventScroll: true });
+    announce(`Opened ${lectureTitle()}`);
+  }
   // A lecture with notes whose end has none (the app closed mid-lecture) gets
   // the rest now. One recorded with notes off stays as it is.
   if (board.hasNotes) notesEngine.finish();
@@ -4101,7 +4109,7 @@ function changedElsewhere(meta) {
   if (busy || editing) return;
   lecture.stale = true;
   if (currentView !== 'lecture') return; // it's shown as it is now when it's opened
-  if (transcriber.recording.length > savedSamples) {
+  if (transcriber.recording.length > savedSamples || player.playing) {
     // Showing it means letting the recording go, so that's the student's call.
     const id = lecture.id;
     toast('This lecture was changed on another computer.', {
@@ -4114,7 +4122,7 @@ function changedElsewhere(meta) {
     });
     return;
   }
-  openLecture(lecture.id).then(() => {
+  openLecture(lecture.id, { quiet: true }).then(() => {
     if (!lecture.stale) toast('Updated with changes from another computer.');
   });
 }

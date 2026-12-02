@@ -441,3 +441,59 @@ test('a lecture deleted on another computer but changed here goes back up', asyn
   assert.ok(account.rows.has(id(1)));
   assert.equal(library.status().lectures.length, 1);
 });
+
+test('a save from a screen that still shows the old version, after the list says it changed, becomes a copy', async (t) => {
+  const { account, timers, library } = setup(t);
+  library.start(USER);
+  await library.save({ meta: meta(1), data: body('first') });
+  await timers.flush();
+  const zlib = require('node:zlib');
+  const theirs = zlib.brotliCompressSync(Buffer.from(JSON.stringify(body('thirty more minutes')))).toString('base64');
+  account.rows.set(id(1), { ...account.rows.get(id(1)), body: theirs, updated_at: '2026-12-09T00:00:00Z' });
+  library.refresh();
+  await timers.flush();
+  // The screen here hasn't reloaded yet, and saves what it shows.
+  const result = await library.save({ meta: meta(1), data: body('first, typo fixed') });
+  assert.notEqual(result.id, id(1));
+  await timers.flush();
+  assert.equal(account.rows.get(id(1)).body, theirs);
+  assert.equal(account.rows.get(result.id).title, 'Lecture 1 (this computer’s copy)');
+  // Opened again from the account, it saves to itself.
+  assert.deepEqual((await library.open(id(1))).data, body('thirty more minutes'));
+  assert.equal((await library.save({ meta: meta(1), data: body('on top of theirs') })).id, id(1));
+});
+
+test('an upload that went through but whose reply was lost is not taken for a change elsewhere', async (t) => {
+  const { account, timers, library } = setup(t);
+  library.start(USER);
+  await library.save({ meta: meta(1), data: body('first') });
+  await timers.flush();
+  // The next update reaches the account, but its reply doesn't come back.
+  const from = account.client.from;
+  let dropped = false;
+  account.client.from = () => {
+    const b = from();
+    const update = b.update;
+    b.update = (row) => {
+      const q = update(row);
+      const then = q.then;
+      q.then = (resolve, reject) => then((result) => {
+        if (dropped) return resolve(result);
+        dropped = true;
+        return reject(new TypeError('fetch failed'));
+      }, reject);
+      return q;
+    };
+    return b;
+  };
+  await library.save({ meta: meta(1), data: body('second') });
+  await library.save({ meta: meta(1), data: body('third') });
+  // (The fake timers run the retry at once.)
+  await timers.flush();
+  assert.ok(dropped);
+  assert.equal(library.status().lectures.length, 1);
+  assert.equal(account.rows.size, 1);
+  assert.equal(library.status().sync.state, 'synced');
+  const zlib = require('node:zlib');
+  assert.deepEqual(JSON.parse(zlib.brotliDecompressSync(Buffer.from(account.rows.get(id(1)).body, 'base64'))), body('third'));
+});
