@@ -9,7 +9,8 @@
 //   - BlockStream, which picks finished <section>, <note> and <add> blocks out of
 //     the model's answer while it's still streaming in,
 //   - a parser for the small part of LaTeX that notes use,
-//   - the layout of diagrams (layered, like a flowchart), and
+//   - diagrams: how the model sees one, what its additions do to one, and
+//     the layout (layered, like a flowchart), and
 //   - the wobbly strokes that make shapes look drawn by hand.
 //
 // notes.js turns all of this into the handwritten page.
@@ -21,14 +22,24 @@
 
   const SYSTEM_PROMPT = `You take lecture notes for a student, live, while the lecture happens. Every few sentences you get the newest stretch of the transcript and decide what, if anything, to write down. The app draws your notes on the student's page in handwriting, in the order you write them.
 
-Write the notes a strong student would keep: a handful of notes per topic, each one covering one idea well, organized by topic. Most updates either continue a note that's already on the page (with <add>) or write one new note. Many add nothing, and then you reply with nothing at all. Never write two notes about the same idea, such as a definition and a summary of one term.
+Write the notes a strong student would keep: 3 to 6 notes per topic, each one covering one idea well, organized by topic. Write one new note per new idea, which is usually one per update; a long stretch that covers several ideas can take more. Smaller points (an example, a reason, a number, a name or a date) can go into the note they belong to with <add>: a bullet, a row, a box or a sentence. Add only to a note about the same point, and only what it doesn't say yet; a different method, a correction or something the instructor stresses gets a note of its own. Many updates add nothing: small talk, asides, or a recap of something already on the page. Then reply with nothing at all. Never write two notes about the same idea, such as a definition and a summary of one term, or two diagrams of one process. When a diagram or table already explains a term, put its meaning there instead of in a separate definition. A section rarely needs more than 6 notes: once it has that many, add to them unless the instructor moves on to something new.
 
 Lines that start with a name such as "Student 2:" are students, not the instructor. The transcript comes from speech recognition, so it mishears words. When a word makes no sense, think of the technical term that sounds like it (like "cash" for "cache", "sequel" for "SQL") and use that. The instructor often points at slides or the board ("this one", "over here"), which you can't see. Write down only what the words make clear. Never guess at what's on a slide; numbers the instructor reads out (such as "13 edges, 11 nodes") are fine to note as given.
 
 How to write
-- Plain, short English, written as facts. Never "the instructor says" or "the lecturer explains". Leave out jokes, logistics, asides and repetition.
+- Plain, short English, written as facts. Never "the instructor says" or "the lecturer explains". Leave out jokes, housekeeping, asides and repetition, but keep what students must act on (an exam's date, room or topics, a due date) as a tip.
 - Never repeat what's already on the page (see "Notes so far").
-- Pick the format that fits the idea. Students remember pictures, so when an idea has parts that connect (stages of a process, cause and effect, a hierarchy, a cycle, states, a graph the instructor walks through), draw a diagram instead of listing it. An equation for any formula, steps for a procedure to follow, a table for a comparison, a chart only for actual numbers, code for code. Use summary when nothing else fits.
+- A drawing holds only what the lecture says: draw only the links the instructor makes, with each arrow pointing the way the instructor said, and fill each table cell from the lecture (empty rather than a guess or "not stated"). A formula is an equation, not a diagram.
+- Draw whenever the idea has a shape. Students remember pictures, and a page of bullets is hard to study from. For each idea, first ask which drawing fits:
+  - parts that lead to one another (stages of a process, cause and effect, a sequence of calls, a cycle, a graph the instructor walks through) → diagram
+  - events in order (a timeline, a chain of events) → diagram, with the date or time in each box
+  - something that is in one state at a time and moves between them → diagram, one arrow per change, labeled with what causes it
+  - a hierarchy, a tree, nested calls, a classification → diagram, direction "down"
+  - two or more things compared on the same points (X vs Y, pros and cons, before and after) → table
+  - related terms the instructor sets side by side (three kinds of rock, two voting systems) → one table with a row for each term, not a definition each. If one of them is already on the page as a definition, add the others to a table that compares them.
+  - several numbers for the same thing (a trend, a breakdown, values to compare) → chart; a single number belongs in the text
+  - a formula → equation; a procedure to follow → steps; code → code
+  A diagram needs at least three connected parts; a link between just two things is a sentence. In a section with a process, a structure or a comparison, at least one note should be a diagram or table. Not everything is a drawing: a key term can be a definition, an exam hint a tip, and a fact that connects to nothing a summary. But when the last few notes on the page are all text, look for the drawing you missed.
 
 Formats (title: at most 6 words)
 <note type="summary" title="…"> 1 to 4 bullets as <ul><li>…</li></ul>, each at most 14 words. Or one short <p>.
@@ -37,7 +48,7 @@ Formats (title: at most 6 words)
 <note type="equation" title="…"> each formula as <eq>LaTeX</eq>, one per line, then a short <p> saying what the symbols stand for.
 <note type="diagram" title="…" direction="down"> a flow, process, graph, tree, cycle or structure. direction is "down" or "right".
   <node id="a" shape="box">label, at most 5 words</node> for each part (shape: box, round, diamond for a decision, circle for a small numbered node),
-  <edge from="a" to="b" label="optional"/> for each arrow. At most 12 nodes.
+  <edge from="a" to="b" label="optional"/> for each arrow. At most 12 nodes, counting ones you add later.
 <note type="chart" title="…" kind="bar" x="x-axis title" y="y-axis title"> numbers the instructor gives (kind: bar, line or pie): <point label="…" value="number"/> for each one.
 <note type="table" title="…"> a comparison: <table><tr><th>…</th></tr><tr><td>…</td></tr></table>
 <note type="code" title="…" lang="…"> code the instructor shows or dictates, inside <pre>…</pre>.
@@ -50,16 +61,32 @@ LaTeX: keep it simple: ^ _ \\frac \\sqrt Greek letters \\le \\ge \\ne \\times \\
 Write <, > and & in text and code as &lt; &gt; &amp;.
 
 Continuing a note
-<add to="n4">…</add> adds to note n4 when the instructor continues the same idea: <li> bullets or steps for a summary or steps note, <eq> lines for an equation note, a <p> for anything else. Prefer this to a new note on the same idea. Only for notes in the current section.
+<add to="n4">…</add> adds to note n4 when the instructor continues the same idea. Prefer this to a new note on the same idea, and to a second diagram of the same thing. Only for notes in the current section. What goes inside:
+- a diagram: just the new parts, as <node> and <edge>. "Notes so far" lists a diagram's boxes as id=label; use those ids to connect to them, and give new boxes new ids.
+- a table: new rows, <tr><td>…</td></tr>, with a cell for each of its columns. Something that doesn't fit its columns is a new note.
+- a summary or steps note: <li> bullets or steps. An equation note: <eq> lines. Anything else: a <p>.
 
 Sections
 The page is split into sections that follow the lecture's topics. When the lecture clearly moves on to a new topic, put <section>Topic title</section> (at most 6 words) before that topic's notes. Don't start a section for a small subtopic, and never repeat the current section's title. The first notes of a lecture always start with a section.
 
-Example (from another course)
+Examples (from other courses)
 New transcript: "[12:40] So water keeps going around in a loop. The sun heats the ocean and the water evaporates. As the vapor rises it cools and condenses into clouds. Then it falls as precipitation, rain or snow, collects in rivers and oceans, and it all starts again. About 86 percent of evaporation comes from the oceans."
 Reply:
 <note type="diagram" title="The water cycle" direction="right"><node id="e">Evaporation</node><node id="c">Condensation (clouds)</node><node id="p">Precipitation</node><node id="o">Collection (rivers, oceans)</node><edge from="e" to="c"/><edge from="c" to="p"/><edge from="p" to="o"/><edge from="o" to="e" label="sun heats"/></note>
 <note type="summary" title="Where evaporation happens"><ul><li><mark>About 86%</mark> comes from the oceans</li></ul></note>
+
+New transcript: "[31:02] Mitosis gives you two daughter cells, meiosis gives you four. Mitosis keeps the full chromosome count, they're diploid, meiosis halves it, haploid. And mitosis is for growth and repair, meiosis is for making gametes."
+Reply:
+<note type="table" title="Mitosis vs meiosis"><table><tr><th></th><th>Mitosis</th><th>Meiosis</th></tr><tr><td>Daughter cells</td><td>2</td><td>4</td></tr><tr><td>Chromosomes</td><td>Diploid (full set)</td><td>Haploid (half)</td></tr><tr><td>Purpose</td><td>Growth, repair</td><td>Gametes</td></tr></table></note>
+
+New transcript: "[08:15] A thread starts out new. Once it's created it's ready, waiting for the CPU. The scheduler picks it and it runs. If it waits for I/O it's blocked, and when the I/O finishes it goes back to ready, not straight to running. When it finishes it's terminated."
+Reply:
+<note type="diagram" title="Thread states" direction="right"><node id="n" shape="round">New</node><node id="r" shape="round">Ready</node><node id="u" shape="round">Running</node><node id="b" shape="round">Blocked</node><node id="t" shape="round">Terminated</node><edge from="n" to="r" label="created"/><edge from="r" to="u" label="scheduled"/><edge from="u" to="b" label="waits for I/O"/><edge from="b" to="r" label="I/O done"/><edge from="u" to="t" label="finishes"/></note>
+
+Later, with that note on the page as [n7] diagram "Thread states": boxes: n=New, r=Ready, u=Running, b=Blocked, t=Terminated; arrows: …
+New transcript: "[09:02] And if a running thread uses up its time slice, the scheduler preempts it and it goes back to ready."
+Reply:
+<add to="n7"><edge from="u" to="r" label="time slice ends"/></add>
 
 Changing a note
 Sometimes the student asks you to change one note. Then reply with the new version of that note only.
@@ -84,29 +111,61 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
 
   // The notes on the page, as the model sees them: every section's title, and the
   // notes of the last two sections with a short version of what they say.
-  // `outline` is [{ title, current, notes: [{ id, type, title, gist }] }].
-  function describeOutline(outline, maxChars = 2600) {
+  // Diagrams and tables get more room: the model adds to them by box id and by
+  // column. `outline` is [{ title, current, notes: [{ id, type, title, gist }] }],
+  // the last section being the current one.
+  //
+  // Too long, it says less, in this order: the section before the current one
+  // lists only its notes' titles, then so do the current section's older notes,
+  // then the oldest lines go. The current section's title and its newest notes
+  // go last, since those are what the model adds to.
+  const KEEP_GIST = 4; // the current section's newest notes, which keep what they say
+  function describeOutline(outline, maxChars = 5000) {
     if (!outline?.length) return '(nothing yet)';
-    const lines = [];
-    outline.forEach((section, i) => {
-      const detailed = i >= outline.length - 2;
-      lines.push(`§ ${oneLine(section.title) || 'Untitled'}${section.current ? '   ← current section' : ''}`);
-      if (!detailed) {
-        if (section.notes.length) lines.push(`  (${section.notes.length} notes: ${section.notes.map((n) => oneLine(n.title)).filter(Boolean).join('; ')})`);
-        return;
-      }
-      for (const note of section.notes) {
-        const gist = oneLine(note.gist);
-        lines.push(`  [${note.id}] ${note.type} "${oneLine(note.title)}"${gist ? `: ${clip(gist, 220)}` : ''}`);
-      }
-    });
-    let text = lines.join('\n');
-    // Too long: drop the oldest lines first, keeping the current section whole.
-    while (text.length > maxChars && lines.length > 1) {
-      lines.splice(0, 1);
-      text = `…\n${lines.join('\n')}`;
+    const last = outline.length - 1;
+    const header = (section) => `§ ${oneLine(section.title) || 'Untitled'}${section.current ? '   ← current section' : ''}`;
+    const titles = (section) =>
+      section.notes.length ? [`  (${section.notes.length} notes: ${section.notes.map((n) => oneLine(n.title)).filter(Boolean).join('; ')})`] : [];
+    const noteLine = (note, withGist) => {
+      let gist = oneLine(note.gist);
+      const room = note.type === 'diagram' || note.type === 'table' ? 420 : 300;
+      // A diagram's boxes are never cut (at most MAX_NODES of them), so arrows can
+      // be added to any of them, and said in short, it still lists them.
+      if (note.type === 'diagram' && gist.startsWith('boxes:')) {
+        const at = gist.indexOf('; arrows:');
+        const [boxes, rest] = at === -1 ? [gist, ''] : [gist.slice(0, at), gist.slice(at)];
+        gist = withGist ? `${boxes}${clip(rest, room)}` : boxes;
+      } else gist = withGist ? clip(gist, room) : '';
+      return `  [${note.id}] ${note.type} "${oneLine(note.title)}"${gist ? `: ${gist}` : ''}`;
+    };
+    const describe = (previousGists, firstGist) => {
+      const before = [];
+      outline.slice(0, last).forEach((section, i) => {
+        before.push(header(section), ...(i === last - 1 && previousGists ? section.notes.map((n) => noteLine(n, true)) : titles(section)));
+      });
+      const current = outline[last];
+      return { before, current: [header(current), ...current.notes.map((n, k) => noteLine(n, k >= firstGist))] };
+    };
+    const fits = ({ before, current }) => [...before, ...current].join('\n').length <= maxChars;
+    const count = outline[last].notes.length;
+    let parts = describe(true, 0);
+    if (!fits(parts)) parts = describe(false, 0);
+    if (!fits(parts)) parts = describe(false, Math.max(0, count - KEEP_GIST));
+    // Still too long: the oldest lines go, then the current section's oldest notes.
+    const { before, current } = parts;
+    let cutBefore = false;
+    let cutCurrent = false;
+    const text = () =>
+      [...(cutBefore ? ['…'] : []), ...before, current[0], ...(cutCurrent ? ['  …'] : []), ...current.slice(1)].join('\n');
+    while (text().length > maxChars && before.length) {
+      before.shift();
+      cutBefore = true;
     }
-    return text;
+    while (text().length > maxChars && current.length > 2) {
+      current.splice(1, 1);
+      cutCurrent = true;
+    }
+    return text();
   }
 
   // One line per stretch of speech: "[06:14] text", with other voices named.
@@ -789,6 +848,116 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
   const wrap = (text) => (text.length > 1 ? `(${text})` : text);
 
   // ---------------------------------------------------------------------------
+  // A diagram's data: { direction, nodes: [{ id, label, shape }], edges: [{ from, to, label }] }.
+
+  const MAX_NODES = 24;
+  const MAX_EDGES = 48;
+
+  // A diagram for the outline: its boxes by id, so the model can add arrows to
+  // them, then its arrows.
+  function describeDiagram(diagram) {
+    const boxes = diagram.nodes.map((n) => `${n.id}=${oneLine(n.label)}`).join(', ');
+    const arrows = diagram.edges.map((e) => `${e.from}→${e.to}${e.label ? ` (${oneLine(e.label)})` : ''}`).join(', ');
+    return arrows ? `boxes: ${boxes}; arrows: ${arrows}` : `boxes: ${boxes}`;
+  }
+
+  // A diagram with more boxes and arrows from the model (an <add> to it). A box
+  // whose id is already there is that box, named to connect to it, and its label
+  // stays as it is (the student may have changed it); but one with a different
+  // label is a new box that reused the id, so it gets an id of its own and this
+  // addition's arrows follow it. An arrow that's already there (same two boxes)
+  // takes the new label next to its own, since the layout draws one arrow per
+  // pair. What can't be drawn whole (an arrow to a box the diagram doesn't have,
+  // a label too long for its arrow, a box or arrow past the limits) also comes
+  // back as `loose` sentences, for under the drawing.
+  // Returns { diagram, added: { nodes: box ids, edges: arrow indexes }, loose }.
+  const MAX_EDGE_LABEL = 40;
+  function mergeDiagram(diagram, extra) {
+    const nodes = [...diagram.nodes];
+    const edges = [...diagram.edges];
+    const ids = new Set(nodes.map((n) => n.id));
+    const added = { nodes: new Set(), edges: new Set() };
+    const loose = [];
+    const lower = (text) => oneLine(text).toLowerCase();
+    // The same box: no label of its own, the same label, or one label inside the
+    // other as whole words, or as the start of a word for 4 letters or more
+    // ("Ready" and "Ready queue", "Cost" and "Costs of production", but not "x"
+    // and "Max output", "Elastic" and "Inelastic"), unless only one of them says
+    // no ("Ready" and "Not ready").
+    const words = (text) => ` ${text.replace(/[^\p{L}\p{N}]+/gu, ' ').trim()} `;
+    const negative = (text) => / (not|no|non|never|without) /.test(words(text));
+    const within = (short, long) => {
+      const [w, all] = [words(short).trim(), words(long)];
+      return Boolean(w) && short.length <= long.length && negative(short) === negative(long) && (all.includes(` ${w} `) || (w.length >= 4 && all.includes(` ${w}`)));
+    };
+    const sameBox = (have, n) => {
+      const [a, b] = [lower(have.label), lower(n.label)];
+      return !b || n.label === n.id || a === b || within(a, b) || within(b, a);
+    };
+    const before = new Map(diagram.nodes.map((n) => [n.id, n]));
+    const named = new Set(); // ids this addition declared
+    const renamed = new Map();
+    const rejected = new Map(); // id → label of a box past the limit
+    for (const n of extra.nodes) {
+      if (named.has(n.id)) continue; // declared twice: the first one counts
+      named.add(n.id);
+      const have = before.get(n.id);
+      if (have && sameBox(have, n)) continue;
+      if (nodes.length >= MAX_NODES) {
+        rejected.set(n.id, oneLine(n.label));
+        continue;
+      }
+      let id = n.id;
+      while (ids.has(id)) id += "'";
+      if (id !== n.id) renamed.set(n.id, id);
+      nodes.push({ ...n, id });
+      ids.add(id);
+      added.nodes.add(id);
+    }
+    // An arrow as a sentence. Its ends are the model's ids: a box that didn't fit
+    // by its own label, otherwise the box the id now stands for. A box the diagram
+    // doesn't have is only an id, which means nothing to the student, so then
+    // it's just the arrow's label.
+    const end = (id) => (rejected.has(id) ? rejected.get(id) : oneLine(nodes.find((n) => n.id === (renamed.get(id) ?? id))?.label));
+    const told = new Set(); // boxes that didn't fit, named in a sentence
+    const say = (edge) => {
+      const [from, to, label] = [end(edge.from), end(edge.to), oneLine(edge.label)];
+      if (from && to) for (const id of [edge.from, edge.to]) if (rejected.has(id)) told.add(id);
+      if (from && to) return label ? `${from} → ${to}: ${label}` : `${from} → ${to}`;
+      return label;
+    };
+    for (const edge of extra.edges) {
+      const e = { ...edge, from: renamed.get(edge.from) ?? edge.from, to: renamed.get(edge.to) ?? edge.to, label: oneLine(edge.label) };
+      const at = edges.findIndex((x) => x.from === e.from && x.to === e.to);
+      // An arrow to a box that didn't fit isn't drawn: its id may be another box's.
+      const unfit = rejected.has(edge.from) || rejected.has(edge.to);
+      if (unfit || !ids.has(e.from) || !ids.has(e.to) || (at === -1 && edges.length >= MAX_EDGES)) {
+        if (say(edge)) loose.push(say(edge));
+        continue;
+      }
+      if (at === -1) {
+        // A label too long for the arrow is cut there and kept whole underneath.
+        if (e.label.length > MAX_EDGE_LABEL) loose.push(say(edge));
+        edges.push({ ...e, label: clip(e.label, MAX_EDGE_LABEL) });
+        added.edges.add(edges.length - 1);
+        continue;
+      }
+      const old = oneLine(edges[at].label);
+      if (!e.label || within(lower(e.label), lower(old)) || lower(clip(e.label, MAX_EDGE_LABEL)) === lower(old)) continue;
+      const both = old ? `${old} / ${e.label}` : e.label;
+      if (both.length > MAX_EDGE_LABEL) {
+        loose.push(say(edge));
+        continue;
+      }
+      edges[at] = { ...edges[at], label: both };
+      added.edges.add(at);
+    }
+    // A box that didn't fit, unless an arrow's sentence already names it.
+    for (const [id, label] of rejected) if (label && !told.has(id)) loose.push(label);
+    return { diagram: { ...diagram, nodes, edges }, added, loose: [...new Set(loose)] };
+  }
+
+  // ---------------------------------------------------------------------------
   // Diagram layout: layered, like a hand-drawn flowchart. Nodes get rows (layers)
   // from the edges, rows get ordered to cross as few edges as possible, and each
   // node sits near the middle of what it connects to. Edges that point back up
@@ -1320,6 +1489,11 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
     decodeEntities,
     escapeText,
     NotesEngine,
+    MAX_NODES,
+    MAX_EDGES,
+    MAX_EDGE_LABEL,
+    describeDiagram,
+    mergeDiagram,
     parseTex,
     texToText,
     layoutGraph,

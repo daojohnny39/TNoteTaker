@@ -8,6 +8,7 @@
     "setup": "node scripts/setup.mjs",
     "start": "electron .",
     "test": "node --test test/*.test.js",
+    "test:dom": "electron test/dom/main.js",
     "check:supabase": "node scripts/check-supabase.js",
     "prepare": "node scripts/use-hooks.js",
     "mac-app": "node scripts/mac-app.mjs",

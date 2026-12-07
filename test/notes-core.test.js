@@ -70,9 +70,42 @@ test('tells the model what is on the page and what is new', () => {
   assert.equal(core.describeOutline([]), '(nothing yet)');
   // Long outlines lose their oldest lines first.
   const many = Array.from({ length: 40 }, (_, i) => ({ title: `Topic ${i}`, current: i === 39, notes: [{ id: `n${i}`, type: 'summary', title: 't', gist: 'x'.repeat(200) }] }));
-  const described = core.describeOutline(many, 1500);
-  assert.ok(described.length <= 1600);
-  assert.match(described, /Topic 39 {3}← current section/);
+  const described = core.describeOutline(many, 800);
+  assert.ok(described.length <= 800);
+  assert.doesNotMatch(described, /Topic 0\n/);
+  assert.match(described, /^…\n/);
+  assert.match(described, /Topic 39 {3}← current section\n {2}\[n39\] summary "t": x{200}$/);
+  // A long current section: first the section before it says less, then its own
+  // older notes, and its title and newest notes stay.
+  const notes = (s, n, gist) => Array.from({ length: n }, (_, i) => ({ id: `${s}${i}`, type: i % 2 ? 'diagram' : 'summary', title: `${s} note ${i}`, gist }));
+  const big = [
+    { title: 'Old', current: false, notes: notes('o', 3, 'old stuff') },
+    { title: 'Before', current: false, notes: notes('b', 6, 'y'.repeat(150)) },
+    { title: 'Now', current: true, notes: notes('c', 18, 'z'.repeat(150)) },
+  ];
+  const roomy = core.describeOutline(big);
+  assert.match(roomy, /\[b0\] summary "b note 0": y{150}/);
+  assert.match(roomy, /\[c0\] summary "c note 0": z{150}/);
+  const tight = core.describeOutline(big, 2400);
+  assert.ok(tight.length <= 2400, `${tight.length}`);
+  assert.match(tight, /§ Before\n {2}\(6 notes: b note 0; /);
+  assert.match(tight, /\[c0\] summary "c note 0"\n/);
+  assert.match(tight, /\[c17\] diagram "c note 17": z{150}$/);
+  assert.match(tight, /\[c14\] summary "c note 14": z{150}/);
+  assert.doesNotMatch(tight, /\[c13\] diagram "c note 13": z/);
+  // A big diagram's boxes are never cut; its arrows are.
+  const huge = { id: 'n1', type: 'diagram', title: 'Big', gist: `boxes: ${Array.from({ length: 24 }, (_, i) => `x${i}=Label number ${i}`).join(', ')}; arrows: ${'x0→x1 (step), '.repeat(60)}` };
+  const hugeLine = core.describeOutline([{ title: 'T', current: true, notes: [huge] }]);
+  assert.match(hugeLine, /x23=Label number 23; arrows: x0→x1/);
+  assert.ok(hugeLine.length < huge.gist.length);
+  // Said in short, a diagram keeps its boxes.
+  const boxy = big.map((section) => ({ ...section, notes: section.notes.map((n) => (n.type === 'diagram' ? { ...n, gist: `boxes: a=One, b=Two; arrows: a→b ${'w'.repeat(140)}` } : n)) }));
+  const tightBoxes = core.describeOutline(boxy, 2400);
+  assert.match(tightBoxes, /\[c1\] diagram "c note 1": boxes: a=One, b=Two\n/);
+  const tiny = core.describeOutline(big, 300);
+  assert.ok(tiny.length <= 300, `${tiny.length}`);
+  assert.match(tiny, /^…\n§ Now {3}← current section\n {2}…\n/);
+  assert.match(tiny, /\[c17\]/);
   const edit = core.buildEditPrompt({ instruction: 'Make it a diagram', note: '<note type="summary">x</note>', section: 'Paths', source: 'the words' });
   assert.match(edit, /"Make it a diagram"/);
   assert.match(edit, /the words/);
@@ -323,6 +356,123 @@ test('a diagram can run left to right, and copes with odd input', () => {
   assert.equal(odd.edges.filter((e) => e.self).length, 1);
   assert.equal(odd.edges.filter((e) => !e.self).length, 2, 'duplicate and dangling edges are dropped');
   assert.deepEqual(core.layoutGraph({ nodes: [], edges: [] }).nodes.size, 0);
+});
+
+test('the model sees a diagram by its box ids, as the prompt says it will', () => {
+  const states = {
+    direction: 'right',
+    nodes: ['n=New', 'r=Ready', 'u=Running', 'b=Blocked', 't=Terminated'].map((s) => ({ id: s.split('=')[0], label: s.split('=')[1], shape: 'round' })),
+    edges: [{ from: 'n', to: 'r', label: 'created' }, { from: 'r', to: 'u', label: '' }],
+  };
+  const described = core.describeDiagram(states);
+  assert.equal(described, 'boxes: n=New, r=Ready, u=Running, b=Blocked, t=Terminated; arrows: n→r (created), r→u');
+  // The prompt's example of adding to a diagram shows it the same way.
+  assert.ok(core.SYSTEM_PROMPT.includes(`[n7] diagram "Thread states": ${described.split('; arrows')[0]}; arrows: …`));
+  assert.equal(core.describeDiagram({ ...states, edges: [] }), 'boxes: n=New, r=Ready, u=Running, b=Blocked, t=Terminated');
+  // Diagrams and tables get more of the outline than other notes.
+  const outline = (type) => core.describeOutline([{ title: 'T', current: true, notes: [{ id: 'n1', type, title: 't', gist: 'x'.repeat(600) }] }]);
+  assert.ok(outline('diagram').length > outline('summary').length + 100);
+  assert.equal(outline('table').length - 'table'.length, outline('diagram').length - 'diagram'.length);
+});
+
+test('a diagram grows with the boxes and arrows the model adds to it', () => {
+  const box = (id, label = id.toUpperCase()) => ({ id, label, shape: 'box' });
+  const diagram = { direction: 'down', nodes: [box('a', 'Start'), box('b')], edges: [{ from: 'a', to: 'b', label: '' }] };
+  const { diagram: grown, added, loose } = core.mergeDiagram(diagram, {
+    // "a" is named again to connect to it; its label stays as it was.
+    nodes: [box('a', 'start'), box('c'), box('c', 'twice')],
+    edges: [
+      { from: 'b', to: 'c', label: 'then' },
+      { from: 'a', to: 'b', label: 'first' }, // already there: its label goes on that arrow
+      { from: 'c', to: 'gone', label: '' }, // a box that doesn't exist, and nothing to say
+      { from: 'c', to: 'gone', label: 'Aug 3: war on France' }, // its label is kept, under the drawing
+      { from: 'c', to: 'a', label: 'loop' },
+      { from: 'b', to: 'c', label: 'or else' }, // a second way from b to c
+      { from: 'b', to: 'c', label: 'Then' }, // nothing new
+    ],
+  });
+  assert.deepEqual(grown.nodes.map((n) => `${n.id}:${n.label}`), ['a:Start', 'b:B', 'c:C']);
+  assert.deepEqual(grown.edges.map((e) => `${e.from}>${e.to}:${e.label}`), ['a>b:first', 'b>c:then / or else', 'c>a:loop']);
+  assert.deepEqual([...added.nodes], ['c']);
+  assert.deepEqual([...added.edges].sort(), [0, 1, 2]);
+  assert.deepEqual(loose, ['Aug 3: war on France']);
+  // A new box that reuses an id gets its own, and this addition's arrows follow it.
+  const reused = core.mergeDiagram(grown, { nodes: [box('c', 'Optimizer'), box('b')], edges: [{ from: 'b', to: 'c', label: 'next' }] });
+  assert.deepEqual(reused.diagram.nodes.map((n) => `${n.id}:${n.label}`), ['a:Start', 'b:B', 'c:C', "c':Optimizer"]);
+  assert.deepEqual(reused.diagram.edges.at(-1), { from: 'b', to: "c'", label: 'next' });
+  assert.deepEqual([...reused.added.nodes], ["c'"]);
+  // A short label isn't the same box as any label with that letter in it.
+  const short = core.mergeDiagram({ direction: 'down', nodes: [box('x', 'x'), box('k', 'Cost')], edges: [] }, {
+    nodes: [box('x', 'Max output'), box('k', 'Costs of production')],
+    edges: [],
+  });
+  assert.deepEqual(short.diagram.nodes.map((n) => `${n.id}:${n.label}`), ['x:x', 'k:Cost', "x':Max output"]);
+  // A label too long for a new arrow is cut on it and kept whole underneath.
+  const longNew = core.mergeDiagram(grown, { nodes: [box('d', 'Done')], edges: [{ from: 'c', to: 'd', label: 'goes to the optimizer next when the types all check out' }] });
+  assert.equal(longNew.diagram.edges.at(-1).label.length, core.MAX_EDGE_LABEL);
+  assert.deepEqual(longNew.loose, ['C → Done: goes to the optimizer next when the types all check out']);
+  // Sent again (in any case), the arrow stays as it is.
+  const again = core.mergeDiagram(longNew.diagram, { nodes: [], edges: [{ from: 'c', to: 'd', label: 'GOES to the optimizer next when the types all check out' }] });
+  assert.equal(again.added.edges.size, 0);
+  assert.deepEqual(again.loose, []);
+  assert.equal(diagram.edges[0].label, '', 'the arrow in the original is left as it was');
+  // A label that won't fit on its arrow goes under the drawing, whole, as a sentence.
+  const long = core.mergeDiagram(grown, { nodes: [], edges: [{ from: 'c', to: 'a', label: 'only when the exam condition holds' }] });
+  assert.equal(long.diagram.edges[2].label, 'loop');
+  assert.deepEqual(long.loose, ['C → Start: only when the exam condition holds']);
+  assert.equal(long.added.edges.size, 0);
+  assert.equal(grown.direction, 'down');
+  // The original is left alone (Undo keeps it).
+  assert.equal(diagram.nodes.length, 2);
+  assert.equal(diagram.edges.length, 1);
+  // It stops at the same limits as a new diagram.
+  const full = { direction: 'down', nodes: Array.from({ length: core.MAX_NODES }, (_, i) => box(`x${i}`)), edges: [] };
+  const over = core.mergeDiagram(full, { nodes: [box('new')], edges: [{ from: 'x0', to: 'new', label: '' }, { from: 'x0', to: 'x1', label: '' }] });
+  assert.equal(over.diagram.nodes.length, core.MAX_NODES);
+  assert.deepEqual(over.diagram.edges.map((e) => `${e.from}>${e.to}`), ['x0>x1']);
+  assert.equal(over.added.nodes.size, 0);
+  assert.deepEqual(over.loose, ['X0 → NEW'], 'a box past the limit is kept as text, with its arrow');
+  // Full, a new box that reuses an id doesn't send its arrow to the old box.
+  const reusedFull = core.mergeDiagram(full, { nodes: [box('x1', 'Optimizer')], edges: [{ from: 'x0', to: 'x1', label: '' }] });
+  assert.equal(reusedFull.diagram.edges.length, 0);
+  assert.deepEqual(reusedFull.loose, ['X0 → Optimizer']);
+  const lonely = core.mergeDiagram(full, { nodes: [box('x2', 'Optimizer')], edges: [] });
+  assert.deepEqual(lonely.loose, ['Optimizer']);
+  // The model's own ids and the ones made for reused ids don't mix: a box the
+  // model calls a' (that didn't fit) isn't the a' made for its new "a".
+  const nearlyFull = { direction: 'down', nodes: [...full.nodes.slice(0, core.MAX_NODES - 2), box('a', 'Original')], edges: [] };
+  const mixed = core.mergeDiagram(nearlyFull, { nodes: [box('a', 'Optimizer'), box("a'", 'Output')], edges: [{ from: 'x1', to: 'a', label: 'next' }, { from: 'x1', to: "a'", label: 'later' }] });
+  assert.deepEqual(mixed.diagram.nodes.slice(-2).map((n) => `${n.id}:${n.label}`), ['a:Original', "a':Optimizer"]);
+  assert.deepEqual(mixed.diagram.edges, [{ from: 'x1', to: "a'", label: 'next' }]);
+  assert.deepEqual(mixed.loose, ['X1 → Output: later']);
+  // A box that didn't fit is kept even when a longer label has its letters; a
+  // sentence isn't kept twice.
+  const twice = core.mergeDiagram(full, {
+    nodes: [box('z', 'a'), box('y', 'Banana')],
+    edges: [{ from: 'x0', to: 'y', label: '' }, { from: 'x0', to: 'y', label: '' }],
+  });
+  assert.deepEqual(twice.loose, ['X0 → Banana', 'a']);
+  // "Not ready" isn't "Ready", for a box or an arrow's label.
+  const states = { direction: 'down', nodes: [box('r', 'Ready'), box('q', 'Queue')], edges: [{ from: 'r', to: 'q', label: 'not ready' }] };
+  const negated = core.mergeDiagram(states, { nodes: [box('r', 'Not ready')], edges: [{ from: 'r', to: 'q', label: 'ready' }] });
+  assert.deepEqual(negated.diagram.nodes.map((n) => `${n.id}:${n.label}`), ['r:Ready', 'q:Queue', "r':Not ready"]);
+  assert.equal(negated.diagram.edges[0].label, 'not ready');
+  assert.deepEqual(negated.diagram.edges[1], { from: "r'", to: 'q', label: 'ready' });
+  const same = core.mergeDiagram(states, { nodes: [], edges: [{ from: 'r', to: 'q', label: 'Ready' }] });
+  assert.equal(same.diagram.edges[0].label, 'not ready / Ready');
+  // A word inside another word isn't the same box or label ("Elastic", "Inelastic").
+  const elastic = { direction: 'down', nodes: [box('d', 'Demand'), box('e', 'Elastic')], edges: [{ from: 'd', to: 'e', label: 'inelastic' }] };
+  const prefixed = core.mergeDiagram(elastic, { nodes: [box('e', 'Inelastic')], edges: [{ from: 'd', to: 'e', label: 'few substitutes' }] });
+  assert.deepEqual(prefixed.diagram.nodes.map((n) => `${n.id}:${n.label}`), ['d:Demand', 'e:Elastic', "e':Inelastic"]);
+  assert.deepEqual(prefixed.diagram.edges.at(-1), { from: 'd', to: "e'", label: 'few substitutes' });
+  assert.equal(core.mergeDiagram(elastic, { nodes: [], edges: [{ from: 'd', to: 'e', label: 'elastic' }] }).diagram.edges[0].label, 'inelastic / elastic');
+    // Symbols aren't the same box as other symbols.
+  const ops = core.mergeDiagram({ direction: 'down', nodes: [box('p', '+')], edges: [] }, { nodes: [box('p', '×')], edges: [] });
+  assert.deepEqual(ops.diagram.nodes.map((n) => n.label), ['+', '×']);
+  const wired = { ...full, edges: Array.from({ length: core.MAX_EDGES }, (_, i) => ({ from: `x${i % 24}`, to: `x${(i + 1 + Math.floor(i / 24)) % 24}`, label: '' })) };
+  const tooMany = core.mergeDiagram(wired, { nodes: [], edges: [{ from: 'x0', to: 'x5', label: 'late' }] });
+  assert.equal(tooMany.diagram.edges.length, core.MAX_EDGES);
+  assert.deepEqual(tooMany.loose, ['X0 → X5: late']);
 });
 
 test('hand-drawn strokes look the same every time for the same note', () => {

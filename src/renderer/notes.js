@@ -170,8 +170,11 @@
   }
 
   // A note's data: { type, title, html, diagram, chart, code }. `html` is the
-  // cleaned body (text, lists, formulas, tables, a caption).
-  function parseNote(markup) {
+  // cleaned body (text, lists, formulas, tables, a caption). An arrow to a box
+  // the diagram doesn't name gets a box of that name, and arrow labels are cut
+  // to fit, unless it's an `addition` to a diagram: that may name boxes already
+  // there, and mergeDiagram decides what fits on an arrow.
+  function parseNote(markup, { addition = false } = {}) {
     const doc = new DOMParser().parseFromString(`<body>${Core.prepareMarkup(markup)}</body>`, 'text/html');
     const noteEl = doc.querySelector('note') || doc.body;
     const type = Core.NOTE_TYPES.includes(noteEl.getAttribute?.('type')) ? noteEl.getAttribute('type') : 'summary';
@@ -184,14 +187,14 @@
         while (seen.has(id)) id += "'";
         seen.add(id);
         const shape = SHAPES.includes(n.getAttribute('shape')) ? n.getAttribute('shape') : 'box';
-        nodes.push({ id, label: clip(oneLine(n.textContent) || oneLine(n.getAttribute('label')) || id, 80), shape });
+        nodes.push({ id, label: clip(plainLabel(n) || oneLine(n.getAttribute('label')) || id, 80), shape });
       });
       const edges = [...noteEl.querySelectorAll('edge')].map((e) => ({
         from: oneLine(e.getAttribute('from')),
         to: oneLine(e.getAttribute('to')),
-        label: clip(oneLine(e.getAttribute('label') || e.textContent), 40),
+        label: addition ? oneLine(e.getAttribute('label') || e.textContent) : clip(oneLine(e.getAttribute('label') || e.textContent), Core.MAX_EDGE_LABEL),
       }));
-      for (const edge of edges) {
+      for (const edge of addition ? [] : edges) {
         for (const id of [edge.from, edge.to]) {
           if (id && !seen.has(id)) {
             seen.add(id);
@@ -201,8 +204,8 @@
       }
       data.diagram = {
         direction: noteEl.getAttribute('direction') === 'right' ? 'right' : 'down',
-        nodes: nodes.slice(0, 24),
-        edges: edges.filter((e) => e.from && e.to).slice(0, 48),
+        nodes: nodes.slice(0, Core.MAX_NODES),
+        edges: edges.filter((e) => e.from && e.to).slice(0, Core.MAX_EDGES),
       };
     }
     if (type === 'chart') {
@@ -230,6 +233,13 @@
     tidyBlocks(body);
     data.html = body.innerHTML;
     return data;
+  }
+
+  // A box's label as plain text, with a formula in it written out (p ≤ α, not p \le \alpha).
+  function plainLabel(el) {
+    const copy = el.cloneNode(true);
+    for (const m of copy.querySelectorAll('m, eq')) m.replaceWith(Core.texToText(Core.parseTex(m.textContent)));
+    return oneLine(copy.textContent);
   }
 
   const INLINE = new Set(['B', 'I', 'U', 'MARK', 'CODE', 'M', 'BR', 'SUB', 'SUP']);
@@ -284,16 +294,23 @@
     return `<note ${attrs.join(' ')}>${inner}</note>`;
   }
 
-  // What a note says, in one line, for the outline the model gets.
+  // What a note says, in one line, for the outline the model gets. A diagram's
+  // boxes come with their ids and a table's rows with their columns, so the
+  // model can add to them.
   function gist(data) {
     const parts = [];
-    if (data.diagram) parts.push(data.diagram.edges.length ? data.diagram.edges.map((e) => `${labelOf(data, e.from)} → ${labelOf(data, e.to)}`).join('; ') : data.diagram.nodes.map((n) => n.label).join(', '));
+    if (data.diagram) parts.push(Core.describeDiagram(data.diagram));
     if (data.chart) parts.push(data.chart.points.map((p) => `${p.label} ${p.value}`).join(', '));
     if (data.code) parts.push(data.code.text.split('\n').slice(0, 3).join(' / '));
     const t = document.createElement('template');
     t.innerHTML = data.html;
-    for (const li of t.content.querySelectorAll('li')) li.prepend('• ');
+    for (const li of t.content.querySelectorAll('li')) {
+      li.prepend('• ');
+      li.append(' ');
+    }
     for (const m of t.content.querySelectorAll('m, eq')) m.textContent = ` ${m.textContent} `;
+    for (const tr of t.content.querySelectorAll('tr')) tr.replaceWith(` ${[...tr.children].map((cell) => oneLine(cell.textContent)).join(' | ')} / `);
+    for (const p of t.content.querySelectorAll('p')) p.append(' ');
     parts.push(t.content.textContent);
     return oneLine(parts.join(' '));
   }
@@ -486,15 +503,17 @@
   }
 
   // A table, with its grid drawn by hand once the cells are laid out.
+  const MAX_ROWS = 20;
+  const MAX_CELLS = 8; // in a row
   function drawTable(table, d) {
     const wrap = h('div', 'hand-table');
     const out = h('table');
     wrap.append(out);
-    const rows = [...table.querySelectorAll('tr')].slice(0, 20);
+    const rows = [...table.querySelectorAll('tr')].slice(0, MAX_ROWS);
     const gridAt = d.ops.length; // the grid is drawn before the cells are written
     for (const tr of rows) {
       const row = h('tr');
-      for (const cell of [...tr.children].slice(0, 8)) {
+      for (const cell of [...tr.children].slice(0, MAX_CELLS)) {
         if (cell.tagName !== 'TD' && cell.tagName !== 'TH') continue;
         const c = h(cell.tagName.toLowerCase());
         for (const a of ['colspan', 'rowspan']) if (cell.getAttribute(a)) c.setAttribute(a, cell.getAttribute(a));
@@ -766,7 +785,9 @@
     const r = d.rand;
 
     const drawEdge = (edge) => {
-      const g = svg('g', { class: 'edge' });
+      // data-edge and data-node tell which arrow or box a stroke belongs to.
+      const index = edges.findIndex((x) => x.from === edge.from && x.to === edge.to);
+      const g = svg('g', { class: 'edge', 'data-edge': index });
       const pts = edge.points;
       const path = svg('path', { d: Core.roughConnector(r, pts, { curved: edge.back || edge.self }) });
       const tipFrom = pts.at(-2);
@@ -778,7 +799,7 @@
       if (edge.label) {
         const at = Core.pointAlong(pts, edge.back ? 0.5 : 0.42);
         const label = h('div', 'diagram-edge-label');
-        label.dataset.edge = String(edges.findIndex((x) => x.from === edge.from && x.to === edge.to));
+        label.dataset.edge = String(index);
         const horizontal = Math.abs(Math.cos(at.angle)) > 0.7;
         label.style.left = `${at.x + PAD + (horizontal ? 0 : 6)}px`;
         label.style.top = `${at.y + PAD - (horizontal ? 18 : 10)}px`;
@@ -800,7 +821,7 @@
       if (n.shape === 'diamond') outline = Core.roughDiamond(r, b.x, b.y, b.w, b.h);
       else if (n.shape === 'circle' || n.shape === 'round') outline = Core.roughEllipse(r, b.x + b.w / 2, b.y + b.h / 2, b.w / 2, b.h / 2);
       else outline = Core.roughRect(r, b.x, b.y, b.w, b.h, 6);
-      const shape = svg('path', { d: outline, class: 'node' });
+      const shape = svg('path', { d: outline, class: 'node', 'data-node': n.id });
       s.append(shape);
       d.ops.push({ kind: 'stroke', el: shape });
       const label = h('div', `diagram-label shape-${n.shape}`);
@@ -1494,7 +1515,8 @@
     }
 
     // An <add> block: more bullets, steps, formulas or a paragraph for an earlier
-    // note. Without that note, it becomes a note of its own.
+    // note, boxes and arrows for a diagram, or rows for a table. Without that
+    // note, it becomes a note of its own.
     continueNote(block, source) {
       const target = this.notes.find((n) => n.id === block.to);
       const inner = block.markup.replace(/^<add\b[^>]*>/i, '').replace(/<\/add\s*>$/i, '');
@@ -1505,16 +1527,21 @@
         return;
       }
       if (!target) {
-        this.newNote(`<note type="summary" title="">${/<li\b/i.test(inner) ? `<ul>${inner}</ul>` : inner}</note>`, source);
+        this.newNote(orphanNote(inner), source);
         return;
       }
-      const extra = parseNote(`<note type="summary">${inner}</note>`).html;
-      const withAddition = (state) => ({
+      const merged = mergeAdd(target.data, inner);
+      const withAddition = (state, data = mergeAdd(state.data, inner).data) => ({
         ...state,
-        data: mergeAddition(state.data, extra),
+        data,
         source: source && state.source ? mergeSource(state.source, source) : state.source,
       });
-      Object.assign(target, withAddition(target));
+      // Redraw it with the old parts already written; only the new ones are drawn.
+      // New boxes, arrows, rows, cells and words can land anywhere in the note,
+      // so they're picked out by what they are.
+      const was = textBlocks(drawNote(target).d.ops).map(blockText); // the text as it was
+      const only = (ops, el) => newParts(ops, el, merged.added, was);
+      Object.assign(target, withAddition(target, merged.data));
       // Undo and Redo keep whole notes: the addition goes into this note's saved
       // versions too, so stepping back and forth never loses it.
       for (const entry of [...this.undoStack, ...this.redoStack]) {
@@ -1522,9 +1549,7 @@
         if (entry.before?.data) entry.before = withAddition(entry.before);
         if (entry.after?.data) entry.after = withAddition(entry.after);
       }
-      // Redraw it with the old parts already written; only the new ones are drawn.
-      const oldCount = target.el.querySelectorAll('.w').length;
-      this.render(target, { animate: true, skipWritten: oldCount });
+      this.render(target, { animate: true, only });
       // The AI's own additions aren't steps of the student's to undo, and they
       // don't throw away what Redo had.
       this.changed();
@@ -1539,7 +1564,7 @@
     }
 
     // Draws (or redraws) a note. `place` finds it a spot; otherwise it stays put.
-    render(note, { animate = false, place = false, skipWritten = 0, after = null, fromX, was: wasGiven = null } = {}) {
+    render(note, { animate = false, place = false, only = null, after = null, fromX, was: wasGiven = null } = {}) {
       if (note.el && this.pen.pending(note.el)) this.pen.finishAll();
       // Where it was before this change (a resize passes where it was before the drag).
       const was = wasGiven || (note.el ? { x: note.x, y: note.y, w: note.w, h: note.h } : null);
@@ -1592,16 +1617,8 @@
       this.settle(was && { note, was });
       this.resizePage();
       if (animate) {
-        // Only the parts that weren't there before.
-        let ops = d.ops;
-        if (skipWritten) {
-          let words = 0;
-          ops = d.ops.filter((op) => {
-            if (op.kind !== 'wipe') return words >= skipWritten || !isDecoOf(op.el, el);
-            words++;
-            return words > skipWritten;
-          });
-        }
+        // Only the parts that weren't there before, when `only` picks them.
+        const ops = only ? only(d.ops, el) : d.ops;
         const budget = BUDGET[{ diagram: 'diagram', chart: 'chart', code: 'code' }[note.data.type] || 'text'];
         el.classList.add('drawing');
         this.pen.draw(ops, budget).then(() => el.classList.remove('drawing'));
@@ -2235,7 +2252,7 @@
       if (type === 'diagram' && edge) {
         const at = Number(edge.dataset.edge);
         this.inlineEdit(note, edge, note.data.diagram.edges[at]?.label || '', (text, data) => {
-          if (data.diagram.edges[at]) data.diagram.edges[at].label = clip(text, 40);
+          if (data.diagram.edges[at]) data.diagram.edges[at].label = clip(text, Core.MAX_EDGE_LABEL);
         }, 'Arrow label');
         return;
       }
@@ -3470,29 +3487,247 @@ body{margin:0;background:var(--paper);}
     return { x: ref.x, y: ref.y, w: ref.w, h: ref.h };
   }
 
-  function isDecoOf(el, note) {
-    return note.contains(el);
-  }
-
-  // `data` with more content from the AI: list items join its list, anything
+  // `data` with more content from the AI: list items join its list, and anything
   // else goes at the end.
   function mergeAddition(data, extraHtml) {
     const t = document.createElement('template');
     t.innerHTML = data.html;
     const e = document.createElement('template');
     e.innerHTML = extraHtml;
-    const items = [...e.content.querySelectorAll('li')];
-    const list = t.content.querySelector('ul, ol');
-    if (items.length && list) {
-      for (const li of items) list.append(li);
-    } else if (items.length) {
-      const ul = document.createElement(data.type === 'steps' ? 'ol' : 'ul');
-      ul.append(...items);
-      t.content.append(ul);
-    } else {
-      t.content.append(...e.content.childNodes);
+    // Items of their own, not ones nested in another item (those come along with it).
+    const items = [...e.content.querySelectorAll('li')].filter((li) => !li.parentElement?.closest('li'));
+    if (items.length) {
+      const list = t.content.querySelector('ul, ol');
+      if (list) list.append(...items);
+      else {
+        const ul = document.createElement(data.type === 'steps' ? 'ol' : 'ul');
+        ul.append(...items);
+        t.content.append(ul);
+      }
+      for (const emptied of e.content.querySelectorAll('ul, ol')) if (!emptied.querySelector('li')) emptied.remove();
     }
+    t.content.append(...e.content.childNodes);
     return { ...data, html: wrapHtml(t.content) };
+  }
+
+  // `data` with an <add>'s contents (`inner`, the model's markup): boxes and
+  // arrows join a diagram, rows join the last table (or start one), and the rest
+  // goes in as mergeAddition puts it. What can't be drawn (an arrow mergeDiagram
+  // can't place, a row past MAX_ROWS or wider than MAX_CELLS) goes at the end as
+  // a sentence, unless the note already says it. Returns the new data and what's
+  // new in it: { nodes: box ids, edges: arrow indexes, rows: [{ row, cells }]
+  // from mergeRows, table: true for a table the rows started }.
+  function mergeAdd(data, inner) {
+    const added = { nodes: new Set(), edges: new Set(), rows: [], table: false };
+    let next = data;
+    let text = inner;
+    const after = [];
+    // Rows come out first: outside a table, the parser would drop their tags.
+    const rows = takeRows(text);
+    text = rows.rest;
+    if (data.diagram && /<(node|edge)\b/i.test(text)) {
+      const extra = parseNote(`<note type="diagram">${text}</note>`, { addition: true });
+      const merged = Core.mergeDiagram(data.diagram, extra.diagram);
+      next = { ...next, diagram: merged.diagram };
+      added.nodes = merged.added.nodes;
+      added.edges = merged.added.edges;
+      after.push(...merged.loose);
+      text = extra.html;
+    } else if (/<(node|edge)\b/i.test(text)) {
+      // Boxes and arrows for a note that isn't a diagram: kept as sentences.
+      const extra = parseNote(`<note type="diagram">${text}</note>`, { addition: true });
+      const { nodes, edges } = extra.diagram;
+      const label = (id) => nodes.find((n) => n.id === id)?.label;
+      const linked = new Set();
+      for (const e of edges) {
+        if (label(e.from) && label(e.to)) {
+          after.push(`${label(e.from)} → ${label(e.to)}${e.label ? `: ${e.label}` : ''}`);
+          linked.add(e.from).add(e.to);
+        } else if (e.label) after.push(e.label);
+      }
+      after.push(...nodes.filter((n) => !linked.has(n.id)).map((n) => n.label));
+      text = extra.html;
+    }
+    const drawable = rows.rows.filter((tr) => tr.children.length <= MAX_CELLS);
+    after.push(...rows.rows.filter((tr) => tr.children.length > MAX_CELLS).map(rowText));
+    if (drawable.length && /<table\b/i.test(next.html)) {
+      const merged = mergeRows(next, drawable);
+      next = merged.data;
+      added.rows = merged.fresh;
+      after.push(...merged.overflow);
+    } else if (drawable.length) {
+      // A note without a table: the rows start one.
+      const table = document.createElement('table');
+      table.append(document.createElement('tbody'));
+      table.firstChild.append(...drawable.slice(0, MAX_ROWS));
+      next = { ...next, html: next.html + table.outerHTML };
+      added.rows = drawable.slice(0, MAX_ROWS).map((_, row) => ({ row, cells: null }));
+      added.table = true;
+      after.push(...drawable.slice(MAX_ROWS).map(rowText));
+    }
+    const lines = document.createElement('template');
+    lines.innerHTML = next.html;
+    const said = new Set([...lines.content.querySelectorAll('p, li')].map((el) => oneLine(el.textContent)));
+    text += [...new Set(after)].filter((line) => line && !said.has(line)).map((line) => `<p>${Core.escapeText(line)}</p>`).join('');
+    return { data: mergeAddition(next, parseNote(`<note type="summary">${text}</note>`).html), added };
+  }
+
+  // The rows in the model's markup, cleaned (<tr> elements with text in them),
+  // and the rest of it, as markup. Rows are read inside one table, so the parser
+  // keeps them; anything else ends up outside it, and is taken back out as it was
+  // written (boxes and arrows included), minus the rows and table tags.
+  function takeRows(markup) {
+    if (!/<tr\b/i.test(markup)) return { rows: [], rest: markup };
+    const t = document.createElement('template');
+    t.innerHTML = parseNote(`<note type="table"><table>${markup.replace(/<\/?(table|thead|tbody)\b[^>]*>/gi, '')}</table></note>`).html;
+    const rows = [...t.content.querySelectorAll('tr')].filter((tr) => oneLine(tr.textContent));
+    // A row ends at its </tr> (blocks inside its cells are part of it), or, left
+    // open, where the next block starts. A "row" without cells is only text, and
+    // stays as a paragraph.
+    const rest = markup
+      .replace(/<\/?(table|thead|tbody)\b[^>]*>/gi, '')
+      .replace(/<tr\b(?:(?!<tr\b)[\s\S])*?<\/tr\s*>|<tr\b[\s\S]*?(?=<(?:tr|p|li|ul|ol|eq|node|edge|div|h\d)\b|$)/gi, (row) =>
+        /<t[dh]\b/i.test(row) ? '' : `<p>${row.replace(/<\/?tr\b[^>]*>/gi, '')}</p>`,
+      );
+    return { rows, rest };
+  }
+
+  // A note for an <add> whose note isn't there (deleted meanwhile, or a wrong
+  // id): what it brings, as a note of its own.
+  function orphanNote(inner) {
+    const kind = /<(node|edge)\b/i.test(inner) ? 'diagram' : /<tr\b/i.test(inner) ? 'table' : 'summary';
+    const blank = { type: kind, title: '', html: '' };
+    if (kind === 'summary') return `<note type="summary" title="">${/<li\b/i.test(inner) ? `<ul>${inner}</ul>` : inner}</note>`;
+    if (kind === 'diagram') blank.diagram = { direction: 'down', nodes: [], edges: [] };
+    const { data } = mergeAdd(blank, inner);
+    // Arrows with no boxes of their own, or rows too wide to draw, are only sentences.
+    const empty = data.diagram ? !data.diagram.nodes.length : !/<table\b/i.test(data.html);
+    return toMarkup(empty ? { type: 'summary', title: '', html: data.html } : data);
+  }
+
+  // A table row as a line of text: "a | b | c".
+  const rowText = (tr) => [...tr.children].map((cell) => oneLine(cell.textContent)).filter(Boolean).join(' | ');
+
+  // `rows` (<tr> elements) for the note's last table. A row whose first cell
+  // names a row already there fills that row's blank cells (the first such row
+  // it doesn't disagree with). It's a row of its own if it says something else
+  // in a cell that isn't blank of every row of that name, has more cells than
+  // the table has columns, or either row has merged cells (then cells and
+  // columns don't line up). Other rows go at the end, padded with empty cells to the
+  // table's width, as many as fit under MAX_ROWS; the rest come back as
+  // `overflow` lines. A row the table already has is left out. Returns the new
+  // data, `fresh` ([{ row, cells }]: `row` an index in the table's rows and
+  // `cells` the indexes of the cells filled in, or null for a whole new row) and
+  // `overflow`.
+  function mergeRows(data, rows) {
+    const t = document.createElement('template');
+    t.innerHTML = data.html;
+    const table = [...t.content.querySelectorAll('table')].at(-1);
+    const body = [...table.children].filter((child) => child.tagName === 'TBODY').at(-1) || table;
+    const text = (cell) => oneLine(cell?.textContent).toLowerCase();
+    const span = (tr) => [...tr.children].reduce((n, cell) => n + (parseInt(cell.getAttribute('colspan'), 10) || 1), 0);
+    const merged = (tr) => [...tr.children].some((cell) => cell.hasAttribute('colspan') || cell.hasAttribute('rowspan'));
+    const key = (tr) => [...tr.children].map(text).join('\u0000');
+    const there = [...table.querySelectorAll('tr')];
+    const width = Math.max(0, ...there.map(span));
+    const rowspans = there.some((tr) => [...tr.children].some((cell) => cell.hasAttribute('rowspan')));
+    const seen = new Set(there.map(key));
+    const fresh = [];
+    const overflow = [];
+    for (const tr of rows) {
+      if (seen.has(key(tr))) continue;
+      const cells = [...tr.children];
+      const head = text(cells[0]);
+      // The first row with that name that it doesn't disagree with.
+      const clashes = (row) => cells.some((cell, i) => i > 0 && text(cell) && text(row.children[i]) && text(row.children[i]) !== text(cell));
+      const simple = head && !merged(tr) && !rowspans && cells.length <= width;
+      const match = simple && there.find((row) => text(row.children[0]) === head && !merged(row) && !clashes(row));
+      if (match) {
+        for (let n = match.children.length; n < width; n++) match.append(document.createElement('td'));
+        const fills = cells.map((cell, i) => (i > 0 && text(cell) && !text(match.children[i]) ? i : -1)).filter((i) => i > 0);
+        if (fills.length) {
+          for (const i of fills) match.children[i].replaceChildren(...cells[i].childNodes);
+          seen.add(key(match));
+          const row = there.indexOf(match);
+          const entry = fresh.find((f) => f.row === row);
+          if (!entry) fresh.push({ row, cells: new Set(fills) });
+          else if (entry.cells) for (const i of fills) entry.cells.add(i);
+        }
+        continue; // filled in, or nothing it doesn't already say
+      }
+      if (there.length >= MAX_ROWS) {
+        overflow.push(rowText(tr));
+        continue;
+      }
+      for (let n = span(tr); n < width; n++) tr.append(document.createElement('td'));
+      body.append(tr);
+      seen.add(key(tr));
+      fresh.push({ row: there.length, cells: null });
+      there.push(tr);
+    }
+    return { data: { ...data, html: wrapHtml(t.content) }, fresh, overflow };
+  }
+
+  // A note's text (not its diagram's labels or its tables' cells) in the blocks
+  // the pen writes it in: each bullet, paragraph and display formula, in order.
+  // An addition only ever adds whole blocks.
+  const inText = (el) => !el.closest('.hand-table') && Boolean(el.closest('.note-text, .note-caption'));
+  const blockOf = (el) => el.closest('li, p, .mx-display') || el;
+  const blockText = (block) => `${block.tagName}:${oneLine(block.textContent)}`;
+  function textBlocks(ops) {
+    const blocks = new Set();
+    for (const op of ops) if (inText(op.el)) blocks.add(blockOf(op.el));
+    return [...blocks];
+  }
+
+  // Which of `now` are new next to `was` (two lists of strings): the ones
+  // outside their longest common subsequence.
+  function newOnes(was, now) {
+    const lcs = Array.from({ length: was.length + 1 }, () => new Uint16Array(now.length + 1));
+    for (let i = was.length - 1; i >= 0; i--) {
+      for (let j = now.length - 1; j >= 0; j--) {
+        lcs[i][j] = was[i] === now[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+      }
+    }
+    const fresh = new Set();
+    let i = 0;
+    for (let j = 0; j < now.length; ) {
+      if (i < was.length && was[i] === now[j]) {
+        i++;
+        j++;
+      } else if (i < was.length && lcs[i + 1][j] >= lcs[i][j + 1]) i++;
+      else fresh.add(j++);
+    }
+    return fresh;
+  }
+
+  // The drawing steps an addition brought (`added`, from mergeAdd; `was`, the
+  // texts of the note's text blocks before it): its boxes and arrows, the new
+  // rows and filled-in cells of the last table (all of it, grid too, for a table
+  // it started), and the text blocks that weren't there, with their bullets and
+  // highlights. The rest of the note is already there.
+  function newParts(ops, el, added, was) {
+    const tables = el.querySelectorAll('.hand-table');
+    const last = tables[tables.length - 1];
+    const rows = last ? [...last.querySelectorAll('tr')] : [];
+    const freshCell = (target) => {
+      if (added.table && last.contains(target)) return true;
+      const tr = target.closest('tr');
+      const entry = tr && added.rows.find((f) => f.row === rows.indexOf(tr));
+      if (!entry) return false;
+      return !entry.cells || entry.cells.has([...tr.children].indexOf(target.closest('td, th')));
+    };
+    const blocks = textBlocks(ops);
+    const fresh = newOnes(was, blocks.map(blockText));
+    const freshBlocks = new Set(blocks.filter((_, i) => fresh.has(i)));
+    return ops.filter((op) => {
+      const node = op.el.closest('[data-node]');
+      if (node) return added.nodes.has(node.getAttribute('data-node'));
+      const edge = op.el.closest('[data-edge]');
+      if (edge) return added.edges.has(Number(edge.getAttribute('data-edge')));
+      if (op.el.closest('.hand-table')) return freshCell(op.el);
+      return inText(op.el) && freshBlocks.has(blockOf(op.el));
+    });
   }
 
   function mergeSource(a, b) {
