@@ -122,6 +122,9 @@
   ]);
   const SHAPES = ['box', 'round', 'diamond', 'circle'];
   const CHART_KINDS = ['bar', 'line', 'pie'];
+  // A drawing (DRAWING_TYPES) can take the place of one of these (redrawNote).
+  const DRAWING_TYPES = ['diagram', 'table', 'chart'];
+  const REDRAWABLE = ['summary', 'definition', 'example'];
 
   // Copies `from`'s children into `to`, keeping only what notes may contain.
   // Rendered formulas (data-tex) go back to their LaTeX.
@@ -315,6 +318,33 @@
     return oneLine(parts.join(' '));
   }
   const labelOf = (data, id) => data.diagram.nodes.find((n) => n.id === id)?.label || id;
+
+  // A note's line in "Notes so far" when it's shown whole (describeOutline).
+  const outlineLine = (note) => {
+    const said = gist(note.data);
+    return `  [${note.id}] ${note.data.type} "${oneLine(note.data.title)}"${said ? `: ${said}` : ''}`;
+  };
+
+  // Two titles about the same thing: they share a word other than a common one.
+  // Words are the same when equal, or when one is the other plus up to 3 letters
+  // ("test", "tests", "testing"; not "collection" and "collecting"); a short
+  // word such as GC or TDD counts when it's equal. Common words, and words any
+  // drawing's title may have ("types", "stages", "comparison"), don't count.
+  const COMMON_WORDS = [
+    'a', 'an', 'the', 'of', 'in', 'on', 'to', 'for', 'by', 'and', 'or', 'vs', 'v', 'is', 'it', 'as', 'at', 'be', 'its', 'how', 'why', 'what', 'when',
+    'with', 'from', 'that', 'this', 'does', 'into', 'their', 'about', 'after', 'before', 'over', 'under', 'versus', 'using', 'more', 'some',
+    'type', 'kind', 'stage', 'step', 'part', 'process', 'comparison', 'compared', 'overview', 'example', 'way', 'main', 'key', 'basic',
+  ];
+  const sameWord = (a, b) => {
+    const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+    return short === long || (short.length >= 3 && long.startsWith(short) && long.length - short.length <= 3);
+  };
+  const titleWords = (title) =>
+    (oneLine(title).toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).filter((w) => !COMMON_WORDS.some((c) => w === c || w === `${c}s` || w === `${c}es`));
+  function sameTopic(a, b) {
+    const words = titleWords(a);
+    return titleWords(b).some((w) => words.some((x) => sameWord(w, x)));
+  }
 
   // A note as plain text, for copying: one line per bullet, formulas written
   // out, tables as rows.
@@ -1402,7 +1432,11 @@
         try {
           if (block.kind === 'section') this.startSection(block.title, source);
           else if (block.kind === 'add') this.continueNote(block, source);
-          else this.newNote(block.markup, source);
+          else {
+            const note = block.redraw ? this.redrawNote(block, source) : this.newNote(block.markup, source);
+            // What the AI wrote, to tell later whether the student changed it.
+            if (note) note.aiMarkup = toMarkup(note.data);
+          }
         } catch (err) {
           console.error('Couldn’t draw a note:', err);
         }
@@ -1530,8 +1564,11 @@
         this.newNote(orphanNote(inner), source);
         return;
       }
+      const untouched = target.aiMarkup === toMarkup(target.data);
       const merged = mergeAdd(target.data, inner);
-      const withAddition = (state, data = mergeAdd(state.data, inner).data) => ({
+      // A state from before the note was redrawn names the boxes it now has.
+      const names = (id) => target.data.diagram?.nodes.find((n) => n.id === id)?.label;
+      const withAddition = (state, data = mergeAdd(state.data, inner, { names }).data) => ({
         ...state,
         data,
         source: source && state.source ? mergeSource(state.source, source) : state.source,
@@ -1542,6 +1579,7 @@
       const was = textBlocks(drawNote(target).d.ops).map(blockText); // the text as it was
       const only = (ops, el) => newParts(ops, el, merged.added, was);
       Object.assign(target, withAddition(target, merged.data));
+      if (untouched) target.aiMarkup = toMarkup(target.data);
       // Undo and Redo keep whole notes: the addition goes into this note's saved
       // versions too, so stepping back and forth never loses it.
       for (const entry of [...this.undoStack, ...this.redoStack]) {
@@ -1553,6 +1591,58 @@
       // The AI's own additions aren't steps of the student's to undo, and they
       // don't throw away what Redo had.
       this.changed();
+    }
+
+    // A drawing from the AI to put in place of a text note it wrote a little
+    // earlier (<note … redraw="n3">), once the lecture showed that the idea has a
+    // shape: a term's stages after its meaning, or the other side of a comparison.
+    // Only a summary, definition or example note is replaced, and only when:
+    //   - it's in the current section, and the "Notes so far" the model was sent
+    //     (`block.seen`) showed all of it, not cut short or title only, so the
+    //     model saw everything the drawing has to keep;
+    //   - it's about the same thing (the titles share a word);
+    //   - it's still just what the AI wrote and the student hasn't touched it: no
+    //     step to undo or redo, not moved or resized, not open or selected.
+    // Otherwise the drawing is a note of its own. Undo ("Redrawn by AI", the next
+    // step it undoes) brings the old note back, and doesn't throw away what Redo
+    // had. The drawing goes where the note was; one wider than a column, at the
+    // left margin, below what's beside it.
+    redrawNote(block, source) {
+      const target = this.notes.find((n) => n.id === block.redraw);
+      const data = parseNote(block.markup);
+      const busy = [this.editing, this.inlineEditing?.note, this.asking?.note, this.dragging, this.selected];
+      const replaceable =
+        target &&
+        hasContent(data) &&
+        DRAWING_TYPES.includes(data.type) &&
+        REDRAWABLE.includes(target.data.type) &&
+        target.section === this.sections.at(-1) &&
+        sameTopic(target.data.title, data.title) &&
+        target.aiMarkup === toMarkup(target.data) &&
+        !target.moved &&
+        !target.customW &&
+        !target.pendingAdds &&
+        !busy.includes(target) &&
+        ![...this.undoStack, ...this.redoStack].some((entry) => entry.note === target) &&
+        (block.seen ?? Core.describeOutline(this.outline())).split('\n').includes(outlineLine(target));
+      if (!replaceable) return this.newNote(block.markup, source);
+      const before = this.state(target);
+      target.data = data;
+      if (source && target.source) target.source = mergeSource(target.source, source);
+      else if (source) target.source = { ...source };
+      this.render(target, { animate: true });
+      if (target.w > COL_W + 4 && target.x !== MARGIN) {
+        // Too wide for its column: at the left margin, below what's beside it.
+        this.glide(target.el);
+        target.x = MARGIN;
+        target.el.style.left = `${MARGIN}px`;
+        this.settle();
+      }
+      this.undoStack.push({ label: 'Redrawn by AI', note: target, before, after: this.state(target) });
+      if (this.undoStack.length > 100) this.undoStack.shift();
+      this.changed();
+      this.announce?.(data.title ? `Note redrawn: ${data.title}` : 'Note redrawn');
+      return target;
     }
 
     // Additions that waited while a note was edited or redone.
@@ -3517,7 +3607,9 @@ body{margin:0;background:var(--paper);}
   // a sentence, unless the note already says it. Returns the new data and what's
   // new in it: { nodes: box ids, edges: arrow indexes, rows: [{ row, cells }]
   // from mergeRows, table: true for a table the rows started }.
-  function mergeAdd(data, inner) {
+  // `names` (optional) gives a box's label by id when the note's text has to
+  // name boxes it doesn't have (a redrawn note's text, for Undo).
+  function mergeAdd(data, inner, { names = () => undefined } = {}) {
     const added = { nodes: new Set(), edges: new Set(), rows: [], table: false };
     let next = data;
     let text = inner;
@@ -3537,7 +3629,7 @@ body{margin:0;background:var(--paper);}
       // Boxes and arrows for a note that isn't a diagram: kept as sentences.
       const extra = parseNote(`<note type="diagram">${text}</note>`, { addition: true });
       const { nodes, edges } = extra.diagram;
-      const label = (id) => nodes.find((n) => n.id === id)?.label;
+      const label = (id) => nodes.find((n) => n.id === id)?.label ?? names(id);
       const linked = new Set();
       for (const e of edges) {
         if (label(e.from) && label(e.to)) {

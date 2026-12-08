@@ -268,6 +268,181 @@ async function runChecks() {
   check(mixItems.length === 2 && drawn(mixItems[1]) && kept(mixItems[0]) && kept(mix.el.querySelector('.note-text > p')), 'a bullet before other text: only it is drawn');
   settle();
 
+  // --- The prompt's examples draw as written -----------------------------------
+  // Its notes (not its addition, whose note isn't on this page) go on the page
+  // with every box, arrow and row they have, and a diagram's <p> under it. Its
+  // redraw takes the place of the example note before it.
+  await block('section', '', { title: 'Examples' });
+  settle();
+  const replies = NotesCore.SYSTEM_PROMPT.split('\nReply:\n').slice(1).map((rest) => rest.split('\n\n')[0]);
+  let last = null;
+  for (const reply of replies) {
+    const stream = new NotesCore.BlockStream();
+    for (const b of [...stream.push(reply), ...stream.end()].filter((b) => b.kind === 'note')) {
+      const count = board.notes.length;
+      const tags = (tag) => (b.markup.match(new RegExp(`<${tag}\\b`, 'g')) || []).length;
+      const title = /\btitle="([^"]*)"/.exec(b.markup)[1];
+      const type = /\btype="([^"]*)"/.exec(b.markup)[1];
+      let n;
+      if (b.redraw) {
+        await block('note', b.markup, { redraw: last.id });
+        n = board.notes.find((x) => x.id === last.id);
+        check(board.notes.length === count && n === last, `example "${title}" takes the place of the note before it`);
+      } else n = await note(b.markup);
+      settle();
+      check(n.data.type === type && n.data.title === title, `example "${title}" keeps its type and title`);
+      if (type === 'diagram') {
+        check(n.data.diagram.nodes.length === tags('node') && n.data.diagram.edges.length === tags('edge'), `example "${title}" has every box and arrow`);
+        check(n.el.querySelectorAll('[data-node]').length >= tags('node') && n.el.querySelectorAll('[data-edge]').length >= tags('edge'), `example "${title}" draws every box and arrow`);
+      }
+      if (type === 'table') check(n.el.querySelectorAll('.hand-table tr').length === tags('tr'), `example "${title}" draws every row`);
+      for (const p of b.markup.match(/<p>[^<]*<\/p>/g) || []) {
+        const text = p.replace(/<\/?p>/g, '');
+        check(captionLines(n).includes(text), `example "${title}" writes "${text}": ${JSON.stringify(captionLines(n))}`);
+      }
+      last = n;
+    }
+  }
+  check(board.notes.some((n) => n.data.title === 'Compiler' && n.data.type === 'diagram' && n.el.querySelector('.note-caption p')), 'the compiler example ends as a drawing with its meaning under it');
+
+  // --- Redrawing a note ---------------------------------------------------------
+  await block('section', '', { title: 'Redraws' });
+  settle();
+  const redraw = (target, markup) => block('note', markup, { redraw: target.id }).then(() => board.notes.at(-1));
+  const flow = (title) =>
+    `<note type="diagram" title="${title}" direction="down" redraw="x"><node id="g">Generate inputs</node><node id="r">Run tests</node>` +
+    `<node id="c">Check pass or fail</node><edge from="g" to="r"/><edge from="r" to="c"/><p>Software that tests for you.</p></note>`;
+  const overlapping = () => {
+    const placed = board.notes.filter((n) => n.el && !n.moved);
+    return placed.some((a, i) => placed.slice(i + 1).some((b) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y));
+  };
+  // In place: same note, same spot, drawn again in full, a step to undo; later
+  // additions grow it.
+  const term = await note('<note type="definition" title="Test automation"><p>Software that tests for you.</p></note>');
+  settle();
+  const spot = { x: term.x, y: term.y, count: board.notes.length, undo: board.undoStack.length };
+  await redraw(term, flow('Test automation'));
+  check(board.notes.length === spot.count && term.data.type === 'diagram' && term.x === spot.x && term.y === spot.y, 'a redraw takes the note’s place');
+  check(boxDrawn(term, 'g') && boxDrawn(term, 'c') && drawn(term.el.querySelector('.note-caption p')), 'the pen draws all of the redrawn note');
+  check(term.aiMarkup === Notes.toMarkup(term.data), 'a redrawn note is still the AI’s own');
+  check(board.undoStack.length === spot.undo + 1 && board.undoStack.at(-1).label === 'Redrawn by AI', 'a redraw is a step to undo');
+  settle();
+  await add(term, '<node id="f">Report bugs</node><edge from="c" to="f"/>');
+  check(term.data.diagram.nodes.length === 4 && boxDrawn(term, 'f') && boxKept(term, 'g'), 'a redrawn diagram grows like any other');
+  check(term.aiMarkup === Notes.toMarkup(term.data), 'the AI’s additions keep it the AI’s own');
+  settle();
+  // Undo brings the definition back, Redo the drawing (with what was added).
+  board.undo();
+  check(term.data.type === 'definition' && term.el.textContent.includes('Software that tests for you.'), 'Undo brings the old note back');
+  check(captionLines(term).includes('Check pass or fail → Report bugs'), `what was added to the drawing is said in full: ${JSON.stringify(captionLines(term))}`);
+  board.redo();
+  check(term.data.type === 'diagram' && term.data.diagram.nodes.length === 4, 'Redo brings the drawing back');
+  settle();
+  // A redraw doesn't throw away what Redo had.
+  const other = await note('<note type="summary" title="Other"><ul><li>Kept</li></ul></note>');
+  settle();
+  board.select(other);
+  board.nudge(other, [16, 0]);
+  board.select(null);
+  board.undo();
+  const redoable = board.redoStack.length;
+  const comparison = await note('<note type="summary" title="Manual GUI testing"><ul><li>A person clicks every step</li></ul></note>');
+  settle();
+  await redraw(comparison, '<note type="table" title="Manual vs automated GUI testing"><table><tr><th></th><th>Manual</th><th>Automated</th></tr><tr><td>Who clicks</td><td>A person</td><td>A test program</td></tr></table></note>');
+  check(comparison.data.type === 'table' && comparison.el.querySelectorAll('.hand-table tr').length === 2, 'a summary is redrawn as a table');
+  check(board.redoStack.length === redoable, 'a redraw keeps what Redo had');
+  settle();
+  // A drawing wider than a column, for a note in the right column: at the left
+  // margin (MARGIN in notes.js), below the note beside it, overlapping nothing.
+  await block('section', '', { title: 'Wide' });
+  settle();
+  const leftOne = await note('<note type="summary" title="Left one"><ul><li>Beside it</li></ul></note>');
+  const rightOne = await note('<note type="definition" title="Pipeline stages"><p>Work passes through stages.</p></note>');
+  settle();
+  const wasRight = rightOne.x > leftOne.x;
+  const stages = ['Fetch', 'Decode', 'Execute', 'Memory access', 'Write back'];
+  await redraw(rightOne, `<note type="diagram" title="Pipeline stages" direction="right">${stages.map((s, i) => `<node id="s${i}">${s}</node>`).join('')}${stages.slice(1).map((_, i) => `<edge from="s${i}" to="s${i + 1}"/>`).join('')}</note>`);
+  settle();
+  check(wasRight && rightOne.data.type === 'diagram' && rightOne.x === 36 && rightOne.y >= leftOne.y + leftOne.h && !overlapping(), `a wide redraw goes to the margin: x ${rightOne.x}, y ${rightOne.y}`);
+  // Not replaced, but written as a note of its own:
+  const notReplaced = async (target, markup, message) => {
+    const count = board.notes.length;
+    const was = JSON.stringify(target.data);
+    const added = await redraw(target, markup);
+    settle();
+    check(board.notes.length === count + 1 && added !== target && JSON.stringify(target.data) === was, message);
+  };
+  const forget = (n) => {
+    board.undoStack = board.undoStack.filter((e) => e.note !== n);
+    board.redoStack = board.redoStack.filter((e) => e.note !== n);
+  };
+  // ...a note the student moved, also once that step is gone (Undo keeps 100);
+  const moved = await note('<note type="definition" title="Oracle"><p>Gives the expected result.</p></note>');
+  settle();
+  board.select(moved);
+  board.nudge(moved, [16, 0]);
+  board.select(null);
+  await notReplaced(moved, flow('Oracle'), 'a note the student moved is not redrawn');
+  forget(moved);
+  await notReplaced(moved, flow('Oracle'), 'a moved note is not redrawn once its step is gone');
+  // ...a note whose words the student changed, also once that step is gone;
+  const changed = await note('<note type="definition" title="Fixture"><p>Set up before a test.</p></note>');
+  settle();
+  board.startEdit(changed);
+  changed.editEls.body.innerHTML = '<p>My own words.</p>';
+  board.finishEdit();
+  board.select(null);
+  await notReplaced(changed, flow('Fixture'), 'a note the student changed is not redrawn');
+  forget(changed);
+  await notReplaced(changed, flow('Fixture'), 'a changed note is not redrawn once its step is gone');
+  // ...a note the model didn't see whole ("Notes so far" cut it short);
+  const cutShort = await note(`<note type="summary" title="Long tests"><ul>${[1, 2, 3, 4].map((i) => `<li>Point ${i}: ${'a fairly long sentence about the tests '.repeat(3)}</li>`).join('')}</ul></note>`);
+  settle();
+  await notReplaced(cutShort, flow('Long tests'), 'a note the model saw cut short is not redrawn');
+  // ...one about something else, a steps note, a selected note, a drawing, a
+  // tip, a text-only "redraw", a note in an earlier section, or a missing one.
+  // ...a note the model wasn't sent whole, even if the page shows it whole now;
+  const unseen = await note('<note type="definition" title="Mock"><p>A fake part with checks.</p></note>');
+  settle();
+  {
+    const count = board.notes.length;
+    await block('note', flow('Mock'), { redraw: unseen.id, seen: '§ Redraws   ← current section\n  [' + unseen.id + '] definition "Mock"' });
+    settle();
+    check(board.notes.length === count + 1 && unseen.data.type === 'definition', 'a note the model saw by title only is not redrawn');
+  }
+  const unrelated = await note('<note type="definition" title="Stub"><p>Stands in for a part.</p></note>');
+  settle();
+  await notReplaced(unrelated, flow('Garbage collection'), 'a drawing about something else is not a redraw of the note');
+  const collection = await note('<note type="definition" title="Garbage collection"><p>Frees memory nobody uses.</p></note>');
+  settle();
+  await notReplaced(collection, flow('Stamp collecting process'), 'a title that only looks alike is not the same topic');
+  const gc = await note('<note type="definition" title="GC"><p>Frees memory nobody uses.</p></note>');
+  settle();
+  await redraw(gc, flow('GC phases'));
+  check(gc.data.type === 'diagram', 'a short word like GC is enough to tell it is the same topic');
+  settle();
+  const howTo = await note('<note type="steps" title="Run the tests"><ol><li>Build</li><li>Run</li></ol></note>');
+  settle();
+  await notReplaced(howTo, flow('Run the tests'), 'a steps note is not redrawn');
+  board.select(unrelated);
+  await notReplaced(unrelated, flow('Stub'), 'a selected note is not redrawn');
+  board.select(null);
+  await notReplaced(rightOne, flow('Pipeline stages'), 'a diagram is not redrawn');
+  const tip = await note('<note type="tip" title="Green isn’t proof"><p>Passing tests can still miss bugs.</p></note>');
+  settle();
+  await notReplaced(tip, flow('Green isn’t proof'), 'a tip is not redrawn');
+  const plain = await note('<note type="summary" title="Plain words"><ul><li>Just words</li></ul></note>');
+  settle();
+  await notReplaced(plain, '<note type="summary" title="Plain words again" redraw="x"><ul><li>Other words</li></ul></note>', 'text is not a redraw');
+  await block('section', '', { title: 'Later topic' });
+  settle();
+  await notReplaced(plain, flow('Plain words'), 'a note in an earlier section is not redrawn');
+  const before404 = board.notes.length;
+  await block('note', flow('Nowhere'), { redraw: 'n9999' });
+  settle();
+  check(board.notes.length === before404 + 1 && board.notes.at(-1).data.title === 'Nowhere', 'a redraw of a note that isn’t there is a note of its own');
+  check(!overlapping(), 'no notes overlap after the redraws');
+
   // --- Saved and opened again ------------------------------------------------
   const before = JSON.stringify(board.notes.map((n) => [n.data.diagram?.nodes.length, n.data.diagram?.edges.length, n.data.html]));
   await board.load(JSON.parse(JSON.stringify(board.toData(new Map()))));

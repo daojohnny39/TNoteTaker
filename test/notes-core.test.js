@@ -32,6 +32,9 @@ test('picks finished blocks out of an answer as it streams in, however it is spl
   assert.equal(stream.push(' hint</note><no').length, 1);
   assert.deepEqual(stream.end(), []);
   assert.equal(new core.BlockStream().push('<section></section>').length, 0, 'an empty section is no section');
+  // A drawing meant to take a text note's place says which one.
+  const [redrawn, plain] = new core.BlockStream().push('<note type="diagram" redraw=" n3 "><node id="a">A</node></note><note type="tip">x</note>');
+  assert.deepEqual([redrawn.kind, redrawn.redraw, plain.kind, 'redraw' in plain], ['note', 'n3', 'note', false]);
 });
 
 test('fixes what an HTML parser would get wrong in a note', () => {
@@ -143,7 +146,7 @@ function fakeTimers() {
 
 const sentence = (i) => ({ start: i * 5, end: i * 5 + 4, text: `This is sentence number ${i} of the lecture, which talks about control flow.`, speaker: '' });
 
-function engineWith({ answers = [], fail = 0 } = {}) {
+function engineWith({ answers = [], fail = 0, outline = [] } = {}) {
   const items = [];
   const blocks = [];
   const requests = [];
@@ -170,7 +173,7 @@ function engineWith({ answers = [], fail = 0 } = {}) {
       });
     },
     getItems: () => items,
-    getOutline: () => [],
+    getOutline: () => outline,
     onBlock: (block, source) => blocks.push({ block, source }),
     onState: (s) => states.push(s.state),
     timers,
@@ -179,6 +182,23 @@ function engineWith({ answers = [], fail = 0 } = {}) {
 }
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test('a redraw comes with the outline the model was sent', async () => {
+  const outline = [{ title: 'Testing', current: true, notes: [{ id: 'n1', type: 'definition', title: 'Test automation', gist: 'Software that tests.' }] }];
+  const answer = '<note type="diagram" title="Test automation" redraw="n1"><node id="a">A</node></note><note type="tip" title="T"><p>x</p></note>';
+  const { engine, items, blocks, requests } = engineWith({ answers: [answer], outline });
+  engine.setEnabled(true);
+  for (let i = 0; i < 5; i++) {
+    items.push(sentence(i));
+    engine.poke(0);
+  }
+  requests[0].finish();
+  await settle();
+  assert.equal(blocks[0].block.seen, core.describeOutline(outline));
+  assert.ok(requests[0].prompt.includes(blocks[0].block.seen), 'the same outline the prompt has');
+  assert.match(blocks[0].block.seen, /\[n1\] definition "Test automation": Software that tests\./);
+  assert.ok(!('seen' in blocks[1].block), 'only a redraw carries it');
+});
 
 test('asks for notes every few sentences, one request at a time', async () => {
   const { engine, items, blocks, requests } = engineWith({ answers: ['<note type="summary" title="A"><p>x</p></note>', ''] });
@@ -373,6 +393,48 @@ test('the model sees a diagram by its box ids, as the prompt says it will', () =
   const outline = (type) => core.describeOutline([{ title: 'T', current: true, notes: [{ id: 'n1', type, title: 't', gist: 'x'.repeat(600) }] }]);
   assert.ok(outline('diagram').length > outline('summary').length + 100);
   assert.equal(outline('table').length - 'table'.length, outline('diagram').length - 'diagram'.length);
+});
+
+test("the prompt's example replies are whole blocks the app reads", () => {
+  const replies = core.SYSTEM_PROMPT.split('\nReply:\n').slice(1).map((rest) => rest.split('\n\n')[0]);
+  assert.equal(replies.length, 6);
+  for (const reply of replies) {
+    const stream = new core.BlockStream();
+    const blocks = [...stream.push(reply), ...stream.end()];
+    assert.equal(blocks.map((b) => b.markup).join('\n'), reply, 'nothing in a reply is lost between blocks');
+    for (const block of blocks.filter((b) => b.kind === 'note')) {
+      const type = /^<note\b[^>]*\btype="([^"]+)"/.exec(block.markup)?.[1];
+      assert.ok(core.NOTE_TYPES.includes(type), `a known type: ${type}`);
+      assert.ok((block.markup.match(/<node\b/g) || []).length <= 12, 'at most 12 boxes, as the prompt says');
+      if (type !== 'diagram') continue;
+      // Every box has its own id, every arrow joins two of them, and the
+      // diagram is one piece.
+      const ids = [...block.markup.matchAll(/<node id="([^"]+)"/g)].map((m) => m[1]);
+      const edges = [...block.markup.matchAll(/<edge from="([^"]+)" to="([^"]+)"/g)].map((m) => [m[1], m[2]]);
+      assert.equal(new Set(ids).size, ids.length, 'box ids are unique');
+      assert.equal(edges.length, (block.markup.match(/<edge\b/g) || []).length, 'every arrow says where it goes');
+      for (const [from, to] of edges) assert.ok(ids.includes(from) && ids.includes(to), `arrow ${from}→${to} joins two boxes`);
+      const reached = new Set([ids[0]]);
+      for (let grew = true; grew; ) {
+        grew = false;
+        for (const [from, to] of edges) {
+          if (reached.has(from) !== reached.has(to)) {
+            reached.add(from).add(to);
+            grew = true;
+          }
+        }
+      }
+      assert.equal(reached.size, ids.length, 'every box is connected');
+    }
+  }
+  // A term explained by its steps is drawn in place of its definition, with its
+  // meaning under the drawing.
+  const [definition, drawing] = replies.filter((r) => r.includes('title="Compiler"'));
+  assert.match(definition, /^<note type="definition"/);
+  const [block] = new core.BlockStream().push(drawing);
+  assert.equal(block.redraw, 'n12');
+  assert.ok(core.SYSTEM_PROMPT.includes('as [n12] definition "Compiler": A program that translates source code into machine code.'));
+  assert.match(drawing, /^<note type="diagram"[^>]*>(<node\b[^>]*>[^<]*<\/node>){5}(<edge\b[^>]*\/>){4}<p>[^<]+<\/p><\/note>$/);
 });
 
 test('a diagram grows with the boxes and arrows the model adds to it', () => {

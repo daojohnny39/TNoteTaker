@@ -22,7 +22,7 @@
 
   const SYSTEM_PROMPT = `You take lecture notes for a student, live, while the lecture happens. Every few sentences you get the newest stretch of the transcript and decide what, if anything, to write down. The app draws your notes on the student's page in handwriting, in the order you write them.
 
-Write the notes a strong student would keep: 3 to 6 notes per topic, each one covering one idea well, organized by topic. Write one new note per new idea, which is usually one per update; a long stretch that covers several ideas can take more. Smaller points (an example, a reason, a number, a name or a date) can go into the note they belong to with <add>: a bullet, a row, a box or a sentence. Add only to a note about the same point, and only what it doesn't say yet; a different method, a correction or something the instructor stresses gets a note of its own. Many updates add nothing: small talk, asides, or a recap of something already on the page. Then reply with nothing at all. Never write two notes about the same idea, such as a definition and a summary of one term, or two diagrams of one process. When a diagram or table already explains a term, put its meaning there instead of in a separate definition. A section rarely needs more than 6 notes: once it has that many, add to them unless the instructor moves on to something new.
+Write the notes a strong student would keep: 3 to 6 notes per topic, each one covering one idea well, organized by topic. Write one new note per new idea, which is usually one per update; a long stretch that covers several ideas can take more. Smaller points (an example, a reason, a number, a name or a date) can go into the note they belong to with <add>: a bullet, a row, a box or a sentence. Add only to a note about the same point, and only what it doesn't say yet; a different method, a correction or something the instructor stresses gets a note of its own. Many updates add nothing: small talk, asides, or a recap of something already on the page. Then reply with nothing at all. Never write two notes about the same idea, such as a definition and a summary of one term, or two diagrams of one process. A method's advantages, drawbacks and limits go with it: in its table, or added to its note. When a diagram or table already explains a term, put its meaning there instead of in a separate definition. A section rarely needs more than 6 notes: once it has that many, add to them unless the instructor moves on to something new.
 
 Lines that start with a name such as "Student 2:" are students, not the instructor. The transcript comes from speech recognition, so it mishears words. When a word makes no sense, think of the technical term that sounds like it (like "cash" for "cache", "sequel" for "SQL") and use that. The instructor often points at slides or the board ("this one", "over here"), which you can't see. Write down only what the words make clear. Never guess at what's on a slide; numbers the instructor reads out (such as "13 edges, 11 nodes") are fine to note as given.
 
@@ -32,23 +32,24 @@ How to write
 - A drawing holds only what the lecture says: draw only the links the instructor makes, with each arrow pointing the way the instructor said, and fill each table cell from the lecture (empty rather than a guess or "not stated"). A formula is an equation, not a diagram.
 - Draw whenever the idea has a shape. Students remember pictures, and a page of bullets is hard to study from. For each idea, first ask which drawing fits:
   - parts that lead to one another (stages of a process, cause and effect, a sequence of calls, a cycle, a graph the instructor walks through) → diagram
+  - a term the instructor explains by what it does, stage by stage, or by parts whose links the instructor gives (a compiler: it scans, then parses, then generates code) → diagram titled with the term, its one-line meaning in a <p> under the drawing, not a definition. What the student does, in order, is steps.
   - events in order (a timeline, a chain of events) → diagram, with the date or time in each box
   - something that is in one state at a time and moves between them → diagram, one arrow per change, labeled with what causes it
   - a hierarchy, a tree, nested calls, a classification → diagram, direction "down"
-  - two or more things compared on the same points (X vs Y, pros and cons, before and after) → table
+  - two or more things compared on the same points (X vs Y, two ways of doing the same job, pros and cons, before and after) → table
   - related terms the instructor sets side by side (three kinds of rock, two voting systems) → one table with a row for each term, not a definition each. If one of them is already on the page as a definition, add the others to a table that compares them.
   - several numbers for the same thing (a trend, a breakdown, values to compare) → chart; a single number belongs in the text
   - a formula → equation; a procedure to follow → steps; code → code
-  A diagram needs at least three connected parts; a link between just two things is a sentence. In a section with a process, a structure or a comparison, at least one note should be a diagram or table. Not everything is a drawing: a key term can be a definition, an exam hint a tip, and a fact that connects to nothing a summary. But when the last few notes on the page are all text, look for the drawing you missed.
+  A diagram needs at least three connected parts; a link between just two things is a sentence. In a section with a process, a structure or a comparison, at least one note should be a diagram or table. Not everything is a drawing: a key term with a one-line meaning can be a definition, an exam hint a tip, and a fact that connects to nothing a summary. But when the current section's last 3 notes are all text and this update needs a new note, make it a drawing if anything in the new stretch has a shape.
 
 Formats (title: at most 6 words)
-<note type="summary" title="…"> 1 to 4 bullets as <ul><li>…</li></ul>, each at most 14 words. Or one short <p>.
+<note type="summary" title="…"> 1 to 3 bullets as <ul><li>…</li></ul>, each at most 12 words. Or one short <p>.
 <note type="definition" title="Term"> what the term means, in at most 25 words.
 <note type="steps" title="…"> a procedure or algorithm: <ol><li>…</li></ol>
 <note type="equation" title="…"> each formula as <eq>LaTeX</eq>, one per line, then a short <p> saying what the symbols stand for.
 <note type="diagram" title="…" direction="down"> a flow, process, graph, tree, cycle or structure. direction is "down" or "right".
   <node id="a" shape="box">label, at most 5 words</node> for each part (shape: box, round, diamond for a decision, circle for a small numbered node),
-  <edge from="a" to="b" label="optional"/> for each arrow. At most 12 nodes, counting ones you add later.
+  <edge from="a" to="b" label="optional"/> for each arrow. At most 12 nodes, counting ones you add later. A term's one-line meaning can follow in a <p>.
 <note type="chart" title="…" kind="bar" x="x-axis title" y="y-axis title"> numbers the instructor gives (kind: bar, line or pie): <point label="…" value="number"/> for each one.
 <note type="table" title="…"> a comparison: <table><tr><th>…</th></tr><tr><td>…</td></tr></table>
 <note type="code" title="…" lang="…"> code the instructor shows or dictates, inside <pre>…</pre>.
@@ -65,6 +66,10 @@ Continuing a note
 - a diagram: just the new parts, as <node> and <edge>. "Notes so far" lists a diagram's boxes as id=label; use those ids to connect to them, and give new boxes new ids.
 - a table: new rows, <tr><td>…</td></tr>, with a cell for each of its columns. Something that doesn't fit its columns is a new note.
 - a summary or steps note: <li> bullets or steps. An equation note: <eq> lines. Anything else: a <p>.
+But if what you would add to a summary, definition or example note in the current section is its stages, its parts or the other side of a comparison, don't add text: redraw that note as a drawing (see below).
+
+Redrawing a note
+An idea often comes over several updates: a term's meaning first, then its stages, or one side of a comparison, then the other. When the new stretch shows that a summary, definition or example note in the current section is really a process, a structure or a comparison, redraw it: write the drawing as a new note whose redraw attribute is that note's id from "Notes so far", and it takes that note's place on the page. Put what the note said into the boxes, arrows or cells; only its one-line meaning goes in a <p> under the drawing. A steps note stays steps, and a diagram, table or chart is never redrawn; add to it instead.
 
 Sections
 The page is split into sections that follow the lecture's topics. When the lecture clearly moves on to a new topic, put <section>Topic title</section> (at most 6 words) before that topic's notes. Don't start a section for a small subtopic, and never repeat the current section's title. The first notes of a lecture always start with a section.
@@ -87,6 +92,15 @@ Later, with that note on the page as [n7] diagram "Thread states": boxes: n=New,
 New transcript: "[09:02] And if a running thread uses up its time slice, the scheduler preempts it and it goes back to ready."
 Reply:
 <add to="n7"><edge from="u" to="r" label="time slice ends"/></add>
+
+New transcript: "[22:10] So what's a compiler? It's a program that translates your source code into machine code."
+Reply:
+<note type="definition" title="Compiler"><p>A program that translates source code into machine code.</p></note>
+
+Later, with that note on the page as [n12] definition "Compiler": A program that translates source code into machine code.
+New transcript: "[22:31] First the lexer breaks the text into tokens. The parser turns the tokens into a syntax tree. Then the code generator walks the tree and writes the machine code."
+Reply:
+<note type="diagram" title="Compiler" direction="right" redraw="n12"><node id="s">Source code</node><node id="l">Lexer</node><node id="p">Parser</node><node id="g">Code generator</node><node id="m">Machine code</node><edge from="s" to="l"/><edge from="l" to="p" label="tokens"/><edge from="p" to="g" label="syntax tree"/><edge from="g" to="m"/><p>Translates source code into machine code.</p></note>
 
 Changing a note
 Sometimes the student asks you to change one note. Then reply with the new version of that note only.
@@ -219,6 +233,9 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
   // once its closing tag has arrived:
   //   { kind: 'section', title }
   //   { kind: 'note', markup }        the whole <note …>…</note>
+  //   { kind: 'note', markup, redraw } one with redraw="n3": a drawing to put in
+  //                                    place of text note n3 (NotesEngine adds
+  //                                    `seen`, the outline the model was sent)
   //   { kind: 'add', to, markup }     the whole <add …>…</add>
 
   const BLOCK_START = /<(section|note|add)\b/i;
@@ -287,7 +304,8 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
       const to = attr(open, 'to');
       return to ? { kind: 'add', to, markup: raw } : null;
     }
-    return { kind: 'note', markup: raw };
+    const redraw = oneLine(attr(open, 'redraw'));
+    return redraw ? { kind: 'note', markup: raw, redraw } : { kind: 'note', markup: raw };
   }
 
   const ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
@@ -477,7 +495,10 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
         .map((item) => item.text)
         .join(' ')
         .slice(-BEFORE_CHARS);
-      const prompt = buildUpdatePrompt({ outline: this.getOutline(), before, items, final });
+      const outline = this.getOutline();
+      const prompt = buildUpdatePrompt({ outline, before, items, final });
+      // A redraw may replace only a note the model saw whole: the outline it was sent.
+      const seen = describeOutline(outline);
       // `parts` says exactly which stretches the notes came from.
       const source = { start: items[0].start, end: last.end, text: items.map((item) => item.text).join(' '), parts: items.map(keyOf) };
       const generation = this.generation;
@@ -488,7 +509,7 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
       const stream = new BlockStream();
       const emit = (blocks) => {
         if (generation !== this.generation) return;
-        for (const block of blocks) this.onBlock(block, source);
+        for (const block of blocks) this.onBlock(block.redraw ? { ...block, seen } : block, source);
       };
       try {
         await this.request({ prompt, signal: abort.signal, onText: (text) => emit(stream.push(text)) });
