@@ -744,5 +744,29 @@ async function runChecks() {
   check(before === after, 'a saved page opens again the same');
   check(announcements() === announcedBefore, `announcements open again with their kind, days and quotes: ${announcements() === announcedBefore ? '' : `${announcedBefore} → ${announcements()}`}`);
 
+  // --- Notes written while the page isn't on screen ---------------------------
+  // A lecture recording behind the home screen keeps getting notes. Its page is
+  // kept laid out but unseen there (home.css: visibility hidden), so new notes
+  // still measure themselves and find a free place, not on top of another.
+  const pane = document.getElementById('notes-pane');
+  const overlaps = (a) => board.notes.some((n) => n !== a && n.el && a.x < n.x + n.w && n.x < a.x + a.w && a.y < n.y + n.h && n.y < a.y + a.h);
+  const addAway = async (style) => {
+    pane.style.visibility = style === 'hidden' ? 'hidden' : '';
+    pane.style.display = style === 'gone' ? 'none' : '';
+    const added = await note('<note type="summary" title="While away"><ul><li>One</li><li>Two</li></ul></note>');
+    settle();
+    pane.style.visibility = '';
+    pane.style.display = '';
+    return added;
+  };
+  const away = await addAway('hidden');
+  check(away.h > 20, `a note added while the page is unseen is measured: h=${away.h}`);
+  check(!overlaps(away), `and sits clear of the other notes: ${away.x},${away.y} ${away.w}×${away.h}`);
+  // What display: none would have done: no height at all. (Last on purpose: it
+  // leaves a note with no height on the page. If notes.js ever measures
+  // such notes later, this check can go, and home.css could use display: none.)
+  const gone = await addAway('gone');
+  check(gone.h === 0, `a note added while the page isn't laid out gets no height (why home.css keeps it laid out): h=${gone.h}`);
+
   return { checks, fails };
 }

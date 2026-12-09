@@ -4,9 +4,40 @@
    (body[data-place="main"]), one class ("class") or Not in a class ("none"). */
 
 body[data-view="home"] .lecture-only,
-body[data-view="home"] .workspace,
 body[data-view="home"] .dock,
 body[data-view="home"] .stats { display: none; }
+/* The lecture screen stays laid out, unseen, under the home screen: a lecture
+   that goes on recording meanwhile keeps placing its text and notes as if it
+   were on screen (notes measure themselves to find their place). */
+body[data-view="home"] .workspace {
+  position: absolute;
+  inset: 52px 0 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* The pill (styles.css): on the home screen while a lecture records or is
+   paused. The lecture screen's dock turns into it and back (one transition
+   name), so New lecture lets go of that name meanwhile. Stopping sinks it. */
+.live {
+  display: none;
+  opacity: 0;
+  translate: 0 6px;
+  transition: opacity 160ms var(--ease-in), translate 160ms var(--ease-in), display 160ms allow-discrete;
+}
+body[data-view="home"]:not([data-mode="idle"]) .live {
+  display: grid;
+  opacity: 1;
+  translate: none;
+  view-transition-name: dock;
+  transition: opacity 220ms var(--ease-out), translate 260ms var(--ease-out), display 0s allow-discrete;
+}
+@starting-style {
+  body[data-view="home"]:not([data-mode="idle"]) .live { opacity: 0; translate: 0 6px; }
+}
+/* Between the screens the transition moves it; it doesn't fade on its own too. */
+html.moving .live { transition: none; }
+body:not([data-mode="idle"]) .new-btn { view-transition-name: none; }
 body[data-view="lecture"] .home { display: none; }
 body:not([data-view="home"][data-place="main"]) .main-only,
 body[data-place="main"] .place-only,
@@ -363,6 +394,15 @@ body[data-place="class"] .new-btn { display: none; }
 .card-badge .i { width: 14px; height: 14px; }
 .card-badge[data-kind="warn"] { color: var(--warn-text); }
 .card-badge .spinner { width: 11px; height: 11px; }
+/* The lecture that's recording: red while the microphone is on; paused, or
+   transcribing a file, says so without the red. */
+.card-badge:is([data-kind="live"], [data-kind="paused"], [data-kind="file"]) { gap: 6px; color: var(--muted); font-weight: 500; animation: fade-in 180ms var(--ease-out); }
+.card-badge[data-kind="live"] { color: var(--rec-text); }
+.card-badge .live-dot { width: 8px; height: 8px; }
+.card-badge .idle-dot { width: 8px; height: 8px; border-width: 1.5px; }
+.card-badge .file-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+.card.live-card { border-color: color-mix(in oklab, var(--rec) 40%, var(--line)); }
+.card.live-card:hover { border-color: color-mix(in oklab, var(--rec) 60%, var(--line)); }
 
 .card-actions {
   position: absolute;
@@ -457,6 +497,11 @@ body[data-view="lecture"] .dock { view-transition-name: dock; }
 @media (max-width: 820px) {
   body[data-view="home"] .bottom { padding-bottom: 92px; }
   .home-inner { padding: 28px 20px 132px; }
+}
+/* So does the recording pill, which reaches further right once it opens. */
+@media (max-width: 960px) {
+  body[data-view="home"]:not([data-mode="idle"]) .bottom { padding-bottom: 92px; }
+  body:not([data-mode="idle"]) .home-inner { padding-bottom: 160px; }
 }
 
 /* ---------------------------------------------------------------------------

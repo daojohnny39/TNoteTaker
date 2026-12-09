@@ -115,6 +115,7 @@ class AudioInput {
     this.ctx = null;
     this.source = null;
     this.stream = null;
+    this.micRequest = 0; // bumped by stop() and each open, so a late microphone is let go
   }
 
   async ensureContext() {
@@ -143,9 +144,12 @@ class AudioInput {
     this.ctx = ctx;
   }
 
+  // Resolves to false if it was stopped (or opened again) while the microphone
+  // was opening: that one is let go at once.
   async startMic(deviceId) {
+    const request = ++this.micRequest;
     await this.ensureContext();
-    this.stream = await navigator.mediaDevices.getUserMedia({
+    const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         deviceId: deviceId ? { exact: deviceId } : undefined,
         channelCount: 1,
@@ -154,8 +158,14 @@ class AudioInput {
         autoGainControl: true,
       },
     });
-    this.source = this.ctx.createMediaStreamSource(this.stream);
+    if (request !== this.micRequest) {
+      for (const track of stream.getTracks()) track.stop();
+      return false;
+    }
+    this.stream = stream;
+    this.source = this.ctx.createMediaStreamSource(stream);
     this.source.connect(this.collector);
+    return true;
   }
 
   async startFile(data, { muted, onEnded }) {
@@ -178,7 +188,19 @@ class AudioInput {
     return this.ctx ? this.ctx.currentTime - this.fileStartedAt : 0;
   }
 
+  // Pausing a file stops the context's clock, so it carries on from the same
+  // sample (and filePosition stays put meanwhile).
+  async pauseFile() {
+    await this.ctx?.suspend();
+  }
+
+  async resumeFile() {
+    if (!this.source) throw new Error('it was stopped');
+    await this.ctx.resume();
+  }
+
   stop() {
+    this.micRequest++;
     const source = this.source;
     this.source = null;
     if (source) {
@@ -285,8 +307,10 @@ class Transcriber {
       const speechFrames = this.countSpeech(0, n);
 
       if (!this.running) {
+        // Only what was there when it stopped: audio that came in meanwhile
+        // (Resume right after Pause) is new speech for the next loop.
         if (speechFrames >= MIN_SPEECH_FRAMES) await this.finish(n);
-        this.drop(this.frames);
+        else this.drop(n);
         return;
       }
 
@@ -1243,6 +1267,8 @@ doc.addEventListener('click', (event) => {
 
 let status = { state: 'starting', message: 'Loading model…' };
 let mode = 'idle'; // 'idle' | 'mic' | 'file'
+let inputPaused = false; // mic or file, paused: the microphone is let go (or the file waits), and Resume carries on
+let tipFor = null; // the pill's button whose word shows over it
 let startingInput = false; // a mic or recording is opening but mode hasn't changed yet
 let changingCode = false; // an update or branch switch was confirmed; the app restarts after it
 let fileName = '';
@@ -1348,10 +1374,17 @@ function refreshControls() {
 
   $('dock-live').hidden = mode !== 'mic';
   $('dock-file').hidden = mode !== 'file';
+  document.body.classList.toggle('paused', live && inputPaused);
+  // Pause and Resume take each other's place, and focus goes along.
+  const focused = document.activeElement;
+  $('pause-btn').hidden = !live || inputPaused;
+  $('resume-btn').hidden = !live || !inputPaused;
+  if (focused === $('pause-btn') && inputPaused) $('resume-btn').focus({ preventScroll: true });
+  else if (focused === $('resume-btn') && live && !inputPaused) $('pause-btn').focus({ preventScroll: true });
   $('listening').hidden = !live;
-  $('listening-text').textContent = mode === 'file' ? 'Transcribing…' : 'Listening…';
+  $('listening-text').textContent = inputPaused ? 'Paused' : mode === 'file' ? 'Transcribing…' : 'Listening…';
   if (mode === 'file') $('file-name').textContent = fileName;
-  if (!live) resetWave();
+  if (!live || inputPaused) resetWave();
 
   renderDockStatus();
   renderPlayer();
@@ -1484,7 +1517,12 @@ function renderStats() {
 
 function applyStatus(next) {
   status = next;
-  if (next.state === 'error' && mode !== 'idle' && !engineReady()) stopInput();
+  if (next.state === 'error' && mode !== 'idle' && !engineReady()) {
+    // (On the home screen nothing else would say so: the pill just goes.)
+    const what = mode === 'file' ? `Stopped transcribing ${fileName}` : 'Recording stopped';
+    stopInput();
+    showNotice(say(`${what}: the speech engine stopped working. What was transcribed so far is saved.`, `${what}: ${next.message || 'the speech engine stopped.'}`));
+  }
   refreshControls();
   renderEngine();
   playStartupFile();
@@ -1508,12 +1546,15 @@ async function startMic() {
   // The microphone would hear the speakers and transcribe them.
   player.pause();
   showNotice('');
+  let opened;
   try {
-    await opening(() => audio.startMic(micSelect.value));
+    opened = await opening(() => audio.startMic(micSelect.value));
   } catch (err) {
     showNotice(`Couldn't open the microphone: ${err.message}`);
     return;
   }
+  // Stopped while it opened (audio.startMic already let it go).
+  if (!opened) return;
   // Signed out while the microphone was opening: the sign-in screen covers Stop.
   if (!signedIn()) {
     audio.stop();
@@ -1539,7 +1580,7 @@ async function startFile(name, data, { muted = false, classId = null } = {}) {
       showView('lecture');
       player.pause();
       showNotice('');
-      await audio.startFile(data, { muted, onEnded: stopInput });
+      await audio.startFile(data, { muted, onEnded: fileEnded });
       return true;
     });
     if (!opened) return;
@@ -1562,8 +1603,80 @@ function stopInput() {
   audio.stop();
   transcriber.stop();
   mode = 'idle';
+  inputPaused = false;
+  dropResumeProblem();
   level = 0;
   refreshControls();
+}
+
+// Pause: the microphone is let go (its light goes off), or the file waits
+// where it is. What was said so far is finished and gets its notes. Resume
+// carries on in the same lecture; the pause isn't counted, so the times stay
+// in step with the recording.
+let toggledAt = 0; // a second click of a double-click doesn't undo the first
+const justToggled = () => performance.now() - toggledAt < 400;
+let resumeProblem = ''; // the notice a failed Resume left, cleared once it's moot
+
+function dropResumeProblem() {
+  if (resumeProblem && !$('notice').hidden && $('notice-text').textContent === resumeProblem) showNotice('');
+  resumeProblem = '';
+}
+
+function pauseInput() {
+  if (mode === 'idle' || inputPaused || startingInput || justToggled()) return;
+  toggledAt = performance.now();
+  inputPaused = true;
+  if (mode === 'mic') audio.stop();
+  else audio.pauseFile().catch(() => {});
+  transcriber.stop();
+  level = 0;
+  refreshControls();
+  announce(mode === 'file' ? `Paused transcribing ${fileName}` : 'Recording paused');
+}
+
+async function resumeInput() {
+  if (mode === 'idle' || !inputPaused || startingInput || justToggled() || !signedIn()) return;
+  toggledAt = performance.now();
+  const was = mode;
+  let opened;
+  try {
+    opened = await opening(() => (was === 'mic' ? audio.startMic(micSelect.value) : audio.resumeFile().then(() => true)));
+  } catch (err) {
+    // Stopped meanwhile: nothing to say about it any more.
+    if (mode !== was || !inputPaused) return;
+    // It stays paused, with the reason, so it can be tried again.
+    resumeProblem = was === 'mic' ? `Couldn't open the microphone: ${err.message}` : `Couldn't go on with ${fileName}: ${err.message}`;
+    showNotice(resumeProblem);
+    return;
+  }
+  // Stopped (or signed out) meanwhile: a microphone that opened anyway is let
+  // go by audio.startMic (stop() came after it began).
+  if (!opened || mode !== was || !inputPaused) return;
+  inputPaused = false;
+  dropResumeProblem();
+  notesEngine.resume();
+  transcriber.start();
+  refreshControls();
+  announce(was === 'file' ? `Transcribing ${fileName} again` : 'Recording again');
+}
+
+const togglePause = () => (inputPaused ? resumeInput() : pauseInput());
+
+// A file played to its end. On the home screen, say so, since the pill just goes.
+function fileEnded() {
+  const name = fileName;
+  const shown = lecture;
+  stopInput();
+  if (currentView !== 'home') return;
+  toast(`Finished transcribing ${name}`, {
+    action: 'Open',
+    duration: 8000,
+    onAction: () => {
+      if (lecture === shown) showLive();
+      return true;
+    },
+    returnFocus: startButton(),
+  });
 }
 
 async function refreshMics() {
@@ -1603,11 +1716,15 @@ fileBtn.addEventListener('click', () => pickFile(classHere()));
 
 micSelect.addEventListener('change', async () => {
   setPrefs({ micId: micSelect.value });
-  if (mode !== 'mic') return;
+  // Paused, the new microphone opens on Resume.
+  if (mode !== 'mic' || inputPaused) return;
   audio.stop();
+  const request = audio.micRequest + 1; // the one startMic() is about to make
   try {
     await audio.startMic(micSelect.value);
   } catch (err) {
+    // Another microphone was picked (or it was paused or stopped) meanwhile.
+    if (audio.micRequest !== request) return;
     showNotice(`Couldn't open that microphone: ${err.message}`);
     stopInput();
   }
@@ -3226,7 +3343,7 @@ function renderNotesUi() {
   } else if (state === 'error') {
     line = say(`Couldn’t reach ${aiAccounts[account].name}. Trying again shortly.`, `${cleanRemoteError(message)} Trying again shortly.`);
   } else if (mode !== 'idle') {
-    line = 'Listening';
+    line = inputPaused ? 'Paused' : 'Listening';
   }
   status.dataset.state = kind;
   status.title = model && notesActive() ? `Notes by ${model}${state === 'error' ? `\n${cleanRemoteError(message)}` : ''}` : '';
@@ -3670,14 +3787,25 @@ async function freshLecture(action) {
 
 // Before a lecture is put away: stopping a recording, or leaving behind audio
 // that isn't saved (it isn't kept with the lecture), is asked about first.
+// From the home screen (the lecture recording there isn't on screen), it says
+// which lecture it means.
 function confirmLeave(action) {
   const live = mode !== 'idle';
   const audio = transcriber.recording.length > savedSamples;
   if (!live && !audio) return true;
-  const what = mode === 'file' ? `Stop transcribing ${fileName}` : 'Stop recording';
+  const away = currentView !== 'lecture';
+  const name = away ? ` “${lectureTitle()}”` : '';
+  const what =
+    mode === 'file'
+      ? `Stop transcribing ${fileName}`
+      : inputPaused
+        ? `Stop the paused recording${away ? ` of${name}` : ''}`
+        : `Stop recording${name}`;
   const question = live ? `${what} and ${action}?` : `${action.charAt(0).toUpperCase()}${action.slice(1)}?`;
   const detail = audio
-    ? 'The transcript and notes are saved, but the recording isn’t kept with the lecture. To keep it, press Cancel and save it with the audio button above the transcript.'
+    ? away
+      ? `The transcript and notes of${name} are saved, but its recording isn’t kept with the lecture. To keep it, press Cancel, open that lecture and save the recording with the audio button above the transcript.`
+      : 'The transcript and notes are saved, but the recording isn’t kept with the lecture. To keep it, press Cancel and save it with the audio button above the transcript.'
     : 'Everything so far is saved.';
   return window.confirm(`${question}\n\n${detail}`);
 }
@@ -3700,6 +3828,9 @@ function showView(next, { card = null, place } = {}) {
     currentView = next;
     if (next === 'home' && place !== undefined) setPlace(place);
     document.body.dataset.view = next;
+    // Under the home screen it's still laid out (home.css), but out of reach.
+    $('workspace').inert = next !== 'lecture';
+    if (next === 'lecture') hideLiveTip();
     if (next === 'home') {
       renderHome();
       if (card && animate) nameForTransition(card);
@@ -3715,9 +3846,10 @@ function showView(next, { card = null, place } = {}) {
   }
   if (next === 'lecture' && card) nameForTransition(card);
   document.documentElement.classList.toggle('to-home', up);
+  document.documentElement.classList.add('moving');
   const transition = document.startViewTransition(update);
   transition.finished.finally(() => {
-    document.documentElement.classList.remove('to-home');
+    document.documentElement.classList.remove('to-home', 'moving');
     for (const el of document.querySelectorAll('.card-title')) el.style.viewTransitionName = '';
   });
   return transition.updateCallbackDone.catch(() => {});
@@ -3798,11 +3930,9 @@ function backPlace() {
   return lecture.from === NO_CLASS && classList().length ? NO_CLASS : null;
 }
 
-const confirmStop = () =>
-  window.confirm(`${mode === 'file' ? `Stop transcribing ${fileName}` : 'Stop recording'}?\n\nEverything so far is saved.`);
-
 // The back button: up one level. From a lecture to its class (or to the list
-// if it's in none), and from a class to the list.
+// if it's in none), and from a class to the list. A recording goes on: the
+// pill at the bottom of the home screen shows it and gets back to it.
 async function goHome() {
   if (currentView === 'home') {
     const from = homePlace;
@@ -3811,10 +3941,6 @@ async function goHome() {
     const tile = tileEls.get(from)?.querySelector('.tile-open');
     (tile?.isConnected ? tile : $('home-title')).focus({ preventScroll: true });
     return;
-  }
-  if (mode !== 'idle') {
-    if (!confirmStop()) return;
-    stopInput();
   }
   // A note still open for editing keeps what was typed.
   commitEdits();
@@ -3828,6 +3954,171 @@ async function goHome() {
   if (back.isConnected) back.focus({ preventScroll: true });
 }
 
+// --- The pill: a lecture recording while the home screen shows --------------------
+//
+// It shows how long it's been recording (or how far a file has got), and on
+// hover or focus opens Pause or Resume, Stop and Open. Its card on the home
+// screen says Recording, Paused or Transcribing. Only one lecture is on the
+// lecture screen at a time, so starting or opening another one still asks to
+// stop this one first (confirmLeave() names it).
+
+// What the pill and the recording lecture's card say. Runs with refreshControls().
+function renderLive() {
+  const pill = $('live');
+  const live = mode !== 'idle';
+  if (!live) {
+    pill.classList.remove('dismissed');
+    hideLiveTip();
+  }
+  const state = inputPaused ? 'Paused' : mode === 'file' ? `Transcribing ${fileName}` : 'Recording';
+  const label = `${state}: “${lectureTitle()}”. Click to open it.`;
+  const status = $('live-status');
+  if (status.title !== label) {
+    status.title = label;
+    status.setAttribute('aria-label', label);
+  }
+  const toggle = $('live-toggle');
+  const word = inputPaused ? 'Resume' : 'Pause';
+  toggle.dataset.tip = word;
+  toggle.setAttribute('aria-label', word);
+  // Not disabled while the microphone reopens (a focused button would lose focus).
+  toggle.setAttribute('aria-disabled', String(startingInput));
+  $('resume-btn').setAttribute('aria-disabled', String(startingInput));
+  if (tipFor === toggle) showLiveTip(toggle);
+  renderLiveCards();
+}
+
+// The recording lecture's card, and one that just stopped, on the home screen.
+function renderLiveCards() {
+  if (currentView !== 'home') return; // renderHome() fills every card on the way back
+  for (const [id, card] of cardEls) {
+    if (!card.isConnected) continue;
+    const kind = card.querySelector('.card-badge').dataset.kind;
+    if (id !== lecture.id && !['live', 'paused', 'file'].includes(kind)) continue;
+    const meta = library.lectures.find((l) => l.id === id);
+    if (meta) fillCard(card, meta);
+  }
+}
+
+// Back to the lecture screen with the lecture in the workspace: the one that's
+// recording, or the one a toast on the home screen is about.
+async function showLive() {
+  if (currentView === 'lecture') return;
+  commitEdits();
+  closeMenus({ focus: false });
+  hideLiveTip();
+  const card = lecture.id && cardEls.get(lecture.id)?.isConnected ? lecture.id : null;
+  await showView('lecture', { card });
+  board.scroller.focus({ preventScroll: true });
+  announce(`Opened ${lectureTitle()}`);
+}
+
+// Where focus goes from a toast on the home screen when it closes.
+const startButton = () => (homePlace && homePlace !== NO_CLASS ? $('class-record') : $('new-btn'));
+
+// Stop, from the pill. Nothing is lost, and the toast's Resume carries on
+// recording the same lecture. A file can't carry on, so that asks first.
+function stopFromPill(event) {
+  if (mode === 'idle') return;
+  if (mode === 'file') {
+    const name = fileName;
+    if (!window.confirm(`Stop transcribing ${name}?\n\nThe rest of the file won’t be transcribed. What’s transcribed so far stays in the lecture.`)) return;
+    if (mode !== 'file' || fileName !== name) return;
+    stopInput();
+    startButton().focus({ preventScroll: true });
+    toast(`Stopped transcribing ${name}`, { returnFocus: startButton() });
+    return;
+  }
+  const shown = lecture;
+  const keyboard = event?.detail === 0;
+  stopInput();
+  // The button that had focus is gone with the pill.
+  if (!keyboard) startButton().focus({ preventScroll: true });
+  toast('Recording stopped', {
+    action: 'Resume',
+    duration: 8000,
+    focus: keyboard,
+    returnFocus: startButton(),
+    onAction: () => {
+      if (lecture !== shown || mode !== 'idle') return true;
+      if (!engineReady()) {
+        toast('The speech engine isn’t ready, so it can’t record right now.', { duration: 6000 });
+        return true;
+      }
+      // Focus goes to the pill that comes back (the start buttons are off while the microphone opens).
+      startMic().then(() => {
+        const lost = document.activeElement === document.body || toastEl.contains(document.activeElement);
+        if (currentView === 'home' && mode !== 'idle' && lost) $('live-status').focus({ preventScroll: true });
+      });
+      return true;
+    },
+  });
+}
+
+// The word over a pill button, the moment it's hovered or focused. The button
+// columns clip while they open, so the word lives on the pill and goes here.
+function showLiveTip(button) {
+  const tip = $('live-tip');
+  if (!tip.offsetParent) return hideLiveTip(); // the pill isn't showing
+  tipFor = button;
+  if (tip.textContent !== button.dataset.tip) tip.textContent = button.dataset.tip;
+  // Centered over the button, measured from the buttons' own start, which stays
+  // put while they open.
+  const from = tip.offsetParent.getBoundingClientRect();
+  const box = button.getBoundingClientRect();
+  tip.style.left = `${Math.round(box.left - from.left + (box.width - tip.offsetWidth) / 2)}px`;
+  tip.classList.add('shown');
+}
+
+function hideLiveTip() {
+  tipFor = null;
+  $('live-tip').classList.remove('shown');
+}
+
+{
+  const pill = $('live');
+  pill.addEventListener('pointerover', (event) => {
+    const button = event.target.closest('.live-btn');
+    if (button) showLiveTip(button);
+    else if (!tipFor?.matches(':focus-visible')) hideLiveTip();
+  });
+  pill.addEventListener('pointerleave', () => {
+    if (!tipFor?.matches(':focus-visible')) hideLiveTip();
+    // A clicked button keeps focus, but its column folds away now: focus goes
+    // to the status, which stays (and, focused from here, doesn't open it).
+    const focused = document.activeElement;
+    // (While the microphone reopens it's about to fold too.)
+    const stays = focused === $('live-toggle') && inputPaused && !startingInput;
+    if (focused?.matches('.live-btn') && !focused.matches(':focus-visible') && !stays) $('live-status').focus({ preventScroll: true });
+  });
+  pill.addEventListener('pointerenter', () => pill.classList.remove('dismissed'));
+  pill.addEventListener('focusin', (event) => {
+    const button = event.target.closest('.live-btn');
+    if (button?.matches(':focus-visible')) showLiveTip(button);
+    else hideLiveTip();
+  });
+  pill.addEventListener('focusout', (event) => {
+    if (pill.contains(event.relatedTarget)) return;
+    hideLiveTip();
+    pill.classList.remove('dismissed');
+  });
+  // Esc folds the buttons away until the pointer or focus comes back.
+  pill.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || pill.classList.contains('dismissed')) return;
+    event.preventDefault();
+    event.stopPropagation();
+    pill.classList.add('dismissed');
+    hideLiveTip();
+    $('live-status').focus({ preventScroll: true });
+  });
+}
+$('live-status').addEventListener('click', showLive);
+$('live-open').addEventListener('click', showLive);
+$('live-toggle').addEventListener('click', togglePause);
+$('live-stop').addEventListener('click', stopFromPill);
+$('pause-btn').addEventListener('click', pauseInput);
+$('resume-btn').addEventListener('click', resumeInput);
+
 // `quiet`: the same lecture reloading with another computer's changes, so the
 // view stays where it was and focus isn't moved.
 async function openLecture(id, { quiet = false } = {}) {
@@ -3838,10 +4129,12 @@ async function openLecture(id, { quiet = false } = {}) {
   const from = currentView === 'home' ? homePlace : lecture.from ?? null;
   if (id === lecture.id) {
     commitEdits();
-    if (!lecture.stale || lecture.dirty || lecture.pending) {
+    // (One that's recording is never swapped for the account's version.)
+    if (!lecture.stale || lecture.dirty || lecture.pending || isTranscribing()) {
       lecture.stale = false;
       lecture.from = from;
       await showView('lecture', { card: id });
+      if (!quiet) board.scroller.focus({ preventScroll: true });
       return;
     }
   }
@@ -3982,6 +4275,7 @@ function renderTitle() {
   renderSaveState();
   renderBack();
   renderClassButton();
+  renderLive();
 }
 
 // The back button names where it goes: the lecture's class, or Lectures.
@@ -4169,7 +4463,14 @@ function fillCard(card, meta) {
   if (metaLine.textContent !== when) metaLine.textContent = when;
   if (preview.textContent !== meta.preview) preview.textContent = meta.preview;
   const where = classOf(meta);
-  card.querySelector('.card-open').setAttribute('aria-label', `${meta.title}, ${where && homePlace !== where.id ? `${where.name}, ` : ''}${when}`);
+  // The lecture that's recording (or paused) right now.
+  const live = meta.id === lecture.id && mode !== 'idle' ? (inputPaused ? 'paused' : mode === 'file' ? 'file' : 'live') : '';
+  const liveWord = { live: 'Recording', paused: 'Paused', file: 'Transcribing' }[live] || '';
+  card.classList.toggle('live-card', live === 'live');
+  card.querySelector('.card-open').setAttribute(
+    'aria-label',
+    `${meta.title}, ${liveWord ? `${liveWord.toLowerCase()} now, ` : ''}${where && homePlace !== where.id ? `${where.name}, ` : ''}${when}`,
+  );
   card.querySelector('.card-size').textContent = LibraryCore.formatBytes(meta.size);
   fillCardClass(card, meta);
   const [rename, move, remove] = card.querySelectorAll('.card-actions button');
@@ -4185,10 +4486,17 @@ function fillCard(card, meta) {
   const badge = card.querySelector('.card-badge');
   const offline = ['offline', 'unavailable', 'error'].includes(library.sync.state);
   let parts = null;
+  badge.dataset.kind = '';
   if (openingId === meta.id) {
     const spinner = el('i', 'spinner');
     parts = [spinner, el('span', '', 'Opening…')];
     badge.dataset.kind = '';
+    badge.title = '';
+  } else if (live) {
+    const mark = el('span', { live: 'live-dot', paused: 'idle-dot', file: 'file-dot' }[live]);
+    mark.setAttribute('aria-hidden', 'true');
+    parts = [mark, el('span', '', liveWord)];
+    badge.dataset.kind = live;
     badge.title = '';
   } else if (meta.full) {
     parts = [svgIcon('i-cloud-off'), el('span', '', 'Not on your account')];
@@ -5240,25 +5548,47 @@ const waveBars = Array.from({ length: WAVE_BARS }, () => document.createElement(
 $('wave').append(...waveBars);
 const waveLevels = new Array(WAVE_BARS).fill(0);
 
+// The pill's level bars (on the home screen) show the same levels.
+const liveBars = Array.from({ length: WAVE_BARS }, () => document.createElement('span'));
+$('live-level').append(...liveBars);
+const RING = 2 * Math.PI * 6.5; // the pill's progress ring for a file
+
 function resetWave() {
   waveLevels.fill(0);
-  for (const bar of waveBars) bar.style.transform = '';
+  for (const bar of [...waveBars, ...liveBars]) bar.style.transform = '';
+}
+
+// The pill's time: recorded time, or for a file how far it's got of how long.
+function setLiveTime(time, of = '') {
+  for (const el of document.querySelectorAll('.live-time')) if (el.textContent !== time) el.textContent = time;
+  // Paused, a file shows only where it is.
+  const total = of && !inputPaused ? `/ ${of}` : '';
+  if ($('live-of').textContent !== total) $('live-of').textContent = total;
 }
 
 setInterval(() => {
   const shown = Math.min(1, Math.sqrt(level) * 2.2);
   level *= 0.6;
-  if (mode !== 'idle') {
+  if (mode !== 'idle' && !inputPaused) {
     waveLevels.push(shown);
     waveLevels.shift();
-    waveLevels.forEach((v, i) => (waveBars[i].style.transform = `scaleY(${(0.2 + v * 0.8).toFixed(3)})`));
+    waveLevels.forEach((v, i) => {
+      const scale = `scaleY(${(0.2 + v * 0.8).toFixed(3)})`;
+      waveBars[i].style.transform = scale;
+      liveBars[i].style.transform = scale;
+    });
   }
   if (mode === 'mic') {
-    $('timer').textContent = formatTime(transcript.offset + transcriber.elapsedSeconds);
+    const time = formatTime(transcript.offset + transcriber.elapsedSeconds);
+    $('timer').textContent = time;
+    setLiveTime(time);
   } else if (mode === 'file') {
     const position = Math.min(audio.filePosition, audio.fileDuration || 0);
-    $('progress-fill').style.transform = `scaleX(${audio.fileDuration ? (position / audio.fileDuration).toFixed(4) : 0})`;
+    const fraction = audio.fileDuration ? position / audio.fileDuration : 0;
+    $('progress-fill').style.transform = `scaleX(${fraction.toFixed(4)})`;
     $('file-time').textContent = `${formatTime(position)} / ${formatTime(audio.fileDuration)}`;
+    setLiveTime(formatTime(position), formatTime(audio.fileDuration));
+    for (const ring of document.querySelectorAll('.live-ring .done')) ring.style.strokeDashoffset = (RING * (1 - fraction)).toFixed(2);
   }
   if (showingStats()) {
     const lag = transcriber.lagSeconds();

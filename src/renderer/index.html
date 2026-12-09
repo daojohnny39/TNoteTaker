@@ -53,6 +53,7 @@
     <symbol id="i-notebook" viewBox="0 0 24 24"><path d="M2 6h4"/><path d="M2 10h4"/><path d="M2 14h4"/><path d="M2 18h4"/><rect width="16" height="20" x="4" y="2" rx="2"/><path d="M9.5 8h5"/><path d="M9.5 12H16"/><path d="M9.5 16H14"/></symbol>
     <symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></symbol>
     <symbol id="i-inbox" viewBox="0 0 24 24"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></symbol>
+    <symbol id="i-page" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M16 13H8"/><path d="M16 17H8"/><path d="M10 9H8"/></symbol>
     <symbol id="i-grip" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="9" cy="18" r="1.5"/><circle cx="15" cy="6" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="15" cy="18" r="1.5"/></symbol>
   </svg>
 
@@ -248,7 +249,7 @@
     </section>
 
     <!-- The transcript on the left, the notes it turns into on the right. -->
-    <div class="workspace" id="workspace">
+    <div class="workspace" id="workspace" inert>
       <section class="pane transcript-pane" id="transcript-pane" aria-labelledby="transcript-heading">
         <header class="pane-head">
           <h2 class="pane-title" id="transcript-heading">Transcript</h2>
@@ -348,14 +349,26 @@
 
         <div class="dock-live" id="dock-live" hidden>
           <span class="live-dot" aria-hidden="true"></span>
+          <span class="idle-dot" aria-hidden="true"></span>
+          <span class="paused-word">Paused</span>
           <span class="timer" id="timer" title="Recorded time in this transcript">00:00</span>
         </div>
 
         <div class="dock-file" id="dock-file" hidden>
           <span class="file-name" id="file-name"></span>
           <div class="progress" aria-hidden="true"><div class="progress-fill" id="progress-fill"></div></div>
+          <span class="paused-word">Paused</span>
           <span class="file-time" id="file-time"></span>
         </div>
+
+        <!-- While transcribing: Pause. While paused: Resume (a record button for
+             the microphone; ▶ for a file). -->
+        <button id="pause-btn" class="icon-btn pause-btn has-tip" aria-label="Pause" hidden>
+          <svg class="i" aria-hidden="true"><use href="#i-pause"/></svg><span class="tip" aria-hidden="true">Pause</span>
+        </button>
+        <button id="resume-btn" class="resume-btn" hidden>
+          <span class="resume-mark" aria-hidden="true"></span><svg class="i i-play" aria-hidden="true"><use href="#i-play"/></svg><span>Resume</span>
+        </button>
 
         <!-- Playback of the recording, while not transcribing. -->
         <div class="dock-play" id="dock-play" hidden>
@@ -376,6 +389,47 @@
           <svg class="i" aria-hidden="true"><use href="#i-upload"/></svg>
         </button>
         <input type="file" id="file-input" accept="audio/*,video/*,.txt,text/plain" hidden>
+      </section>
+
+      <!-- On the home screen while a lecture records (or is paused): where it's
+           at. Hovering it (or focus in it) opens its buttons to the right: Pause
+           or Resume, Stop, and Open. While paused, Resume stays out. The status
+           part never moves, and clicking it opens the lecture too. -->
+      <section class="live" id="live" aria-label="Recording">
+        <button class="live-status" id="live-status" type="button">
+          <!-- Both states share one spot, so it's as wide as the wider one. -->
+          <span class="live-state live-now">
+            <span class="live-dot" aria-hidden="true"></span>
+            <svg class="live-ring" viewBox="0 0 16 16" aria-hidden="true"><circle class="track" cx="8" cy="8" r="6.5"/><circle class="done" cx="8" cy="8" r="6.5"/></svg>
+            <span class="live-level" id="live-level" aria-hidden="true"></span>
+            <span class="live-time">00:00</span><span class="live-of" id="live-of"></span>
+          </span>
+          <span class="live-state live-paused">
+            <span class="idle-dot" aria-hidden="true"></span>
+            <svg class="live-ring" viewBox="0 0 16 16" aria-hidden="true"><circle class="track" cx="8" cy="8" r="6.5"/><circle class="done" cx="8" cy="8" r="6.5"/></svg>
+            <span class="paused-word">Paused</span>
+            <span class="live-time">00:00</span>
+          </span>
+        </button>
+        <div class="live-more">
+          <div class="live-col live-toggle-col"><div class="live-col-in">
+            <span class="live-divider" aria-hidden="true"></span>
+            <button class="icon-btn live-btn" id="live-toggle" type="button" aria-label="Pause" data-tip="Pause">
+              <svg class="i i-pause" aria-hidden="true"><use href="#i-pause"/></svg>
+              <span class="resume-mark" aria-hidden="true"></span>
+              <svg class="i i-play" aria-hidden="true"><use href="#i-play"/></svg>
+            </button>
+          </div></div>
+          <div class="live-col live-rest-col"><div class="live-col-in">
+            <button class="icon-btn live-btn" id="live-stop" type="button" aria-label="Stop" data-tip="Stop">
+              <span class="stop-mark" aria-hidden="true"></span>
+            </button>
+            <button class="icon-btn live-btn" id="live-open" type="button" aria-label="Open the lecture" data-tip="Open">
+              <svg class="i" aria-hidden="true"><use href="#i-page"/></svg>
+            </button>
+          </div></div>
+          <span class="live-tip" id="live-tip" aria-hidden="true"></span>
+        </div>
       </section>
 
       <footer class="stats" id="stats" hidden>

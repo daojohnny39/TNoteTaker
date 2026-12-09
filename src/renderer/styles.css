@@ -645,8 +645,8 @@ body:not([data-mode="idle"]) .para-time:hover { background: none; color: var(--m
   transition: background-color 200ms, box-shadow 200ms;
 }
 
-/* A caret at the end of the newest text while transcribing. */
-body:not([data-mode="idle"]) .partial::after {
+/* A caret at the end of the newest text while transcribing (not while paused). */
+body:not([data-mode="idle"]):not(.paused) .partial::after {
   content: "";
   display: inline-block;
   width: 2px;
@@ -869,8 +869,213 @@ body:not([data-mode="idle"]) .record-icon { border-radius: 2px; background: var(
 
 .dock-divider { display: none; width: 1px; height: 20px; margin: 0 4px; background: var(--line); }
 /* Only when there's more than Record before it. */
-:is(.dock-live, .dock-file, .dock-play, .dock-status):not([hidden]) ~ .dock-divider { display: block; }
+:is(.dock-live, .dock-file, .dock-play, .dock-status, .pause-btn, .resume-btn):not([hidden]) ~ .dock-divider { display: block; }
 .dock .icon-btn { width: 40px; height: 40px; border-radius: 999px; }
+
+/* ---------------------------------------------------------------------------
+   Pause and Resume. Paused, the red dot gives way to a still, hollow grey one
+   and the word Paused; Resume is a record button (a ring around a red dot), so
+   it doesn't look like the "recording now" dot. A file resumes with ▶. */
+
+.idle-dot {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  flex: none;
+  border: 2px solid var(--muted);
+  border-radius: 50%;
+}
+.paused-word { color: var(--muted); font-size: 13px; font-weight: 500; white-space: nowrap; }
+.dock .idle-dot,
+.dock .paused-word,
+body.paused .dock .live-dot { display: none; }
+body.paused .dock :is(.idle-dot, .paused-word) { display: inline-block; animation: fade-in 180ms var(--ease-out); }
+body.paused :is(.timer, .file-time) { color: var(--muted); }
+body.paused .progress-fill { background: var(--muted); }
+body.paused .listening .wave { display: none; }
+
+.resume-mark {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  flex: none;
+  border: 1.5px solid currentColor;
+  border-radius: 50%;
+}
+.resume-mark::after { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--rec); }
+/* A file plays on; the microphone records on. */
+body[data-mode="file"] .resume-btn .resume-mark,
+body:not([data-mode="file"]) .resume-btn .i-play { display: none; }
+
+.pause-btn .i,
+.live-btn :is(.i-pause, .i-play) { fill: currentColor; stroke-width: 1.5; width: 16px; height: 16px; }
+.resume-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 16px 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  animation: fade-in 180ms var(--ease-out);
+  transition: background-color 150ms, transform 120ms var(--ease-out), opacity 150ms;
+}
+.resume-btn .resume-mark { width: 16px; height: 16px; }
+.resume-btn .resume-mark::after { width: 7px; height: 7px; }
+.resume-btn .i { width: 14px; height: 14px; fill: currentColor; stroke-width: 1.5; }
+.resume-btn:hover:not(:disabled) { background: var(--sunken); }
+.resume-btn:active:not(:disabled) { transform: scale(0.95); }
+.resume-btn:disabled { opacity: 0.5; cursor: default; }
+
+/* A word over a button the moment it's hovered or focused (the dock's Pause). */
+.has-tip .tip {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 50%;
+  translate: -50% 4px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms, translate 120ms var(--ease-out);
+}
+.has-tip:is(:hover, :focus-visible) .tip { opacity: 1; translate: -50% 0; }
+:is(.tip, .live-tip) {
+  padding: 4px 9px;
+  border-radius: 7px;
+  background: var(--ink);
+  color: var(--on-ink);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+/* ---------------------------------------------------------------------------
+   The pill on the home screen while a lecture records (home.css says when it
+   shows). Three columns: an empty one on the left that's always as wide as the
+   buttons on the right, so the status in the middle never moves as they open. */
+
+.live {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr auto 1fr;
+  align-items: center;
+  height: 48px;
+}
+.bottom > .live { pointer-events: none; }
+/* The pill's look, behind the status and the buttons only. */
+.live::before {
+  content: "";
+  grid-row: 1;
+  grid-column: 2 / 4;
+  align-self: stretch;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  pointer-events: auto;
+}
+.live > * { grid-row: 1; z-index: 1; pointer-events: auto; }
+.live-status { grid-column: 2; }
+.live-more { position: relative; grid-column: 3; display: flex; align-items: center; }
+
+.live-status {
+  display: grid;
+  height: 40px;
+  margin: 0 4px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 999px;
+  background: none;
+  color: var(--text);
+  cursor: pointer;
+  transition: background-color 150ms, transform 120ms var(--ease-out);
+}
+.live-status:hover { background: var(--sunken); }
+.live-status:active { transform: scale(0.97); }
+/* Live and paused stack in one cell: the hidden one still holds its width. */
+.live-state {
+  grid-area: 1 / 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  transition: opacity 180ms var(--ease-out), visibility 0s;
+}
+.live-paused,
+body.paused .live-now { opacity: 0; visibility: hidden; transition: opacity 140ms, visibility 0s 140ms; }
+body.paused .live-paused { opacity: 1; visibility: visible; transition: opacity 180ms var(--ease-out), visibility 0s; }
+.live-status .live-dot { width: 10px; height: 10px; }
+.live-time { font-size: 14px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.live-paused .live-time { color: var(--muted); }
+.live-of { margin-left: -4px; color: var(--muted); font-size: 12.5px; font-variant-numeric: tabular-nums; }
+.live-of:empty { display: none; }
+/* The input level: a few bars, newest on the right (app.js moves them). */
+.live-level { display: inline-flex; align-items: center; gap: 2px; height: 14px; }
+.live-level span { width: 2px; height: 100%; border-radius: 2px; background: var(--muted); transform: scaleY(0.2); transition: transform 150ms linear; }
+/* A file shows how far it's got, as a ring, instead of a dot and the level. */
+.live-ring { display: none; width: 16px; height: 16px; flex: none; rotate: -90deg; }
+.live-ring circle { fill: none; stroke-width: 2.5; }
+.live-ring .track { stroke: var(--line-strong); }
+.live-ring .done { stroke: var(--text); stroke-linecap: round; stroke-dasharray: 40.84; stroke-dashoffset: 40.84; transition: stroke-dashoffset 150ms linear; }
+.live-paused .live-ring .done { stroke: var(--muted); }
+body[data-mode="file"] .live .live-ring { display: block; }
+body[data-mode="file"] .live :is(.live-dot, .idle-dot, .live-level) { display: none; }
+
+/* The buttons: two columns that open from nothing (grid 0fr → 1fr). Resume's
+   column also stays open while paused. Closing waits a moment, so a cursor
+   that slips off the edge doesn't make them flicker. */
+.live-col {
+  display: grid;
+  grid-template-columns: 0fr;
+  visibility: hidden;
+  transition: grid-template-columns 220ms var(--ease-out-expo) 250ms, visibility 0s 470ms;
+}
+/* Spacing is margins, not padding, so a closed column is really 0 wide. Only
+   sideways is clipped, so focus rings show above and below. */
+.live-col-in {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  overflow-x: clip;
+}
+.live-col-in > * { opacity: 0; transition: opacity 120ms 250ms; }
+.live:is(:hover, :has(:focus-visible)):not(.dismissed) .live-col,
+body.paused .live-toggle-col {
+  grid-template-columns: 1fr;
+  visibility: visible;
+  transition: grid-template-columns 220ms var(--ease-out-expo), visibility 0s;
+}
+.live:is(:hover, :has(:focus-visible)):not(.dismissed) .live-col-in > *,
+body.paused .live-toggle-col .live-col-in > * { opacity: 1; transition: opacity 140ms 40ms; }
+.live-divider { width: 1px; height: 20px; margin-right: 4px; flex: none; background: var(--line); }
+.live-btn { width: 40px; height: 40px; margin-right: 4px; border-radius: 999px; flex: none; color: var(--text); }
+.live-btn :is(.i-pause, .resume-mark, .i-play) { display: none; }
+body:not(.paused) .live-btn .i-pause,
+body.paused[data-mode="file"] .live-btn .i-play { display: block; }
+body.paused[data-mode="mic"] .live-btn .resume-mark { display: inline-grid; }
+.live-btn .resume-mark { width: 18px; height: 18px; }
+.live-btn .i { width: 17px; height: 17px; }
+.stop-mark { width: 12px; height: 12px; border-radius: 2.5px; background: currentColor; }
+/* The word over the hovered or focused button; app.js puts it there. It sits
+   outside the columns, which clip while they open, on the part that never
+   moves (the pill's own left edge does, as its empty column grows). */
+.live-tip {
+  position: absolute;
+  bottom: calc(100% + 10px);
+  left: 0;
+  z-index: 2;
+  opacity: 0;
+  translate: 0 4px;
+  pointer-events: none;
+  transition: opacity 120ms, translate 120ms var(--ease-out);
+}
+.live-tip.shown { opacity: 1; translate: none; }
 
 /* Performance stats, just under the controls, on their own pill so the text
    scrolling under them doesn't show through. */
