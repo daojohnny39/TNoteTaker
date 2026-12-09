@@ -19,6 +19,7 @@ async function runChecks() {
     onChange() {},
     onShowSource() {},
     onHoverSource() {},
+    getDay: () => '2026-10-01', // the lecture day announcements' days are checked against
     requestEdit: () => Promise.reject(new Error('not in this test')),
     toast() {},
     announce() {},
@@ -443,12 +444,305 @@ async function runChecks() {
   check(board.notes.length === before404 + 1 && board.notes.at(-1).data.title === 'Nowhere', 'a redraw of a note that isn’t there is a note of its own');
   check(!overlapping(), 'no notes overlap after the redraws');
 
+  // --- Announcements (an exam, quiz or project) --------------------------------
+  await block('section', '', { title: 'Housekeeping' });
+  settle();
+  const heard = (lines) => ({ start: lines[0].start, end: lines.at(-1).start + 5, text: lines.map((l) => l.text).join(' '), parts: [], lines });
+  const announce = (markup, lines, extra = {}) => board.addBlock({ kind: 'note', markup, ...extra }, heard(lines)).then(() => board.notes.at(-1));
+  const atQuiz = [
+    { start: 1830, text: 'So that is reference counting.' },
+    { start: 1848, text: 'Short quiz on Friday on garbage collection, mark and sweep and reference counting.' },
+    { start: 1865, text: 'And the final is Wednesday the 16th at 10:30, in this room. You can bring one page of notes, both sides.' },
+  ];
+  const quizMarkup = (attrs, text = 'Mark and sweep, reference counting.') =>
+    `<note type="announcement" kind="quiz" ${attrs} title="Quiz: garbage collection"><p>${text}</p></note>`;
+  const quiz = await announce(quizMarkup('date="2026-12-11" at="30:48"').replace('<p>', '<said at="1">Made up by the AI</said><p>'), atQuiz);
+  settle();
+  const leafText = (n) => [...n.el.querySelectorAll('.ann-leaf > span')].map((x) => x.textContent).join(' ');
+  const label = (n) => n.el.querySelector('.note-kind').textContent;
+  check(quiz.data.type === 'announcement' && label(quiz) === 'Quiz' && leafText(quiz) === 'Dec 11 Fri', `an announcement: ${label(quiz)}, leaf "${leafText(quiz)}"`);
+  check(
+    quiz.data.announce.said.length === 1 && quiz.data.announce.said[0].at === 1848 && quiz.data.announce.said[0].text.startsWith('Short quiz on Friday'),
+    `the quote is the transcript's, at the time the model gave, not one the model wrote: ${JSON.stringify(quiz.data.announce.said)}`,
+  );
+  check(!('at' in quiz.data.announce), 'the pointer to the quote is used once');
+  const quizTime = quiz.el.querySelector('button.ann-time');
+  check(quizTime?.dataset.at === '1848' && quizTime.textContent === '30:48' && quizTime.getAttribute('aria-label') === 'Play the recording from 30:48', 'the quote comes with its time, a button');
+  const boxSvg = quiz.el.querySelector('.ann-box');
+  check(boxSvg?.querySelector('path').getAttribute('d') && Number(boxSvg.getAttribute('width')) === quiz.el.offsetWidth && Number(boxSvg.getAttribute('height')) === quiz.el.offsetHeight, 'the box goes around the whole note');
+  check(!overlapping(), 'an announcement takes its own place on the page');
+  // Its time plays the recording from there, without selecting or dragging the note.
+  const played = [];
+  board.onPlayAt = (seconds) => played.push(seconds);
+  board.select(null);
+  quizTime.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, clientX: 5, clientY: 5 }));
+  window.dispatchEvent(new PointerEvent('pointerup', { bubbles: true }));
+  quizTime.click();
+  check(played.join() === '1848' && board.selected === null, `a quote's time plays the recording: ${played}, selected ${board.selected?.id}`);
+  // Enter on it is the button's own, not "edit this note".
+  board.select(quiz);
+  quizTime.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  check(board.editing === null, 'Enter on a quote’s time doesn’t open the note for editing');
+  check(quizTime.tabIndex === 0, 'the selected note’s quote times are in the tab order');
+  // What the model is shown of it, the way the prompt's example shows one.
+  const gistOf = (n) => board.outline().flatMap((sec) => sec.notes).find((x) => x.id === n.id).gist;
+  check(gistOf(quiz) === 'quiz, 2026-12-11: Mark and sweep, reference counting.', `gist: ${gistOf(quiz)}`);
+  const midterm = await announce('<note type="announcement" kind="exam" date="2026-10-15" title="Midterm"><ul><li>Here, at the usual class time</li><li>Chapters 3 to 6</li><li>Calculator allowed</li></ul></note>', atQuiz);
+  settle();
+  check(gistOf(midterm) === 'exam, 2026-10-15: • Here, at the usual class time • Chapters 3 to 6 • Calculator allowed', `what the model is shown of a list: ${gistOf(midterm)}`);
+  check(quizTime.isConnected && quiz.el.querySelector('button.ann-time').tabIndex === 0 && midterm.el.querySelector('button.ann-time').tabIndex === -1, 'other notes’ quote times wait for their note');
+
+  // The day changes: the same note is drawn again with the new day, the old one as "was", and both quotes.
+  const atMove = [{ start: 1900, text: "Actually, let's move that quiz to Monday." }];
+  board.select(null);
+  const countBefore = board.notes.length;
+  const quizSpot = { x: quiz.x, y: quiz.y };
+  await announce(quizMarkup('date="2026-12-14" at="31:40"'), atMove, { update: quiz.id });
+  settle();
+  const wasText = () => quiz.el.querySelector('.ann-was')?.textContent.replace(/\s+/g, ' ').trim();
+  check(board.notes.length === countBefore && quiz.x === quizSpot.x && quiz.y === quizSpot.y, 'an update replaces the announcement where it is');
+  check(quiz.data.announce.date === '2026-12-14' && quiz.data.announce.was === '2026-12-11' && label(quiz) === 'Quiz · moved' && wasText() === 'was Fri, Dec 11' && leafText(quiz) === 'Dec 14 Mon', `moved: ${label(quiz)}, ${wasText()}, ${leafText(quiz)}`);
+  check(quiz.data.announce.said.map((x) => x.at).join() === '1848,1900' && quiz.el.querySelectorAll('button.ann-time').length === 2, `both quotes: ${JSON.stringify(quiz.data.announce.said)}`);
+  check(quiz.el.querySelector('.ann-strike path')?.getAttribute('d'), 'the old day is struck through');
+  check(board.undoStack.at(-1)?.label === 'Updated by AI', 'the update is a step to undo');
+  board.undo();
+  check(quiz.data.announce.date === '2026-12-11' && label(quiz) === 'Quiz' && !quiz.el.querySelector('.ann-was'), 'Undo brings back the day before');
+  board.redo();
+  check(quiz.data.announce.date === '2026-12-14' && label(quiz) === 'Quiz · moved', 'Redo moves it again');
+  // An update without a day keeps the day; the same words aren't quoted twice.
+  await announce(quizMarkup('at="31:40"', 'Mark and sweep, reference counting. Open book.'), atMove, { update: quiz.id });
+  settle();
+  check(quiz.data.announce.date === '2026-12-14' && quiz.data.announce.was === '2026-12-11' && quiz.data.announce.said.length === 2 && /Open book/.test(quiz.data.html), `an update with no day keeps it: ${JSON.stringify(quiz.data.announce)}`);
+  // Moved back: no "was" that equals the day.
+  await announce(quizMarkup('date="2026-12-11"'), atMove, { update: quiz.id });
+  settle();
+  check(quiz.data.announce.was === '2026-12-14' && quiz.data.announce.date === '2026-12-11', `moved back: was ${quiz.data.announce.was}`);
+
+  // No day given yet.
+  const review = await announce('<note type="announcement" kind="exam" title="Review session for the final"><p>At least one before the final.</p></note>', atQuiz);
+  settle();
+  check(label(review) === 'Exam · no date yet' && leafText(review) === '? no date' && review.el.querySelector('.ann-leaf.unknown'), `no day: ${label(review)} / ${leafText(review)}`);
+  check(review.data.announce.said[0]?.text.includes('final'), `with no time given, the quote is the sentence about it: ${JSON.stringify(review.data.announce.said)}`);
+  // A project with a day is due then; a kind the model didn't give comes from the title.
+  const project = await announce('<note type="announcement" kind="homework" date="2026-12-13" title="Project 4: the interpreter"><p>Due at 11:59 pm on Canvas.</p></note>', atQuiz);
+  settle();
+  check(project.data.announce.kind === 'project' && label(project) === 'Project · due', `a project: ${project.data.announce.kind}, ${label(project)}`);
+
+  // Edited by the student: an update is a note of its own, saying what changed.
+  board.startEdit(review);
+  check(review.editEls?.body.classList.contains('note-text') && !review.editEls.body.closest('.ann-said'), 'editing an announcement edits its text, not its quotes');
+  review.editEls.body.innerHTML = '<p>My own words.</p>';
+  board.finishEdit();
+  board.select(null);
+  check(review.data.html === '<p>My own words.</p>' && review.data.announce.kind === 'exam' && review.data.announce.said.length === 1 && review.el.querySelector('.ann-leaf'), 'an edited announcement keeps its kind, day and quotes');
+  const countEdited = board.notes.length;
+  await announce('<note type="announcement" kind="exam" date="2026-12-09" title="Review session for the final"><p>Wednesday, here.</p></note>', atQuiz, { update: review.id });
+  settle();
+  const newer = board.notes.at(-1);
+  check(board.notes.length === countEdited + 1 && review.data.html === '<p>My own words.</p>' && newer.data.announce.date === '2026-12-09' && newer.data.announce.said.length >= 1, 'an update of an announcement the student changed is a note of its own');
+  // An update of something that isn't an announcement, or isn't there: a note of its own.
+  const countOther = board.notes.length;
+  await announce(quizMarkup('date="2026-12-14"'), atMove, { update: tip.id });
+  await announce(quizMarkup('date="2026-12-14"'), atMove, { update: 'n9999' });
+  settle();
+  check(board.notes.length === countOther + 2 && tip.data.type === 'tip', 'an update of a note that isn’t an announcement is a note of its own');
+  check(!overlapping(), 'no notes overlap after the announcements');
+
+  check(quiz.el.getAttribute('aria-label') === 'Quiz · moved: Quiz: garbage collection', `its name says what it is: ${quiz.el.getAttribute('aria-label')}`);
+  // "was" is the app's: one the AI writes is ignored, on a new note and on an update.
+  const faked = await announce('<note type="announcement" kind="quiz" date="2026-12-11" was="2026-12-01" title="Lab quiz"><p>Pipettes.</p></note>', atQuiz);
+  settle();
+  check(faked.data.announce.was === '' && label(faked) === 'Quiz', `a "was" the AI wrote is ignored: ${label(faked)}`);
+  const undated = await announce('<note type="announcement" kind="project" title="Essay"><p>Soon.</p></note>', atQuiz);
+  settle();
+  await announce('<note type="announcement" kind="project" date="2026-12-18" was="2026-12-02" title="Essay"><p>Friday the 18th.</p></note>', atQuiz, { update: undated.id });
+  settle();
+  check(undated.data.announce.date === '2026-12-18' && undated.data.announce.was === '', `a first day isn't a move: was "${undated.data.announce.was}"`);
+  // An update with no title or no text keeps the old ones.
+  await announce('<note type="announcement" kind="project" date="2026-12-19"></note>', atQuiz, { update: undated.id });
+  settle();
+  check(undated.data.title === 'Essay' && /Friday the 18th/.test(undated.data.html) && undated.data.announce.date === '2026-12-19', `an update without a title or text keeps them: "${undated.data.title}"`);
+  // The same again (the instructor repeats it): no step to undo, no redraw; just the new quote.
+  const undoSteps = board.undoStack.length;
+  await announce('<note type="announcement" kind="project" date="2026-12-19" title="Essay"><p>Friday the 18th.</p></note>', [{ start: 2000, text: 'Remember the essay, due Saturday the 19th.' }], { update: undated.id });
+  settle();
+  check(board.undoStack.length === undoSteps && undated.data.announce.said.some((q) => q.at === 2000), `a repeat only adds its quote: ${board.undoStack.length - undoSteps} steps, ${JSON.stringify(undated.data.announce.said.map((q) => q.at))}`);
+  // A day that can't be right for this lecture (before it, or a wrong year) is no day.
+  const dated = (day) => ({ ...heard(atQuiz), day });
+  await board.addBlock({ kind: 'note', markup: '<note type="announcement" kind="exam" date="2025-12-16" title="Final exam"><p>Wednesday.</p></note>' }, dated('2026-12-07'));
+  settle();
+  const wrongYear = board.notes.at(-1);
+  check(wrongYear.data.announce.date === '' && label(wrongYear) === 'Exam · no date yet', `a wrong year becomes no day: ${wrongYear.data.announce.date}`);
+  await board.addBlock({ kind: 'note', markup: '<note type="announcement" kind="exam" date="2026-12-16" title="Final exam"><p>Wednesday.</p></note>', update: wrongYear.id }, dated('2026-12-07'));
+  settle();
+  check(wrongYear.data.announce.date === '2026-12-16' && wrongYear.data.announce.was === '', 'the right day then comes in as an update, not a move');
+  // A change of the student's that Redo would bring back: an update is a note of its own.
+  const quiz3 = await announce('<note type="announcement" kind="quiz" date="2026-12-11" title="Quiz 3"><p>Chapter 3.</p></note>', atQuiz);
+  settle();
+  board.startEdit(quiz3);
+  quiz3.editEls.body.innerHTML = '<p>Mine.</p>';
+  board.finishEdit();
+  board.select(null);
+  board.undo();
+  const countRedo = board.notes.length;
+  await announce('<note type="announcement" kind="quiz" date="2026-12-14" title="Quiz 3"><p>Chapter 3.</p></note>', atMove, { update: quiz3.id });
+  settle();
+  check(board.notes.length === countRedo + 1 && quiz3.data.announce.date === '2026-12-11' && board.notes.at(-1).data.announce.was === '2026-12-11', 'an update doesn’t go under a change Redo would bring back');
+  board.redo();
+  check(/Mine/.test(quiz3.data.html), 'Redo still brings back the student’s change');
+  // Saved and opened again, an announcement still as the AI wrote it can still be updated in place.
+  const reopened = new Notes.Board({
+    scroller: document.createElement('div'), page: document.createElement('div'), layer: document.body,
+    onChange() {}, onShowSource() {}, onHoverSource() {}, getDay: () => '2026-10-01', toast() {}, announce() {}, onFollowChange() {},
+  });
+  await reopened.load(JSON.parse(JSON.stringify(board.toData(new Map()))));
+  const again = reopened.notes.find((n) => n.id === wrongYear.id);
+  const edited = reopened.notes.find((n) => n.id === review.id);
+  const countReopened = reopened.notes.length;
+  await reopened.addBlock({ kind: 'note', markup: `<note type="announcement" kind="exam" date="2026-12-17" title="Final exam" update="${again.id}"><p>Thursday now.</p></note>`, update: again.id }, heard(atMove));
+  await reopened.addBlock({ kind: 'note', markup: `<note type="announcement" kind="exam" date="2026-12-10" title="Review session for the final" update="${edited.id}"><p>Thursday.</p></note>`, update: edited.id }, heard(atMove));
+  reopened.pen.finishAll();
+  check(reopened.notes.length === countReopened + 1 && again.data.announce.date === '2026-12-17' && again.data.announce.was === '2026-12-16', 'after reopening, an untouched announcement is updated in place');
+  check(edited.data.html === '<p>My own words.</p>', 'after reopening, one the student changed still isn’t');
+  reopened.clear();
+
+  // The lecture day the AI was given stays with the note through an update.
+  check(wrongYear.source.day === '2026-12-07', `an update keeps the lecture day: ${wrongYear.source.day}`);
+  // A repeat at four quotes still keeps the newest.
+  for (let i = 0; i < 4; i++) {
+    await announce('<note type="announcement" kind="project" date="2026-12-19" title="Essay"><p>Friday the 18th.</p></note>', [{ start: 2100 + i * 10, text: `About the essay, try number ${i}.` }], { update: undated.id });
+  }
+  settle();
+  check(undated.data.announce.said.length === 4 && undated.data.announce.said.at(-1).at === 2130, `a fifth quote replaces the oldest: ${JSON.stringify(undated.data.announce.said.map((q) => q.at))}`);
+  // With no lecture day (a file whose name gives none), a day the AI writes is a guess: dropped.
+  const keptDay = board.getDay;
+  board.getDay = () => '';
+  const guessed = await announce('<note type="announcement" kind="quiz" date="2026-12-11" title="Quiz 9"><p>Friday.</p></note>', atQuiz);
+  settle();
+  check(guessed.data.announce.date === '' && label(guessed) === 'Quiz · no date yet', `no lecture day, no day: ${guessed.data.announce.date}`);
+  board.getDay = keptDay;
+
+  // Rewritten by the AI: the quotes stay the app's, and the prompt leaves them out.
+  let editPrompt = '';
+  const rewritten = '<note type="announcement" kind="quiz" date="2026-12-11" title="Quiz: GC"><said at="2">Invented</said><p>Mark and sweep.</p></note>';
+  board.requestEdit = async ({ prompt, onText }) => {
+    editPrompt = prompt;
+    onText(rewritten);
+    return rewritten;
+  };
+  board.select(quiz);
+  const quotesBefore = JSON.stringify(quiz.data.announce.said);
+  await board.ask('Shorter');
+  settle();
+  check(!editPrompt.includes('<said') && editPrompt.includes('kind="quiz"'), 'the rewrite prompt has the announcement without its quotes');
+  check(editPrompt.includes('Lecture date: Thursday, 2026-10-01') && editPrompt.includes(NotesCore.ANNOUNCEMENT_FORMAT), 'and its format, with the lecture date');
+  check(quiz.data.title === 'Quiz: GC' && JSON.stringify(quiz.data.announce.said) === quotesBefore && quiz.data.announce.was === '2026-12-14', `a rewrite keeps the quotes and "was": ${JSON.stringify(quiz.data.announce)}`);
+  // Sent back as a tip: it stays an announcement, with its kind, day and quotes.
+  const asTip = '<note type="tip" title="Quiz: GC"><p>Mark and sweep only.</p></note>';
+  board.requestEdit = async ({ onText }) => {
+    onText(asTip);
+    return asTip;
+  };
+  board.select(quiz);
+  await board.ask('Shorter');
+  settle();
+  check(quiz.data.type === 'announcement' && quiz.data.announce.kind === 'quiz' && quiz.data.announce.date === '2026-12-11' && /Mark and sweep only/.test(quiz.data.html), `a rewrite sent back as a tip stays an announcement: ${quiz.data.type}`);
+  // A reply without a day keeps the day it had, and its "was".
+  const noDay = '<note type="announcement" kind="quiz" title="Quiz: GC"><p>Mark and sweep only.</p></note>';
+  board.requestEdit = async ({ onText }) => {
+    onText(noDay);
+    return noDay;
+  };
+  board.select(quiz);
+  await board.ask('Shorter');
+  settle();
+  check(quiz.data.announce.date === '2026-12-11' && quiz.data.announce.was === '2026-12-14', `a rewrite without a day keeps it: ${JSON.stringify(quiz.data.announce)}`);
+  // "Two bullets" is about its text: a reply that comes back as a plain summary stays an announcement.
+  const asBullets = '<note type="summary" title="Quiz: GC"><ul><li>Mark and sweep</li><li>Closed book</li></ul></note>';
+  board.requestEdit = async ({ onText }) => {
+    onText(asBullets);
+    return asBullets;
+  };
+  board.select(quiz);
+  await board.ask('Make it two bullets');
+  settle();
+  check(quiz.data.type === 'announcement' && quiz.data.announce.date === '2026-12-11' && quiz.el.querySelectorAll('.note-text li').length === 2, `"two bullets" keeps it an announcement: ${quiz.data.type}`);
+  // Typed, not a chip: "make it a tip" is respected.
+  board.requestEdit = async ({ onText }) => {
+    onText(asTip);
+    return asTip;
+  };
+  board.select(quiz);
+  await board.ask('Make it a tip');
+  settle();
+  check(quiz.data.type === 'tip', `a type typed by the student is respected: ${quiz.data.type}`);
+  board.undo();
+  check(quiz.data.type === 'announcement', 'Undo brings it back');
+  // With no lecture day, a day the student asks for is still kept.
+  const dayBefore = board.getDay;
+  board.getDay = () => '';
+  const withDay = '<note type="announcement" kind="quiz" date="2026-12-18" title="Quiz: GC"><p>Mark and sweep only.</p></note>';
+  board.requestEdit = async ({ onText }) => {
+    onText(withDay);
+    return withDay;
+  };
+  board.select(guessed);
+  await board.ask("It's on the 18th");
+  settle();
+  check(guessed.data.announce.date === '2026-12-18' && guessed.data.announce.was === '', `a day asked for by the student is kept: ${guessed.data.announce.date}`);
+  // ...but one the AI adds on its own then is a guess.
+  const guessedDay = '<note type="announcement" kind="quiz" date="2026-12-20" title="Quiz 9"><p>Friday.</p></note>';
+  const quiz10 = await announce('<note type="announcement" kind="quiz" title="Quiz 10"><p>Soon.</p></note>', atQuiz);
+  settle();
+  board.requestEdit = async ({ onText }) => {
+    onText(guessedDay);
+    return guessedDay;
+  };
+  board.select(quiz10);
+  await board.ask('Shorter');
+  settle();
+  check(quiz10.data.announce.date === '', `a day the AI guessed on a Rewrite is dropped: ${quiz10.data.announce.date}`);
+  // Asked to drop the day: the reply without one isn't given the old one back.
+  const noDayNow = '<note type="announcement" kind="quiz" title="Quiz 9"><p>Day not set yet.</p></note>';
+  board.requestEdit = async ({ onText }) => {
+    onText(noDayNow);
+    return noDayNow;
+  };
+  board.select(guessed);
+  await board.ask("The day isn't set yet, remove the date");
+  settle();
+  check(guessed.data.announce.date === '', `asked to remove the day, it goes: ${guessed.data.announce.date}`);
+  board.getDay = dayBefore;
+  // Turned into bullets on purpose: it becomes them. (Undo brings the announcement back.)
+  const asList = '<note type="summary" title="Quiz: GC"><ul><li>Mark and sweep</li></ul></note>';
+  board.requestEdit = async ({ onText }) => {
+    onText(asList);
+    return asList;
+  };
+  board.select(quiz);
+  await board.ask('Turn it into a summary note (type="summary"), keeping what it says.');
+  settle();
+  check(quiz.data.type === 'summary' && !quiz.data.announce, `"Turn into" changes its type: ${quiz.data.type}`);
+  board.undo();
+  check(quiz.data.type === 'announcement', 'Undo brings the announcement back');
+  board.requestEdit = () => Promise.reject(new Error('not in this test'));
+  board.select(null);
+
+  // Copied as text, and saved as a page (no recording there: the times are just text).
+  const text = board.plainText();
+  check(text.includes('! Quiz: GC (Quiz, Fri, Dec 11, was Mon, Dec 14)') && text.includes('30:48 “Short quiz on Friday') && text.includes('! Review session for the final (Exam, no date yet)'), `copied text: ${text.split('\n').filter((l) => l.startsWith('!')).join(' | ')}`);
+  const page = board.toHTML({ title: 'Notes', css: '' });
+  check(!page.includes('<button') && page.includes('<span class="ann-time">'), 'a saved page has the quote times as text');
+  const announcements = () => JSON.stringify(board.notes.filter((n) => n.data.announce).map((n) => [n.id, n.data.title, n.data.announce]));
+  const announcedBefore = announcements();
+
   // --- Saved and opened again ------------------------------------------------
   const before = JSON.stringify(board.notes.map((n) => [n.data.diagram?.nodes.length, n.data.diagram?.edges.length, n.data.html]));
   await board.load(JSON.parse(JSON.stringify(board.toData(new Map()))));
   settle();
   const after = JSON.stringify(board.notes.map((n) => [n.data.diagram?.nodes.length, n.data.diagram?.edges.length, n.data.html]));
   check(before === after, 'a saved page opens again the same');
+  check(announcements() === announcedBefore, `announcements open again with their kind, days and quotes: ${announcements() === announcedBefore ? '' : `${announcedBefore} → ${announcements()}`}`);
 
   return { checks, fails };
 }

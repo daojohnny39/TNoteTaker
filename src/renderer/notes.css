@@ -23,6 +23,7 @@
   --card: #f3f1ec; /* definitions and formulas */
   --card-line: #e6e3dc;
   --highlight: rgb(247 208 82 / 0.42);
+  --ann: oklch(0.45 0.13 262); /* announcements: an exam, quiz or project */
   --code-tint: #f3f1ec;
   --pick: oklch(0.27 0.012 70 / 0.5); /* selection ring (3:1 or more on the page) */
   --pick-strong: oklch(0.27 0.012 70 / 0.7);
@@ -53,6 +54,7 @@
     --card: #20201d;
     --card-line: #2a2926;
     --highlight: rgb(222 190 90 / 0.24);
+    --ann: oklch(0.8 0.09 262);
     --code-tint: #20201d;
     --pick: oklch(0.93 0.006 85 / 0.45);
     --pick-strong: oklch(0.93 0.006 85 / 0.65);
@@ -374,6 +376,49 @@
 .grid { position: absolute; top: -4px; left: -4px; overflow: visible; pointer-events: none; color: var(--pen-faint); }
 .grid path { stroke-width: 1.1; opacity: 0.6; }
 .grid .strong { stroke-width: 1.5; opacity: 0.85; }
+
+/* Announcements: news about an exam, quiz or project, boxed in blue ink, with a
+   calendar leaf for its day and the instructor's words under it. */
+.ann-box { position: absolute; top: 0; left: 0; overflow: visible; pointer-events: none; color: var(--ann); }
+.page .ann-box path { stroke-width: 1.5; }
+.note.editing .ann-box { display: none; } /* it doesn't grow with the typing; drawn again after */
+.note[data-type="announcement"] .note-kind { color: var(--ann); }
+.ann-row { display: flex; gap: 18px; align-items: flex-start; }
+.ann-main { flex: 1; min-width: 0; }
+.ann-leaf { position: relative; flex: none; width: 68px; height: 88px; margin-top: 2px; color: var(--ann); } /* LEAF_W, LEAF_H */
+.leaf-ink { position: absolute; top: 0; left: 0; overflow: visible; }
+.page .leaf-ink path { stroke-width: 1.7; }
+.page .leaf-ink .torn { stroke-width: 1.5; }
+.page .leaf-ink .rule { stroke-width: 1.4; }
+.ann-leaf.unknown .leaf-ink { opacity: 0.55; }
+.ann-leaf > span { position: absolute; left: 0; right: 0; text-align: center; white-space: nowrap; }
+.leaf-month { top: 6px; color: var(--ann); font: 600 11px/1.2 var(--label-font); letter-spacing: 0.1em; text-transform: uppercase; }
+.leaf-day { top: 25px; color: var(--pen); font: 600 32px/1.1 var(--note-font); }
+.leaf-weekday { top: 60px; color: var(--pen-soft); font: 400 14px/1.2 var(--note-font); }
+.ann-leaf.unknown .leaf-day { top: 14px; color: var(--pen-faint); font-size: 34px; }
+.ann-leaf.unknown .leaf-weekday { top: 54px; font-size: 13px; }
+.ann-was { margin: -4px 0 8px; color: var(--pen-faint); font: 400 15px/1.4 var(--note-font); }
+.ann-old { position: relative; display: inline-block; }
+.ann-strike { position: absolute; top: 50%; left: -2px; margin-top: -4px; overflow: visible; pointer-events: none; }
+.page .ann-strike path { stroke-width: 1.6; }
+.ann-said { margin-top: 12px; }
+.ann-quote { margin: 6px 0 0; color: var(--pen-soft); font: 400 14px/1.5 var(--note-font); }
+.ann-quote:first-child { margin-top: 0; }
+.ann-time {
+  position: relative;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--pen-faint);
+  font: 600 11.5px/1 var(--label-font);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+/* Plays the recording from there, like a transcript paragraph's time. */
+button.ann-time { text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+button.ann-time::before { content: ""; position: absolute; inset: -6px -8px; } /* a 24 px target */
+button.ann-time:hover { color: var(--pen); }
+button.ann-time:focus-visible { border-radius: 2px; outline: 2px solid currentColor; outline-offset: 2px; }
 
 /* The pencil that follows the writing. */
 .pen {

@@ -57,6 +57,7 @@
     example: 'Example',
     tip: 'Tip',
     question: 'Question',
+    announcement: 'Announcement', // with its kind and day: announcementLabel()
   };
 
   // How fast the pen writes, and how long one note may take at most.
@@ -118,7 +119,7 @@
   const BLOCKISH = new Set(['DIV', 'SECTION', 'ARTICLE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE', 'HEADER', 'FOOTER', 'DL', 'DT', 'DD']);
   const DROP = new Set([
     'SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'SVG', 'MATH', 'TEMPLATE', 'NOSCRIPT', 'TEXTAREA', 'SELECT',
-    'BUTTON', 'INPUT', 'IMG', 'VIDEO', 'AUDIO', 'CANVAS', 'LINK', 'META', 'NODE', 'EDGE', 'POINT', 'TITLE', 'HEAD',
+    'BUTTON', 'INPUT', 'IMG', 'VIDEO', 'AUDIO', 'CANVAS', 'LINK', 'META', 'NODE', 'EDGE', 'POINT', 'TITLE', 'HEAD', 'SAID',
   ]);
   const SHAPES = ['box', 'round', 'diamond', 'circle'];
   const CHART_KINDS = ['bar', 'line', 'pie'];
@@ -172,8 +173,13 @@
     return to;
   }
 
-  // A note's data: { type, title, html, diagram, chart, code }. `html` is the
-  // cleaned body (text, lists, formulas, tables, a caption). An arrow to a box
+  // A note's data: { type, title, html, diagram, chart, code, announce }. `html`
+  // is the cleaned body (text, lists, formulas, tables, a caption). An
+  // announcement's `announce` is { kind, date, was, said, at }: exam, quiz or
+  // project; its day and the day it was before it moved ("YYYY-MM-DD" or '');
+  // what the instructor said, [{ at: seconds, text }] (the app quotes the
+  // transcript; see Board.quoteOf); and `at`, the model's pointer to where it
+  // was said ("31:05"), used once when the note comes in. An arrow to a box
   // the diagram doesn't name gets a box of that name, and arrow labels are cut
   // to fit, unless it's an `addition` to a diagram: that may name boxes already
   // there, and mergeDiagram decides what fits on an arrow.
@@ -230,12 +236,41 @@
         text: (pre ? pre.textContent : noteEl.textContent).replace(/^\n+/, '').replace(/\s+$/, '').replace(/\t/g, '    ').slice(0, 4000),
       };
     }
-    for (const el of noteEl.querySelectorAll('node, edge, point, pre')) el.remove();
+    if (type === 'announcement') {
+      const kind = oneLine(noteEl.getAttribute('kind')).toLowerCase();
+      const date = Core.parseDay(noteEl.getAttribute('date'));
+      const was = Core.parseDay(noteEl.getAttribute('was'));
+      data.announce = {
+        kind: Core.ANNOUNCEMENT_KINDS.includes(kind) ? kind : guessKind(`${kind} ${data.title}`),
+        date,
+        was: date && was !== date ? was : '',
+        said: [...noteEl.querySelectorAll('said')]
+          .map((q) => ({ at: Number(q.getAttribute('at')), text: clip(oneLine(q.textContent), 400) }))
+          .filter((q) => Number.isFinite(q.at) && q.at >= 0 && q.text)
+          .slice(-MAX_SAID),
+      };
+      const at = oneLine(noteEl.getAttribute('at'));
+      if (at) data.announce.at = at;
+    }
+    for (const el of noteEl.querySelectorAll('node, edge, point, pre, said')) el.remove();
     const body = cleanInto(noteEl, document.createElement('div'));
     // Loose text at the top level becomes a paragraph.
     tidyBlocks(body);
     data.html = body.innerHTML;
     return data;
+  }
+
+  // An announcement whose kind the model didn't give (or gave as "homework").
+  const guessKind = (text) => (/\bquiz/i.test(text) ? 'quiz' : /\b(exam|midterm|final|test)/i.test(text) ? 'exam' : 'project');
+  const MAX_SAID = 4; // quotes kept on an announcement, the newest
+
+  // The small label above an announcement's title: "Quiz", "Project · due",
+  // "Quiz · moved", "Exam · no date yet".
+  function announcementLabel(a) {
+    const base = { exam: 'Exam', quiz: 'Quiz', project: 'Project' }[a.kind] || 'Announcement';
+    if (a.was) return `${base} · moved`;
+    if (!a.date) return `${base} · no date yet`;
+    return a.kind === 'project' ? `${base} · due` : base;
   }
 
   // A box's label as plain text, with a formula in it written out (p ≤ α, not p \le \alpha).
@@ -274,10 +309,18 @@
 
   const escapeAttr = (text) => String(text).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 
-  // Back to the model's markup, for prompts (asking for changes, and the outline).
-  function toMarkup(data) {
+  // Back to the model's markup, for saving and for prompts (asking for changes).
+  // An announcement's quotes are the app's, so a prompt leaves them out (`said`).
+  function toMarkup(data, { said = true } = {}) {
     const attrs = [`type="${data.type}"`, `title="${escapeAttr(data.title)}"`];
     let inner = '';
+    if (data.announce) {
+      const a = data.announce;
+      attrs.push(`kind="${a.kind}"`);
+      if (a.date) attrs.push(`date="${a.date}"`);
+      if (a.was) attrs.push(`was="${a.was}"`);
+      if (said) inner += a.said.map((q) => `<said at="${q.at}">${Core.escapeText(q.text)}</said>`).join('');
+    }
     if (data.diagram) {
       attrs.push(`direction="${data.diagram.direction}"`);
       inner += data.diagram.nodes.map((n) => `<node id="${escapeAttr(n.id)}" shape="${n.shape}">${Core.escapeText(n.label)}</node>`).join('');
@@ -302,6 +345,7 @@
   // model can add to them.
   function gist(data) {
     const parts = [];
+    if (data.announce) parts.push(`${data.announce.kind}, ${data.announce.date || 'no date'}:`);
     if (data.diagram) parts.push(Core.describeDiagram(data.diagram));
     if (data.chart) parts.push(data.chart.points.map((p) => `${p.label} ${p.value}`).join(', '));
     if (data.code) parts.push(data.code.text.split('\n').slice(0, 3).join(' / '));
@@ -350,7 +394,13 @@
   // out, tables as rows.
   function plainText(data) {
     const lines = [];
-    if (data.title) lines.push(data.type === 'tip' ? `! ${data.title}` : data.type === 'example' ? `Example: ${data.title}` : data.title);
+    if (data.announce) {
+      // "! Quiz: garbage collection (Quiz, Mon, Dec 14, was Fri, Dec 11)"
+      const a = data.announce;
+      const kind = { exam: 'Exam', quiz: 'Quiz', project: 'Project' }[a.kind];
+      const when = a.date ? `${a.kind === 'project' ? 'due ' : ''}${Core.formatDay(a.date)}${a.was ? `, was ${Core.formatDay(a.was)}` : ''}` : 'no date yet';
+      lines.push(`! ${data.title || kind} (${kind}, ${when})`);
+    } else if (data.title) lines.push(data.type === 'tip' ? `! ${data.title}` : data.type === 'example' ? `Example: ${data.title}` : data.title);
     if (data.diagram) {
       for (const e of data.diagram.edges) lines.push(`${labelOf(data, e.from)} → ${labelOf(data, e.to)}${e.label ? ` (${e.label})` : ''}`);
       if (!data.diagram.edges.length) lines.push(data.diagram.nodes.map((n) => n.label).join(', '));
@@ -389,6 +439,7 @@
       }
     };
     walk(t.content, 0);
+    for (const q of data.announce?.said || []) lines.push(`${Core.formatTime(q.at)} “${q.text}”`);
     return lines.join('\n');
   }
 
@@ -1054,6 +1105,133 @@
     return wrap;
   }
 
+  // A calendar leaf for an announcement's day: the month, the day, the weekday,
+  // and a torn edge at the bottom; "?" when no day was given. Its strokes are
+  // drawn first, then its words.
+  const LEAF_W = 68;
+  const LEAF_H = 88;
+  function drawLeaf(date, d) {
+    const day = Core.dayParts(date);
+    const leaf = h('div', day ? 'ann-leaf' : 'ann-leaf unknown');
+    const r = d.rand;
+    const W = LEAF_W;
+    const H = LEAF_H;
+    const s = svg('svg', { class: 'leaf-ink', width: W, height: H, viewBox: `0 0 ${W} ${H}`, 'aria-hidden': 'true' });
+    s.dataset.deco = '';
+    // Up the left side, across the top, down the right.
+    const outline = `${Core.roughLine(r, 1, H - 5, 1, 1, { wobble: 0.5 })}${Core.roughLine(r, 1, 1, W - 1, 1, { move: false, wobble: 0.5 })}${Core.roughLine(r, W - 1, 1, W - 1, H - 5, { move: false, wobble: 0.5 })}`;
+    let torn = `M1 ${H - 5}`;
+    for (let x = 7, i = 0; x <= W - 1; x += 7, i++) torn += `L${Math.min(x, W - 1)} ${(H - (i % 2 ? 2 : 8) + (r() - 0.5) * 1.5).toFixed(1)}`;
+    const paths = [svg('path', { d: outline }), svg('path', { d: torn, class: 'torn' })];
+    if (day) paths.push(svg('path', { d: Core.roughLine(r, 3, 23, W - 3, 23, { wobble: 0.6 }), class: 'rule' }));
+    s.append(...paths);
+    leaf.append(s);
+    for (const p of paths) d.ops.push({ kind: 'stroke', el: p, fast: true });
+    const text = (className, words) => {
+      const span = h('span', className);
+      d.words(span, words);
+      leaf.append(span);
+    };
+    if (day) {
+      text('leaf-month', day.month);
+      text('leaf-day', String(day.day));
+      text('leaf-weekday', day.weekday);
+    } else {
+      text('leaf-day', '?');
+      text('leaf-weekday', 'no date');
+    }
+    return leaf;
+  }
+
+  // An announcement: a box in the announcement ink around a calendar leaf for
+  // its day, its kind ("Quiz · moved"), title, the day it was before it moved,
+  // what to know, and then what the instructor said, each quote with its time,
+  // which plays the recording from there (Board's onPlayAt).
+  function drawAnnouncement(note, el, inner, d) {
+    const data = note.data;
+    const a = data.announce;
+    const r = d.rand;
+    // The box comes first, sized once the note is laid out (below).
+    const box = svg('svg', { class: 'ann-box', 'aria-hidden': 'true' });
+    box.dataset.deco = '';
+    const boxPath = svg('path');
+    box.append(boxPath);
+    el.insertBefore(box, inner);
+    d.ops.push({ kind: 'stroke', el: boxPath, fast: true });
+
+    const row = h('div', 'ann-row');
+    row.append(drawLeaf(a.date, d));
+    const main = h('div', 'ann-main');
+    const kind = h('span', 'note-kind', announcementLabel(a));
+    kind.dataset.deco = '';
+    main.append(kind);
+    if (data.title) {
+      const title = h('h3', 'note-title');
+      d.words(title, data.title);
+      main.append(title);
+    }
+    if (a.was) {
+      const was = h('p', 'ann-was');
+      was.dataset.deco = '';
+      d.words(was, 'was');
+      was.append(' ');
+      const old = h('span', 'ann-old');
+      d.words(old, Core.formatDay(a.was));
+      const strike = svg('svg', { class: 'ann-strike', 'aria-hidden': 'true' });
+      const strikePath = svg('path');
+      strike.append(strikePath);
+      old.append(strike);
+      was.append(old);
+      d.ops.push({ kind: 'stroke', el: strikePath, fast: true });
+      d.after.push(() => {
+        const w = old.offsetWidth + 4;
+        strike.setAttribute('width', w);
+        strike.setAttribute('height', 10);
+        strike.setAttribute('viewBox', `0 0 ${w} 10`);
+        strikePath.setAttribute('d', Core.roughLine(r, 1, 6, w - 1, 4, { wobble: 0.5 }));
+      });
+      main.append(was);
+    }
+    // The text is always there, empty or not, so editing has somewhere to type.
+    const body = h('div', 'note-body');
+    const text = h('div', 'note-text');
+    drawBlocks(data.html, text, d);
+    body.append(text);
+    main.append(body);
+    row.append(main);
+    inner.append(row);
+
+    if (a.said.length) {
+      const said = h('div', 'ann-said');
+      said.dataset.deco = '';
+      for (const q of a.said) {
+        const line = h('p', 'ann-quote');
+        const time = h('button', 'ann-time');
+        time.type = 'button';
+        time.dataset.at = String(q.at);
+        const label = Core.formatTime(q.at);
+        time.title = `Play the recording from ${label}`;
+        time.setAttribute('aria-label', time.title);
+        d.words(time, label, { className: 'w' });
+        const words = h('span', 'ann-words');
+        d.words(words, `“${q.text}”`);
+        line.append(time, ' ', words);
+        said.append(line);
+      }
+      inner.append(said);
+    }
+
+    d.after.push(() => {
+      const W = el.offsetWidth;
+      const H = el.offsetHeight;
+      box.setAttribute('width', W);
+      box.setAttribute('height', H);
+      box.setAttribute('viewBox', `0 0 ${W} ${H}`);
+      boxPath.setAttribute('d', Core.roughRect(r, 4, 4, W - 8, H - 8));
+    });
+    return { el, d, width: COL_W };
+  }
+
   // The whole note: what kind it is, its title, and its body by type.
   function drawNote(note) {
     const data = note.data;
@@ -1066,6 +1244,10 @@
     el.setAttribute('aria-label', data.title ? `Note: ${data.title}` : 'Note');
     const inner = h('div', 'note-inner');
     el.append(inner);
+    if (data.announce) {
+      el.setAttribute('aria-label', `${announcementLabel(data.announce)}: ${data.title || 'announcement'}`);
+      return drawAnnouncement(note, el, inner, d);
+    }
 
     // A note of your own, still a plain one, is just a note.
     const kind = h('span', 'note-kind', data.type === 'summary' && !note.source ? 'Note' : KIND_LABELS[data.type] || 'Note');
@@ -1339,13 +1521,15 @@
   // The board: sections and notes on the page.
 
   class Board {
-    constructor({ scroller, page, layer, onChange, onShowSource, onHoverSource, requestEdit, toast, announce, onFollowChange }) {
+    constructor({ scroller, page, layer, onChange, onShowSource, onHoverSource, onPlayAt, getDay, requestEdit, toast, announce, onFollowChange }) {
       this.scroller = scroller;
       this.page = page;
       this.layer = layer || document.body;
       this.onChange = onChange;
       this.onShowSource = onShowSource;
       this.onHoverSource = onHoverSource;
+      this.onPlayAt = onPlayAt; // (seconds) => plays the recording from there
+      this.getDay = getDay; // () => the lecture's day (a Date or "YYYY-MM-DD"), or '' when it isn't known
       this.requestEdit = requestEdit;
       this.toast = toast;
       this.announce = announce;
@@ -1433,7 +1617,11 @@
           if (block.kind === 'section') this.startSection(block.title, source);
           else if (block.kind === 'add') this.continueNote(block, source);
           else {
-            const note = block.redraw ? this.redrawNote(block, source) : this.newNote(block.markup, source);
+            const note = block.update
+              ? this.updateAnnouncement(block, source)
+              : block.redraw
+                ? this.redrawNote(block, source)
+                : this.newNote(block.markup, source);
             // What the AI wrote, to tell later whether the student changed it.
             if (note) note.aiMarkup = toMarkup(note.data);
           }
@@ -1512,9 +1700,18 @@
       return this.sections.at(-1) || this.startSection('Notes', source, { animate: true });
     }
 
-    newNote(markup, source, { after = null, animate = true, section = null } = {}) {
+    // `announce` (optional) replaces an announcement's kind, days and quotes.
+    newNote(markup, source, { after = null, animate = true, section = null, announce = null } = {}) {
       const data = parseNote(markup);
       if (!hasContent(data)) return null;
+      if (data.announce) {
+        if (announce) data.announce = announce;
+        else {
+          this.fromAi(data, source);
+          const quote = this.quoteOf(data, source);
+          data.announce.said = quote ? [quote] : [];
+        }
+      }
       // The section first: a heading made for this note sorts before it.
       const home = section || this.currentSection(source);
       const note = {
@@ -1645,6 +1842,101 @@
       return target;
     }
 
+    // What the instructor said about a new announcement, quoted from the
+    // transcript the AI was sent (source.lines), near the time it pointed at.
+    // Quotes are only ever the app's: any the AI wrote are dropped.
+    quoteOf(data, source) {
+      const a = data.announce;
+      const words = Core.announcementWords({ title: data.title, text: textOf(data.html), kind: a.kind, date: a.date });
+      const quote = Core.quoteFor(source?.lines, { at: a.at, words });
+      delete a.at;
+      return quote;
+    }
+
+    // The lecture day a note from the AI was written against: the one its
+    // request was sent with, or else (a Rewrite) the lecture's.
+    dayFor(source) {
+      return typeof source?.day === 'string' ? source.day : Core.isoDay(this.getDay?.());
+    }
+
+    // An announcement as it comes from the AI: a day that can't be right for
+    // this lecture (before it, or a year on: a wrong year), or any day when
+    // the lecture's isn't known (it was guessed), becomes no day; and "was" is
+    // never the AI's (the app keeps it when an update moves the day).
+    // On a Rewrite (`asked`), the student asked for the change, so a day is kept
+    // even when the lecture's isn't known.
+    fromAi(data, source, { asked = false } = {}) {
+      const a = data.announce;
+      const day = this.dayFor(source);
+      if (day ? !Core.plausibleDay(a.date, day) : !asked) a.date = '';
+      a.was = '';
+      return a;
+    }
+
+    // A new version of an announcement from the AI (<note … update="n5">), once
+    // the instructor changed or added to it: it takes the old one's place, where
+    // it is, with the quotes from before and the new one. A new day keeps the
+    // old day as "was"; no day (or no title, or no text) keeps the old one. It
+    // may be in any section, as a date can change long after it was given.
+    // Only an announcement that's still as the AI wrote it is replaced, and not
+    // while the student works on it or Redo would bring back a change of theirs
+    // over it (as for redrawNote); otherwise the new version is a note of its
+    // own, with the same "was" and quotes. Undo ("Updated by AI") brings the old
+    // version back, and doesn't throw away what Redo had. Nothing new but the
+    // quote (the instructor said it again): just the quote, quietly. Off screen,
+    // it's drawn at once (the page doesn't jump to it) and a toast says so.
+    updateAnnouncement(block, source) {
+      const target = this.notes.find((n) => n.id === block.update);
+      const data = parseNote(block.markup);
+      if (!target?.data.announce || !data.announce) return this.newNote(block.markup, source);
+      const old = target.data.announce;
+      const a = this.fromAi(data, source);
+      if (!data.title) data.title = target.data.title;
+      if (!oneLine(textOf(data.html))) data.html = target.data.html;
+      if (!a.date) {
+        a.date = old.date;
+        a.was = old.was;
+      } else a.was = a.date === old.date ? old.was : old.date;
+      if (a.was === a.date) a.was = '';
+      const quote = this.quoteOf(data, source);
+      a.said = [...old.said, ...(quote && !old.said.some((q) => q.text === quote.text) ? [quote] : [])].slice(-MAX_SAID);
+      const busy = [this.editing, this.inlineEditing?.note, this.asking?.note, this.dragging];
+      const theirs = this.redoStack.some((entry) => entry.note === target && !entry.positionOnly);
+      if (target.aiMarkup !== toMarkup(target.data) || busy.includes(target) || target.pendingAdds || theirs) {
+        return this.newNote(toMarkup(data), source, { announce: a });
+      }
+      const same = toMarkup(data, { said: false }) === toMarkup(target.data, { said: false });
+      if (same && JSON.stringify(a.said) === JSON.stringify(old.said)) return target;
+      const before = this.state(target);
+      target.data = data;
+      if (source && target.source) target.source = mergeSource(target.source, source);
+      else if (source) target.source = { ...source };
+      if (same) {
+        this.render(target);
+        this.changed();
+        return target;
+      }
+      const top = target.y * this.zoom;
+      const seen = top < this.scroller.scrollTop + this.scroller.clientHeight && top + target.h * this.zoom > this.scroller.scrollTop;
+      this.render(target, { animate: seen });
+      this.undoStack.push({ label: 'Updated by AI', note: target, before, after: this.state(target) });
+      if (this.undoStack.length > 100) this.undoStack.shift();
+      this.changed();
+      const what = a.was ? `${data.title}: moved to ${Core.formatDay(a.date)}` : data.title;
+      this.announce?.(`Announcement updated: ${what}`);
+      if (!seen) {
+        this.toast?.(`Updated: ${what}`, {
+          action: 'Show',
+          onAction: () => {
+            if (!target.el) return;
+            this.select(target);
+            target.el.scrollIntoView({ block: 'center', behavior: reducedMotion.matches ? 'auto' : 'smooth' });
+          },
+        });
+      }
+      return target;
+    }
+
     // Additions that waited while a note was edited or redone.
     flushAdds(note) {
       const waiting = note.pendingAdds;
@@ -1703,7 +1995,7 @@
         el.classList.remove('placing');
       }
       el.style.visibility = '';
-      el.tabIndex = note === this.tabStop() ? 0 : -1;
+      setTabStop(el, note === this.tabStop());
       this.settle(was && { note, was });
       this.resizePage();
       if (animate) {
@@ -2032,6 +2324,10 @@
       });
 
       this.page.addEventListener('pointerdown', (e) => this.pointerDown(e));
+      this.page.addEventListener('click', (e) => {
+        const time = e.target.closest?.('.ann-time');
+        if (time && this.noteAt(time)) this.onPlayAt?.(Number(time.dataset.at));
+      });
       this.page.addEventListener('dblclick', (e) => this.doubleClick(e));
       this.scroller.addEventListener('scroll', () => {
         this.positionUi();
@@ -2102,7 +2398,7 @@
 
     updateTabStops() {
       const stop = this.tabStop();
-      for (const note of this.notes) if (note.el) note.el.tabIndex = note === stop ? 0 : -1;
+      for (const note of this.notes) if (note.el) setTabStop(note.el, note === stop);
     }
 
     noteAt(target) {
@@ -2116,6 +2412,7 @@
       const sectionEl = e.target.closest?.('.section-head');
       if (this.editing && note === this.editing) return; // clicks inside the text place the cursor
       if (e.target.closest('.inline-editing')) return; // a label being retyped
+      if (note && e.target.closest('.ann-time')) return; // a quote's time: plays the recording (on click)
       if (note && e.target.closest('.note-tool.rewrite')) {
         // The hover button: the note's toolbar, open at Rewrite.
         e.preventDefault();
@@ -2321,7 +2618,7 @@
     // where you clicked; a box, arrow label, value or chart label is retyped in
     // place; anywhere else on a diagram, chart or formula opens its form.
     editAt(note, e) {
-      if (this.editing === note || e.target.closest('.inline-editing, .note-grip, .note-tool')) return;
+      if (this.editing === note || e.target.closest('.inline-editing, .note-grip, .note-tool, .ann-time')) return;
       if (this.asking?.note === note) {
         this.toast?.('The AI is working on this note. Wait for it, or cancel.');
         return;
@@ -2471,6 +2768,7 @@
         this.redo();
         return;
       }
+      if (e.target.closest?.('.ann-time') && (e.key === 'Enter' || e.key === ' ')) return; // the button's own
       if (!this.selected) return;
       if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && e.altKey && e.shiftKey) {
         e.preventDefault();
@@ -3361,8 +3659,11 @@
       this.ui.busyText.textContent = label || (question ? 'Thinking about your question…' : 'Rewriting this note…');
       this.showPop('busy');
       if (!question) note.el.classList.add('redrawing');
-      const context = { note: toMarkup(note.data), section: note.section.title, source: note.source?.text || '' };
-      const prompt = question ? Core.buildQuestionPrompt({ question: instruction, ...context }) : Core.buildEditPrompt({ instruction, ...context });
+      const context = { note: toMarkup(note.data, { said: false }), section: note.section.title, source: note.source?.text || '' };
+      const announcement = Boolean(note.data.announce);
+      const prompt = question
+        ? Core.buildQuestionPrompt({ question: instruction, ...context })
+        : Core.buildEditPrompt({ instruction, ...context, announcement, date: announcement ? this.dayFor(note.source) : null });
       const stream = new Core.BlockStream();
       const blocks = [];
       try {
@@ -3385,6 +3686,33 @@
         }
         const first = parseNote(notes[0].markup);
         if (!hasContent(first)) throw new Error('The AI’s new version was empty.');
+        // An announcement the AI sent back as text of another kind (a tip, say)
+        // stays one, with its kind and day, unless the student asked to turn it
+        // into something else ("Turn into" names the type). Its quotes stay as
+        // quoted, and "was" too if the day didn't change (a day the student had
+        // the AI correct isn't a move).
+        // A type the student asked for: "Turn into" names it (type="summary"), or
+        // they typed it as a change ("make it a tip"; not "add a tip about…", and
+        // not "two bullets", which is about its text).
+        const old = note.data.announce;
+        const named = new RegExp(`\\b(?:turn|make|convert|change|rewrite)\\b[^.?!]*\\b(?:into|to|as|a|an)\\s+(?:a\\s+|an\\s+)?${first.type}s?\\b`, 'i').test(instruction);
+        const asked = /\btype="(\w+)"/.exec(instruction)?.[1] || (named ? first.type : '');
+        if (old && !first.announce && !asked && !first.diagram && !first.chart && !first.code) {
+          first.type = 'announcement';
+          first.announce = { ...old };
+        } else if (first.announce) {
+          // A day the student gave is kept even when the lecture's isn't known; one
+          // the AI added on its own then is a guess.
+          const givesDay = /\d|\b(?:mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|satur|sun)(?:day)?\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b|\b(?:tomorrow|today|next week)\b/i.test(instruction);
+          this.fromAi(first, note.source, { asked: givesDay });
+          first.announce.said = old?.said || [];
+          delete first.announce.at;
+          // No day in the reply (the AI left it out): the day it had stays,
+          // unless the student asked for it to go.
+          const dropDay = /\b(?:no|remove|without|drop|delete|clear)\b[^.?!]*\b(?:date|day)\b/i.test(instruction);
+          if (old && !first.announce.date && !dropDay) first.announce.date = old.date;
+          if (old && first.announce.date === old.date) first.announce.was = old.was;
+        }
         const before = this.state(note);
         if (first.type !== note.data.type) note.customW = undefined;
         note.data = first;
@@ -3450,6 +3778,8 @@
           customW: n.customW ? num(n.customW) : undefined,
           moved: n.moved,
           order: n.order,
+          // An announcement still as the AI wrote it, which a later update may replace.
+          ai: n.data.announce && n.aiMarkup === toMarkup(n.data) ? true : undefined,
         })),
       };
     }
@@ -3477,6 +3807,7 @@
       for (const n of list(saved.notes)) {
         const data = parseNote(String(n?.markup || ''));
         if (!hasContent(data)) continue;
+        if (data.announce) delete data.announce.at; // (only the AI's new notes point at a quote)
         const section = sections.get(n.section) || this.sections.at(-1) || this.startSection('Notes', null, { animate: false });
         const id = /^n\d+$/.test(n.id) && !ids.has(n.id) ? n.id : `n${++this.count}`;
         ids.add(id);
@@ -3486,6 +3817,7 @@
           : null;
         const customW = num(n.customW) > 0 ? clamp(n.customW, 120, PAGE_W) : undefined;
         const note = { id, data, section, source, x: clamp(num(n.x, MARGIN), 0, PAGE_W), y: Math.max(0, num(n.y, TOP)), w: COL_W, h: 0, customW, moved: n.moved === true, version: 0, el: null, order: num(n.order, this.notes.length + 1) };
+        if (data.announce && n.ai === true) note.aiMarkup = toMarkup(data);
         this.notes.push(note);
         this.render(note);
       }
@@ -3530,6 +3862,11 @@
       const page = this.page.cloneNode(true);
       page.querySelector('.pen')?.remove();
       for (const el of page.querySelectorAll('.note-tools, .note-grip')) el.remove();
+      for (const button of page.querySelectorAll('button.ann-time')) {
+        const time = h('span', 'ann-time');
+        time.append(...button.childNodes);
+        button.replaceWith(time);
+      }
       for (const el of page.querySelectorAll('[contenteditable], [tabindex]')) {
         el.removeAttribute('contenteditable');
         el.removeAttribute('tabindex');
@@ -3559,6 +3896,13 @@ body{margin:0;background:var(--paper);}
 </html>
 `;
     }
+  }
+
+  // The one note Tab reaches, and the play buttons in it (an announcement's
+  // quotes); other notes' buttons are reached by selecting their note first.
+  function setTabStop(el, on) {
+    el.tabIndex = on ? 0 : -1;
+    for (const b of el.querySelectorAll('.ann-time')) b.tabIndex = on ? 0 : -1;
   }
 
   function sectionOrder(board, section) {
@@ -3823,12 +4167,15 @@ body{margin:0;background:var(--paper);}
   }
 
   function mergeSource(a, b) {
-    return {
+    const merged = {
       start: Math.min(a.start, b.start),
       end: Math.max(a.end, b.end),
       text: `${a.text} ${b.text}`,
       parts: [...(a.parts || []), ...(b.parts || [])],
     };
+    const day = typeof b.day === 'string' ? b.day : a.day; // the lecture day the AI was given (Board.dayFor)
+    if (typeof day === 'string') merged.day = day;
+    return merged;
   }
 
   function textOf(html) {
@@ -3838,6 +4185,7 @@ body{margin:0;background:var(--paper);}
   }
 
   function hasContent(data) {
+    if (data.announce && oneLine(data.title)) return true; // its kind and day say something on their own
     if (data.diagram?.nodes.length) return true;
     if (data.chart?.points.length) return true;
     if (data.code?.text.trim()) return true;

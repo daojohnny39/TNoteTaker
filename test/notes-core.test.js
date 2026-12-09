@@ -146,7 +146,7 @@ function fakeTimers() {
 
 const sentence = (i) => ({ start: i * 5, end: i * 5 + 4, text: `This is sentence number ${i} of the lecture, which talks about control flow.`, speaker: '' });
 
-function engineWith({ answers = [], fail = 0, outline = [] } = {}) {
+function engineWith({ answers = [], fail = 0, outline = [], date = null } = {}) {
   const items = [];
   const blocks = [];
   const requests = [];
@@ -174,6 +174,7 @@ function engineWith({ answers = [], fail = 0, outline = [] } = {}) {
     },
     getItems: () => items,
     getOutline: () => outline,
+    getDate: date && (() => date),
     onBlock: (block, source) => blocks.push({ block, source }),
     onState: (s) => states.push(s.state),
     timers,
@@ -435,6 +436,213 @@ test("the prompt's example replies are whole blocks the app reads", () => {
   assert.equal(block.redraw, 'n12');
   assert.ok(core.SYSTEM_PROMPT.includes('as [n12] definition "Compiler": A program that translates source code into machine code.'));
   assert.match(drawing, /^<note type="diagram"[^>]*>(<node\b[^>]*>[^<]*<\/node>){5}(<edge\b[^>]*\/>){4}<p>[^<]+<\/p><\/note>$/);
+});
+
+test('an announcement update is its own kind of block', () => {
+  const stream = new core.BlockStream();
+  const [block] = stream.push('<note type="announcement" kind="quiz" date="2026-12-14" title="Quiz" update=" n5 " redraw="n2"><p>Monday.</p></note>');
+  assert.equal(block.update, 'n5');
+  assert.ok(!('redraw' in block), 'an update is never a redraw');
+  const [plain] = new core.BlockStream().push('<note type="announcement" kind="quiz" title="Quiz"><p>Soon.</p></note>');
+  assert.ok(!('update' in plain));
+});
+
+test('how to write an announcement goes only with a stretch that may have one', () => {
+  const prompt = (text) => core.buildUpdatePrompt({ outline: [], items: [{ start: 5, text }], date: '2026-12-07' });
+  for (const text of ['The quiz is Friday.', 'Your homework is due Monday.', 'The final covers chapters 1 to 5.', 'Midterm grades are up.', 'Project 4 is posted.', 'Problem sets two and three.', "We'll have a review session.", 'The test is Friday; bring a calculator.', 'Turn in your paper by Friday.', 'Submit it on Canvas by midnight.', 'Presentations start next Tuesday.',
+    // a first one dated by the calendar, not a weekday
+    'The final is December 16 at 10:30.', 'The test is on December 16.', 'Presentations start December 16.', 'The final is on the 17th.', 'The final is December 17th at 9 a.m.',
+    'The test is in two weeks.', 'Second test is March 3rd.', 'Presentations begin on the 24th.', 'Assignment three is out, you have two weeks.',
+    'HW 4 is out.', 'The take-home goes out today.', 'Your papers must be uploaded to Gradescope by 5.', 'Hand your lab reports in at the start of lab.', 'Finals week is coming.']) {
+    assert.ok(prompt(text).endsWith(core.ANNOUNCEMENT_NOTE), text);
+  }
+  // Words lectures also use for other things count only with a day or logistics beside them.
+  for (const text of ['Finally, the heap.', 'We test the program.', 'Garbage collection sweeps the heap.', 'Do you finalize it?', 'The project structure has three modules.', 'The assignment transfers ownership.', 'Due to the cache, it is slow.', 'This paper shows the final result.', 'You may notice the heap.', 'In March the paper came out.', 'The test fails due to the cache.', 'This will turn out to be in chapter 5.', 'Take home what you learned.']) {
+    assert.ok(!prompt(text).includes(core.ANNOUNCEMENT_NOTE), text);
+  }
+  // An announcement that starts at the end of the last stretch ("Okay, about the quiz.").
+  assert.ok(core.buildUpdatePrompt({ outline: [], before: 'So that is the heap. Okay, about the quiz.', items: [{ start: 5, text: "It'll be next Friday in room 204." }] }).endsWith(core.ANNOUNCEMENT_NOTE));
+  assert.ok(!core.buildUpdatePrompt({ outline: [], before: `The quiz. ${'And the heap grows. '.repeat(20)}`, items: [{ start: 5, text: 'More heap.' }] }).includes(core.ANNOUNCEMENT_NOTE), 'only its end');
+  // Before "the recording stopped", which stays last.
+  const last = core.buildUpdatePrompt({ outline: [], items: [{ start: 5, text: 'The exam is Friday.' }], final: true });
+  assert.ok(last.endsWith(`${core.ANNOUNCEMENT_NOTE}\n\nThe recording stopped here, so this is the end of the lecture so far.`));
+  // The instructions' sample is a note the app reads as an announcement, and it
+  // never mentions a note type the app doesn't know.
+  const [sample] = new core.BlockStream().push(core.ANNOUNCEMENT_NOTE.match(/<note[\s\S]*?<\/note>/)[0]);
+  assert.match(sample.markup, /^<note type="announcement" kind="exam" date="YYYY-MM-DD" at="mm:ss"/);
+  assert.ok(core.NOTE_TYPES.includes('announcement'));
+  // The system prompt doesn't change (it keeps such news "as a tip", which this overrides).
+  assert.match(core.SYSTEM_PROMPT, /an exam's date, room or topics, a due date\) as a tip\./);
+  assert.match(core.ANNOUNCEMENT_NOTE, /write an announcement note for it, not a tip/);
+  assert.ok(!core.SYSTEM_PROMPT.includes('announcement'));
+  // Once one is on the page, a word that can move it is enough.
+  const listed = [{ title: 'S', current: true, notes: [{ id: 'n5', type: 'announcement', title: 'Quiz', gist: 'quiz, 2026-12-11: x' }] }];
+  const later = (text) => core.buildUpdatePrompt({ outline: listed, items: [{ start: 5, text }] });
+  for (const text of ["Let's push that to Monday.", "We're moving it.", 'It got postponed.', "It's in room 120 now.", "Let's make that the 18th instead.", "Let's do it on December 16th."]) {
+    assert.ok(later(text).endsWith(core.ANNOUNCEMENT_NOTE), text);
+    assert.ok(!prompt(text).includes(core.ANNOUNCEMENT_NOTE), `not before there's one: ${text}`);
+  }
+  assert.ok(!later('The collector walks the heap.').includes(core.ANNOUNCEMENT_NOTE));
+  assert.ok(!later('You may notice the heap grows.').includes(core.ANNOUNCEMENT_NOTE), '"may" is a verb, not a month');
+  for (const text of ['Different time, 3:30.', 'Now it is at noon.', 'Pushed back a day.', 'It moved a day later.']) assert.ok(later(text).endsWith(core.ANNOUNCEMENT_NOTE), `a change of time: ${text}`);
+  // The end of the stretch before counts as a change too ("Oh, and about Friday." then "Scratch that, it's off.").
+  assert.ok(core.buildUpdatePrompt({ outline: listed, before: 'Oh, and about Friday.', items: [{ start: 5, text: "Scratch that, it's off." }] }).endsWith(core.ANNOUNCEMENT_NOTE));
+});
+
+test('the model gets the lecture date and every announcement on the page', () => {
+  const ann = (id, title, gist) => ({ id, type: 'announcement', title, gist });
+  const outline = [
+    { title: 'Intro', current: false, notes: [ann('n1', 'Final exam', 'exam, 2026-12-16: • 10:30 am, in this room')] },
+    { title: 'Pointers', current: false, notes: [{ id: 'n2', type: 'summary', title: 'Pointers', gist: 'x' }] },
+    { title: 'Garbage collection', current: true, notes: [ann('n3', 'Quiz: garbage collection', 'quiz, 2026-12-11: Mark and sweep')] },
+  ];
+  const prompt = core.buildUpdatePrompt({ outline, items: [{ start: 1848, text: 'Quiz moves to Monday.' }], date: new Date(2026, 11, 7, 23, 30) });
+  assert.ok(prompt.startsWith('Lecture date: Monday, 2026-12-07\n\nNotes so far'), prompt.slice(0, 60));
+  // The outline lists only titles for the first section; the announcements list has them all.
+  assert.match(prompt, /\(1 notes: Final exam\)/);
+  assert.match(prompt, /Announcements so far:\n {2}\[n1\] announcement "Final exam": exam, 2026-12-16: • 10:30 am, in this room\n {2}\[n3\] announcement "Quiz: garbage collection": quiz, 2026-12-11: Mark and sweep\n\nNew transcript/);
+  // No date, or nothing announced: neither line.
+  const plain = core.buildUpdatePrompt({ outline: [outline[1]], items: [{ start: 0, text: 'Hi.' }] });
+  assert.ok(!plain.includes('Lecture date') && !plain.includes('Announcements so far'));
+  assert.equal(core.buildUpdatePrompt({ outline: [], items: [{ start: 0, text: 'Hi.' }], date: '2026-12-08' }).split('\n')[0], 'Lecture date: Tuesday, 2026-12-08');
+  assert.ok(!core.buildUpdatePrompt({ outline: [], items: [{ start: 0, text: 'Hi.' }], date: 'soon' }).includes('Lecture date'));
+});
+
+test('days and times as announcements read them', () => {
+  assert.equal(core.parseDay('2026-12-16'), '2026-12-16');
+  assert.equal(core.parseDay(' 2026-12-16 10:30'), '2026-12-16');
+  assert.equal(core.parseDay('2026-12-16T10:30'), '2026-12-16');
+  assert.equal(core.parseDay('2026-1-5'), '2026-01-05');
+  for (const bad of ['2026-02-30', '2026-13-01', '12/16/2026', 'Wednesday', '', null, undefined, '2026-12-160']) assert.equal(core.parseDay(bad), '', String(bad));
+  assert.deepEqual(core.dayParts('2026-12-16'), { weekday: 'Wed', month: 'Dec', day: 16 });
+  assert.equal(core.dayParts('nope'), null);
+  assert.equal(core.formatDay('2027-01-01'), 'Fri, Jan 1');
+  assert.equal(core.formatDay(''), '');
+  assert.equal(core.describeDay('2028-02-29'), 'Tuesday, 2028-02-29');
+  assert.equal(core.describeDay(new Date(NaN)), '');
+  assert.equal(core.parseClock('31:05'), 1865);
+  assert.equal(core.parseClock('[1:02:33]'), 3753);
+  assert.equal(core.parseClock('31'), null);
+  assert.equal(core.parseClock(''), null);
+});
+
+test("an announcement quotes the instructor's own words, near where the model pointed", () => {
+  const words = core.announcementWords({ title: 'Final exam', text: '10:30 am, in this room. Everything since the midterm. One page of notes, both sides.', kind: 'exam', date: '2026-12-16' });
+  assert.match(words, /Wednesday December 16/);
+  const lines = [
+    { start: 1830, text: 'So that is reference counting.' },
+    { start: 1865, text: 'Okay, here is the plan. The final is Wednesday the 16th at 10:30, in this room. Let me find my coffee. You can bring one page of notes, both sides. Any questions?' },
+    { start: 1902, text: 'It covers everything since the midterm.' },
+    { start: 1950, text: 'Back to the heap. The final step of the collector sweeps.' },
+  ];
+  // The line at "31:05" and the one after: the sentences about the exam, with "…" for the one left out.
+  assert.deepEqual(core.quoteFor(lines, { at: '31:05', words }), {
+    at: 1865,
+    text: 'The final is Wednesday the 16th at 10:30, in this room. … You can bring one page of notes, both sides. … It covers everything since the midterm.',
+  });
+  // A time between lines means the line before it; none at all, every line.
+  assert.equal(core.quoteFor(lines, { at: '31:20', words }).at, 1865);
+  assert.equal(core.quoteFor(lines, { words: 'quiz' }), null, 'nothing in common: no quote rather than the wrong words');
+  assert.match(core.quoteFor(lines, { at: '', words }).text, /^The final is Wednesday/);
+  // Too long for `max`: the best sentences that fit, then cut with "…".
+  assert.equal(core.quoteFor(lines, { at: '31:05', words, max: 60 }).text, 'The final is Wednesday the 16th at 10:30, in this room.');
+  const long = core.quoteFor([{ start: 5, text: `The final is long ${'and long '.repeat(40)}.` }], { words, max: 50 }).text;
+  assert.ok(long.length <= 50 && long.endsWith('…'), long);
+  // A student's line isn't the instructor's words, unless it's all there is.
+  const asked = [
+    { start: 140, text: 'And the midterm is next Tuesday. Bring a pencil.' },
+    { start: 161, text: 'Is the midterm multiple choice?', speaker: 'Student 5' },
+    { start: 164, text: 'Mostly multiple choice on the midterm.' },
+  ];
+  const midterm = core.announcementWords({ title: 'Midterm', text: 'Next Tuesday. Mostly multiple choice. Bring a pencil.', kind: 'exam', date: '2026-10-13' });
+  assert.equal(core.quoteFor(asked, { at: '02:20', words: midterm }).text, 'And the midterm is next Tuesday. Bring a pencil. Mostly multiple choice on the midterm.');
+  assert.equal(core.quoteFor(asked.slice(1, 2), { words: midterm }).text, 'Is the midterm multiple choice?');
+  assert.equal(core.quoteFor([], { words }), null);
+  assert.equal(core.quoteFor(undefined, { words }), null);
+  assert.equal(core.quoteFor([{ start: 5, text: '   ' }], { words }), null);
+  // Whisper's noise ("...") has no sentences: no quote, and nothing thrown.
+  assert.equal(core.quoteFor([{ start: 5, text: '...' }, { start: 9, text: '… …' }], { at: '00:05', words }), null);
+  assert.equal(core.quoteFor([{ start: 5, text: '...' }, { start: 9, text: 'The final is Wednesday.' }], { at: '00:05', words }).text, 'The final is Wednesday.');
+  // A time past the stretch, or one that points away from the announcement: the whole stretch is searched.
+  const gc = [
+    { start: 1800, text: 'Okay so the heap.' },
+    { start: 1848, text: 'Short quiz on Friday on garbage collection.' },
+    { start: 1900, text: 'Back to pointers now. Pointers are addresses.' },
+  ];
+  const quizWords = core.announcementWords({ title: 'Quiz: garbage collection', text: 'Friday.', kind: 'quiz', date: '2026-12-11' });
+  for (const at of ['59:00', '30:00', '31:40']) assert.equal(core.quoteFor(gc, { at, words: quizWords })?.text, 'Short quiz on Friday on garbage collection.', at);
+});
+
+test('an announcement being rewritten comes with its format and the lecture date', () => {
+  const edit = core.buildEditPrompt({ instruction: "It's the 18th", note: '<note type="announcement" kind="quiz" date="2026-12-11" title="Quiz 3"><p>x</p></note>', section: 'GC', announcement: true, date: '2026-12-07' });
+  assert.match(edit, /^The student wants this note changed: "It's the 18th"\n\nLecture date: Monday, 2026-12-07\n\nSection: GC/);
+  assert.ok(edit.includes(core.ANNOUNCEMENT_FORMAT));
+  const plain = core.buildEditPrompt({ instruction: 'Shorter', note: '<note type="tip" title="T"><p>x</p></note>', section: 'GC', date: '2026-12-07' });
+  assert.ok(!plain.includes('Lecture date') && !plain.includes('announcement'));
+  assert.ok(!core.buildEditPrompt({ instruction: 'x', note: 'n', section: 's', announcement: true }).includes('Lecture date'), 'no lecture date: none');
+});
+
+test('a quote keeps whole sentences: times, numbers and abbreviations', () => {
+  assert.deepEqual(core.splitSentences('Project 4 is due Sunday at 11:59 p.m. on Canvas. It is worth 12.5 percent of your grade.'), [
+    'Project 4 is due Sunday at 11:59 p.m. on Canvas.',
+    'It is worth 12.5 percent of your grade.',
+  ]);
+  assert.deepEqual(core.splitSentences('The midterm covers chapters 3.1 to 6.4, e.g. hashing. Dr. Smith will proctor it on Oct. 15 in room 2.104.'), [
+    'The midterm covers chapters 3.1 to 6.4, e.g. hashing.',
+    'Dr. Smith will proctor it on Oct. 15 in room 2.104.',
+  ]);
+  assert.deepEqual(core.splitSentences('Due at 11:59 p.m. Submit it on Canvas! Okay... “Next” one? ...'), ['Due at 11:59 p.m. Submit it on Canvas!', 'Okay...', '“Next” one? ...']);
+  // A lone letter ends a sentence ("row A."); a dotted abbreviation doesn't ("U.S.").
+  assert.deepEqual(core.splitSentences('T1 locks row A and waits for row B. T2 locks row B and waits for row A. Neither can move. The U.S. History exam is Monday.'), [
+    'T1 locks row A and waits for row B.',
+    'T2 locks row B and waits for row A.',
+    'Neither can move.',
+    'The U.S. History exam is Monday.',
+  ]);
+  assert.deepEqual(core.splitSentences('There is no. Of course. I am. Here at 2 pm. Then more.'), ['There is no.', 'Of course.', 'I am.', 'Here at 2 pm.', 'Then more.']);
+  assert.deepEqual(core.splitSentences('The exam is on the 1st. Bring a pencil. Then he sat. Then the sun. Okay.'), ['The exam is on the 1st.', 'Bring a pencil.', 'Then he sat.', 'Then the sun.', 'Okay.']);
+  assert.deepEqual(core.splitSentences('Final is on Mar. 3. Be there.'), ['Final is on Mar. 3.', 'Be there.'], '"Mar." before a number is March');
+  const words = core.announcementWords({ title: 'Project 4', text: 'Due Sunday at 11:59 pm on Canvas. Worth 12.5%.', kind: 'project', date: '2026-12-13' });
+  assert.equal(
+    core.quoteFor([{ start: 1830, text: 'Project 4 is due Sunday at 11:59 p.m. on Canvas. It is worth 12.5 percent of your grade.' }], { at: '30:30', words }).text,
+    'Project 4 is due Sunday at 11:59 p.m. on Canvas. It is worth 12.5 percent of your grade.',
+  );
+});
+
+test("an announcement's day must fit the lecture's", () => {
+  assert.equal(core.isoDay(new Date(2026, 11, 7, 23, 59)), '2026-12-07');
+  assert.equal(core.isoDay('2026-12-07'), '2026-12-07');
+  assert.equal(core.isoDay('nope'), '');
+  assert.ok(core.plausibleDay('2026-12-11', '2026-12-07'));
+  assert.ok(core.plausibleDay('2026-12-06', '2026-12-07'), 'a day of slack');
+  assert.ok(!core.plausibleDay('2026-12-05', '2026-12-07'), 'before the lecture');
+  assert.ok(!core.plausibleDay('2025-12-11', '2026-12-07'), 'a wrong year');
+  assert.ok(core.plausibleDay('2027-05-01', '2026-12-07'), 'next semester');
+  assert.ok(!core.plausibleDay('2028-02-01', '2026-12-07'), 'more than about a year on');
+  assert.ok(core.plausibleDay('2026-12-11', ''), 'no lecture day: any real day');
+  assert.ok(!core.plausibleDay('', '2026-12-07'));
+});
+
+test('attributes are read in order, so a title holding "update=" is just a title', () => {
+  const [a, b] = new core.BlockStream().push('<note type="announcement" title="How to update=n9 your code" kind="quiz"><p>x</p></note><note title=\'Final\' update=n3><p>y</p></note>');
+  assert.ok(!('update' in a));
+  assert.equal(b.update, 'n3');
+  const [c] = new core.BlockStream().push('<note type="diagram" title="redraw=&quot;n2&quot; vs repaint"><node id="a">A</node></note>');
+  assert.ok(!('redraw' in c));
+});
+
+test('a request says the lecture date, and its blocks say what each line said', async () => {
+  const { engine, items, blocks, requests } = engineWith({ answers: ['<note type="tip" title="T"><p>x</p></note>'], date: '2026-12-07' });
+  engine.setEnabled(true);
+  for (let i = 0; i < 5; i++) {
+    items.push(sentence(i));
+    engine.poke(0);
+  }
+  assert.ok(requests[0].prompt.startsWith('Lecture date: Monday, 2026-12-07\n'));
+  requests[0].finish();
+  await settle();
+  assert.deepEqual(blocks[0].source.lines, items.map((item) => ({ start: item.start, text: item.text, speaker: '' })));
+  assert.equal(blocks[0].source.day, '2026-12-07', 'the day the model was given, to check its dates against');
 });
 
 test('a diagram grows with the boxes and arrows the model adds to it', () => {

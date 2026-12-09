@@ -1774,9 +1774,15 @@ function startPlayback(seconds) {
 }
 
 function playParagraph(paragraph) {
+  playFrom(paragraph.start);
+}
+
+// Plays the recording from `seconds` in the transcript (a paragraph's time, or
+// an announcement's quote on the notes page).
+function playFrom(seconds) {
   if (mode !== 'idle' || startingInput) toast('Stop transcribing to play the recording.');
-  else if (!transcriber.recording.length || paragraph.start < transcript.offset) toast('There’s no recording of this part. Recordings aren’t saved with lectures.');
-  else startPlayback(paragraph.start);
+  else if (!transcriber.recording.length || seconds < transcript.offset) toast('There’s no recording of this part. Recordings aren’t saved with lectures.');
+  else startPlayback(seconds);
 }
 
 function renderPlayer() {
@@ -3127,6 +3133,17 @@ function notesItems() {
   return items;
 }
 
+// The day the lecture was given, so the notes can turn "Friday" into a date.
+// Recorded here: the day it was recorded. From a file (a transcript, or a
+// recording transcribed later): the day its name gives (lecture-2026-12-07….txt,
+// or a voice memo's "20261207 111241"), or else none, since the day it's
+// opened may be weeks later (the model then leaves dates out).
+function lectureDay() {
+  if (!transcript.source) return transcript.startedAt || lecture.created || new Date();
+  const [, y, m, d] = /(?:^|\D)(20\d\d)-?(\d\d)-?(\d\d)(?!\d)/.exec(transcript.source) || [];
+  return y ? NotesCore.parseDay(`${y}-${m}-${d}`) : '';
+}
+
 // Which AI account writes the notes: the one picked in Settings if it's signed
 // in, or else whichever is (the main process decides the same way).
 function notesAccount() {
@@ -3153,6 +3170,8 @@ const board = new Notes.Board({
   },
   onShowSource: (note) => showSource(note),
   onHoverSource: (note) => markSource(note),
+  onPlayAt: (seconds) => playFrom(seconds),
+  getDay: () => lectureDay(),
   requestEdit: (request) => {
     if (!notesAccount()) return Promise.reject(new Error('sign in to Claude or ChatGPT in Settings first.'));
     return askNotesModel(request);
@@ -3166,6 +3185,7 @@ const notesEngine = new NotesCore.NotesEngine({
   request: askNotesModel,
   getItems: notesItems,
   getOutline: () => board.outline(),
+  getDate: lectureDay,
   onBlock: (block, source) => board.addBlock(block, source),
   timers: window,
 });

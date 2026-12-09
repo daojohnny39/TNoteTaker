@@ -110,7 +110,7 @@ Sometimes the student asks a question about one note. Then reply with one questi
 
 Reply with the markup only: no Markdown, no code fences, no comments.`;
 
-  const NOTE_TYPES = ['summary', 'definition', 'steps', 'equation', 'diagram', 'chart', 'table', 'code', 'example', 'tip', 'question'];
+  const NOTE_TYPES = ['summary', 'definition', 'steps', 'equation', 'diagram', 'chart', 'table', 'code', 'example', 'tip', 'question', 'announcement'];
 
   const pad2 = (n) => String(n).padStart(2, '0');
   function formatTime(seconds) {
@@ -193,20 +193,80 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
 
   const keyOf = (item) => item.ref ?? item;
 
-  function buildUpdatePrompt({ outline, before = '', items, final = false }) {
-    const parts = [`Notes so far (newest last):\n${describeOutline(outline)}`];
+  // How to write an announcement (an exam, quiz or project). The system prompt
+  // doesn't teach it: measured on Haiku (2026-12-08, 5 runs on each of the
+  // test lectures), every way of adding it there cut the share of notes drawn
+  // by about 4 points, wherever it was placed, and changing its "as a tip"
+  // made Haiku file office hours as announcements. So an update carries
+  // ANNOUNCEMENT_NOTE only when the transcript gives a cue (announcementCue),
+  // which most stretches of a lecture don't: then drawings stayed as they
+  // were. Without one, news of an exam is written as a tip, as before.
+  const ANNOUNCEMENT_FORMAT = `<note type="announcement" kind="exam" date="YYYY-MM-DD" at="mm:ss" title="…"><ul><li>…</li></ul></note>
+kind: exam (also a midterm, final, test, or a review session for one), quiz, or project (also homework, a problem set, lab, paper or essay). date: its day as YYYY-MM-DD, counted from the lecture date ("Friday" is the next Friday after it); leave date out if no clear day is given, or there's no lecture date. at: the time of the transcript line that says it. title: what it is, not when (the app shows the day). The text: what to know or do, in 1 to 3 short bullets, with the time if given.`;
+  const ANNOUNCEMENT_NOTE = `This stretch may have news about an exam, quiz or project. If the instructor announces anything about one (its day or due date, room, topics, what to bring or hand in, a change to any of that, or just that one is coming), write an announcement note for it, not a tip:
+${ANNOUNCEMENT_FORMAT}
+If it's one listed under "Announcements so far" and something about it is new, write it again, whole and up to date, always with its date (the new one if the day moved), and update="n5" (its id). A hint about an idea ("this is on the exam") is a tip; grades, a story about an old exam, office hours and readings are not announcements.`;
+
+  // The cue. A word that announcements use and little else does
+  // (ANNOUNCEMENT_WORD) is enough. One that lectures also use for other things
+  // ("project", "assignment", "test", "the final", "paper"; ANNOUNCEMENT_MAYBE)
+  // counts only with a day or a word of logistics in the same line
+  // (ANNOUNCEMENT_WHEN): in a software-testing lecture, "test" is on a third of
+  // the lines. Once there's an announcement on the page, a word that can move
+  // one (ANNOUNCEMENT_CHANGE: "let's make that the 18th instead") is enough.
+  const ANNOUNCEMENT_WORD = /\b(exams?|examinations?|quiz(?:zes)?|midterms?|final exams?|finals|take-homes?|homeworks?|hw ?\d+|problem sets?|psets?|review sessions?|deadlines?|due(?! to\b)|essays?|gradescope)\b/i;
+  const ANNOUNCEMENT_MAYBE =
+    /\b(projects?|assignments?|the final|tests?|labs?|lab reports?|papers?|presentations?|take homes?|(?:turn|hand)(?: (?:it|them|this|that|these|those|your|the|all)(?: \w+){0,2})? in|submit\w*|upload\w*)\b/i;
+  const DAYS = 'mondays?|tuesdays?|wednesdays?|thursdays?|fridays?|saturdays?|sundays?|tomorrow|tonight';
+  // A date: "December 16", "the 17th", "in two weeks". (A month alone isn't one: "may", "march".)
+  const DATES = '(?:january|february|march|april|may|june|july|august|september|october|november|december) (?:the )?\\d{1,2}|\\d{1,2}(?:st|nd|rd|th)|(?:a|one|two|three|four|\\d) weeks?';
+  const ANNOUNCEMENT_WHEN = new RegExp(
+    `\\b(${DAYS}|${DATES}|next (?:week|class|time)|this week|\\d{1,2}:\\d\\d|by (?:\\d|noon|midnight)|(?:start|end|beginning) of (?:class|lab|lecture)|midnight|posted|canvas|room|in class|bring|open book|closed book|chapters?|points|worth|percent|due(?! to\\b))\\b`,
+    'i',
+  );
+  const ANNOUNCEMENT_CHANGE = new RegExp(
+    `\\b(${DAYS}|${DATES}|next week|\\d{1,2}:\\d\\d|noon|a day (?:later|earlier)|mov(?:e|ed|es|ing)|postpon\\w*|reschedul\\w*|cancel\\w*|delay\\w*|extend\\w*|extension|instead|push(?:ed|ing)? (?:it |that )?back|push(?:ed|ing)? (?:it|that)|room)\\b`,
+    'i',
+  );
+  function announcementCue(text, { listed = false } = {}) {
+    return ANNOUNCEMENT_WORD.test(text) || (ANNOUNCEMENT_MAYBE.test(text) && ANNOUNCEMENT_WHEN.test(text)) || (listed && ANNOUNCEMENT_CHANGE.test(text));
+  }
+  const CUE_BEFORE = 200; // the end of the text before: "Okay, about the quiz." then the news
+
+  // Every announcement on the page, whatever its section, so the model can
+  // update one said long ago (the outline keeps only the last two sections').
+  function describeAnnouncements(outline) {
+    const notes = (outline || []).flatMap((section) => section.notes.filter((n) => n.type === 'announcement'));
+    return notes.map((n) => `  [${n.id}] announcement "${oneLine(n.title)}": ${clip(oneLine(n.gist), 300)}`).join('\n');
+  }
+
+  function buildUpdatePrompt({ outline, before = '', items, final = false, date = null }) {
+    const parts = [];
+    const day = describeDay(date);
+    if (day) parts.push(`Lecture date: ${day}`);
+    parts.push(`Notes so far (newest last):\n${describeOutline(outline)}`);
+    const announcements = describeAnnouncements(outline);
+    if (announcements) parts.push(`Announcements so far:\n${announcements}`);
     if (before) parts.push(`Transcript just before this (already covered by the notes):\n"…${oneLine(before)}"`);
     parts.push(`New transcript (write notes on this):\n${describeItems(items)}`);
+    const listed = Boolean(announcements);
+    if (items.some((item) => announcementCue(item.text, { listed })) || announcementCue(String(before).slice(-CUE_BEFORE), { listed })) parts.push(ANNOUNCEMENT_NOTE);
     if (final) parts.push('The recording stopped here, so this is the end of the lecture so far.');
     return parts.join('\n\n');
   }
 
-  function buildEditPrompt({ instruction, note, section, source }) {
+  // `announcement`: the note is one (an exam, quiz or project), so the model
+  // gets its format, which the system prompt doesn't teach, and the lecture
+  // date (`date`) to count a day from.
+  function buildEditPrompt({ instruction, note, section, source, announcement = false, date = null }) {
+    const day = describeDay(date);
     return [
       `The student wants this note changed: "${oneLine(instruction)}"`,
+      announcement && day ? `Lecture date: ${day}` : '',
       `Section: ${oneLine(section) || 'Untitled'}`,
       `The note now:\n${note}`,
       source ? `What the instructor said when this note was written:\n"${oneLine(source)}"` : '',
+      announcement ? `It's an announcement: news about an exam, quiz or project. Unless the student asks for another format, keep it one:\n${ANNOUNCEMENT_FORMAT}` : '',
       'Reply with the new version of the note: one <note>, or a few if the student asks to split it. Keep its format unless the student asks for another.',
     ]
       .filter(Boolean)
@@ -229,6 +289,178 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
   const countSentences = (text) => (oneLine(text).match(/[.?!]+["')\]]?(?=\s|$)/g) || []).length;
 
   // ---------------------------------------------------------------------------
+  // Announcements (an exam, quiz or project): their days, and the instructor's
+  // own words about them.
+
+  const WEEKDAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+  const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+  const ANNOUNCEMENT_KINDS = ['exam', 'quiz', 'project'];
+
+  const utcDay = (iso) => {
+    const [y, m, d] = iso.split('-').map(Number);
+    return new Date(Date.UTC(y, m - 1, d));
+  };
+
+  // "2026-12-16" from what the model wrote ("2026-12-16", "2026-12-16 10:30",
+  // "2026-12-16T10:30"), or '' unless it's a real day.
+  function parseDay(text) {
+    const m = /^\s*(\d{4})-(\d{1,2})-(\d{1,2})(?=$|[\sT,])/.exec(String(text ?? ''));
+    if (!m) return '';
+    const iso = `${m[1]}-${pad2(+m[2])}-${pad2(+m[3])}`;
+    const date = utcDay(iso);
+    return date.getUTCMonth() === +m[2] - 1 && date.getUTCDate() === +m[3] ? iso : '';
+  }
+
+  // A day's parts to show: { weekday: 'Wed', month: 'Dec', day: 16 }, or null.
+  function dayParts(day) {
+    const iso = parseDay(day);
+    if (!iso) return null;
+    const date = utcDay(iso);
+    return { weekday: WEEKDAYS[date.getUTCDay()].slice(0, 3), month: MONTHS[date.getUTCMonth()].slice(0, 3), day: date.getUTCDate() };
+  }
+
+  // "Wed, Dec 16", or ''.
+  function formatDay(day) {
+    const p = dayParts(day);
+    return p ? `${p.weekday}, ${p.month} ${p.day}` : '';
+  }
+
+  // "YYYY-MM-DD" for a Date (its day where the student is) or a day as text; '' for neither.
+  function isoDay(date) {
+    return date instanceof Date && Number.isFinite(date.getTime())
+      ? `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`
+      : parseDay(date);
+  }
+
+  // The lecture's day as the model gets it, "Thursday, 2026-10-08".
+  function describeDay(date) {
+    const iso = isoDay(date);
+    return iso ? `${WEEKDAYS[utcDay(iso).getUTCDay()]}, ${iso}` : '';
+  }
+
+  // Whether an announcement's day can be right for a lecture given on
+  // `lectureDay`: not before it (a day's slack), nor more than about a year
+  // after (a wrong year). With no lecture day, any real day.
+  function plausibleDay(day, lectureDay) {
+    const d = parseDay(day);
+    const l = parseDay(lectureDay);
+    if (!d || !l) return Boolean(d);
+    const days = (utcDay(d) - utcDay(l)) / 86_400_000;
+    return days >= -1 && days <= 400;
+  }
+
+  // "31:05" or "1:02:33" (as the transcript lines show it) in seconds, or null.
+  function parseClock(text) {
+    const m = /^\s*\[?(?:(\d+):)?(\d{1,2}):(\d{2})\]?\s*$/.exec(String(text ?? ''));
+    return m ? Number(m[1] || 0) * 3600 + Number(m[2]) * 60 + Number(m[3]) : null;
+  }
+
+  // Words that say nothing about which sentence is the announcement.
+  const QUOTE_SKIP = new Set(
+    ('the and for that this with you your are was were will would can could have has had not but all any its our out about just what when then than there '
+      + 'they them their going gonna want get got okay yeah right well also some one now here like know think sure really thing things lot let because '
+      + 'from into over more very much which who how why say said see did does doing been being '
+      + 'its it’s that’s we’re you’re i’m don’t isn’t won’t we’ll you’ll').split(' '),
+  );
+  const quoteWords = (text) =>
+    (String(text).toLowerCase().match(/[\p{L}\p{N}’']+/gu) || [])
+      .map((w) => w.replace(/^(\d+)(st|nd|rd|th)$/, '$1').replace(/['’]s$/, ''))
+      .filter((w) => (w.length >= 3 || /^\d+$/.test(w)) && !QUOTE_SKIP.has(w));
+  const sameStem = (a, b) => {
+    const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+    return short === long || (short.length >= 4 && long.startsWith(short) && long.length - short.length <= 3);
+  };
+  const KIND_WORDS = { exam: 'exam final midterm test review', quiz: 'quiz', project: 'project assignment homework due submit' };
+
+  // The words a sentence about this announcement would likely share with it:
+  // its title and text, its kind, and its day ("Wednesday", "December", "16").
+  function announcementWords({ title = '', text = '', kind = '', date = '' }) {
+    const iso = parseDay(date);
+    const day = iso ? `${WEEKDAYS[utcDay(iso).getUTCDay()]} ${MONTHS[utcDay(iso).getUTCMonth()]} ${utcDay(iso).getUTCDate()}` : '';
+    return [title, text, KIND_WORDS[kind] || '', day].join(' ');
+  }
+
+  // The sentences in a line of transcript. One ends at ".", "?", "!" or "…" (and
+  // a closing quote or bracket) followed by a capital, a digit or an opening
+  // quote, or at the end; not inside a number ("12.5", "2.104"), before a word in
+  // lower case ("e.g. hashing"), or after an abbreviation: one with a dot inside
+  // ("p.m. Submit", "U.S. History") or a known one ("Dr. Smith", "Oct. 15"; "Mar. 3"
+  // but "he sat. Then"), but not a lone letter ("row A. Then") or a number ("the
+  // 1st. Bring"). Only sentences with a letter or a digit count.
+  const ABBREVIATIONS = new Set(
+    'mr mrs ms dr prof st vs etc ch fig approx jan feb apr jun jul aug sep sept oct nov dec mon tue tues thu thur thurs fri'.split(' '),
+  );
+  const WORD_ABBREVIATIONS = new Set(['mar', 'wed', 'sat', 'sun']); // words too: abbreviations only before a number ("Mar. 3")
+  function splitSentences(text) {
+    const line = oneLine(text);
+    const out = [];
+    let from = 0;
+    for (const m of line.matchAll(/[.?!…]+["')\]”’]?(?=\s+["'“‘(]?[\p{Lu}\p{N}]|\s*$)/gu)) {
+      const word = (/([\p{L}\p{N}.]+)$/u.exec(line.slice(from, m.index))?.[1] || '').toLowerCase();
+      const end = m.index + m[0].length;
+      const beforeNumber = /^\s+\d/.test(line.slice(end));
+      if (m[0] === '.' && end < line.length && !/\d/.test(word) && (word.includes('.') || ABBREVIATIONS.has(word) || (beforeNumber && WORD_ABBREVIATIONS.has(word)))) continue;
+      out.push(line.slice(from, end).trim());
+      from = end;
+    }
+    out.push(line.slice(from).trim());
+    return out.filter((sentence) => /[\p{L}\p{N}]/u.test(sentence));
+  }
+
+  // What the instructor said, quoted from the stretch of transcript an
+  // announcement came from (`lines`: [{ start, text, speaker }], NotesEngine's
+  // source.lines; a student's lines, which have a speaker, only if there's
+  // nothing else). First the line at `at` (the model's "31:05") and the one
+  // after it; if nothing there shares words with the announcement (`words`), or
+  // `at` names no line in the stretch, every line. Of those, the sentences that
+  // share the most words with it, at least a third as many as the best one, in
+  // order, best first if they don't all fit in `max` characters, with "…" where
+  // some were left out between them. Nothing shares a word: no quote (a quote
+  // of the wrong words would be worse). Returns { at: seconds, text } or null.
+  const QUOTE_MAX = 240;
+  const QUOTE_SLACK = 90; // seconds a stretch's last line may run past its start
+  function quoteFor(lines, { at = '', words = '', max = QUOTE_MAX } = {}) {
+    const said = (lines || []).filter((line) => /[\p{L}\p{N}]/u.test(String(line?.text ?? '')) && Number.isFinite(line.start));
+    const instructor = said.filter((line) => !line.speaker);
+    const list = instructor.length ? instructor : said;
+    const keys = quoteWords(words);
+    if (!list.length || !keys.length) return null;
+    const scored = (some) => {
+      const sentences = some.flatMap((line) => splitSentences(line.text).map((text) => ({ text, start: line.start })));
+      sentences.forEach((s, i) => {
+        s.i = i;
+        s.score = quoteWords(s.text).filter((w) => keys.some((k) => sameStem(w, k))).length;
+      });
+      // A sentence that shares much less than the best one does is likely about something else.
+      const best = Math.max(0, ...sentences.map((s) => s.score));
+      return sentences.filter((s) => s.score > 0 && s.score >= best / 3);
+    };
+    const t = parseClock(at);
+    let from = -1;
+    if (t !== null && t <= list.at(-1).start + QUOTE_SLACK) {
+      from = list.findIndex((line) => formatTime(line.start) === formatTime(t));
+      if (from === -1) from = list.findLastIndex((line) => line.start <= t + 1);
+    }
+    let candidates = from === -1 ? [] : scored(list.slice(from, from + 2));
+    if (!candidates.length) candidates = scored(list);
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => b.score - a.score || a.i - b.i);
+    const picked = [];
+    let length = 0;
+    for (const s of candidates) {
+      if (picked.length && length + s.text.length + 3 > max) continue; // a shorter one further down may still fit
+      picked.push(s);
+      length += s.text.length + 3;
+    }
+    picked.sort((a, b) => a.i - b.i);
+    let text = '';
+    picked.forEach((s, k) => {
+      text += k === 0 ? s.text : s.i === picked[k - 1].i + 1 ? ` ${s.text}` : ` … ${s.text}`;
+    });
+    return { at: picked[0].start, text: clip(text, max) };
+  }
+
+  // ---------------------------------------------------------------------------
   // Picking blocks out of the model's answer as it streams in. A block counts
   // once its closing tag has arrived:
   //   { kind: 'section', title }
@@ -236,6 +468,8 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
   //   { kind: 'note', markup, redraw } one with redraw="n3": a drawing to put in
   //                                    place of text note n3 (NotesEngine adds
   //                                    `seen`, the outline the model was sent)
+  //   { kind: 'note', markup, update } an announcement with update="n5": the
+  //                                    new version of announcement n5
   //   { kind: 'add', to, markup }     the whole <add …>…</add>
 
   const BLOCK_START = /<(section|note|add)\b/i;
@@ -289,9 +523,13 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
     }
   }
 
+  // An attribute of an opening tag. The tag's name="value" pairs are read in
+  // order, so a value that holds "update=…" (a title, say) isn't taken for one.
   function attr(openTag, name) {
-    const match = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, 'i').exec(openTag);
-    return match ? decodeEntities(match[1] ?? match[2] ?? match[3] ?? '') : '';
+    const wanted = name.toLowerCase();
+    const pairs = String(openTag).replace(/^<\s*[^\s>]+/, '').matchAll(/([^\s=>/"']+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>"']+))/g);
+    for (const m of pairs) if (m[1].toLowerCase() === wanted) return decodeEntities(m[2] ?? m[3] ?? m[4] ?? '');
+    return '';
   }
 
   function toBlock(tag, raw) {
@@ -304,6 +542,8 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
       const to = attr(open, 'to');
       return to ? { kind: 'add', to, markup: raw } : null;
     }
+    const update = oneLine(attr(open, 'update'));
+    if (update) return { kind: 'note', markup: raw, update };
     const redraw = oneLine(attr(open, 'redraw'));
     return redraw ? { kind: 'note', markup: raw, redraw } : { kind: 'note', markup: raw };
   }
@@ -361,10 +601,11 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
   const RETRY_MS = [3000, 10_000, 30_000];
 
   class NotesEngine {
-    constructor({ request, getItems, getOutline, onBlock, onState, timers = root }) {
+    constructor({ request, getItems, getOutline, getDate = null, onBlock, onState, timers = root }) {
       this.request = request; // async ({ prompt, onText, signal }) => text
       this.getItems = getItems;
       this.getOutline = getOutline;
+      this.getDate = getDate; // the lecture's day (a Date or "YYYY-MM-DD"), for announcements' dates
       this.onBlock = onBlock; // (block, { start, end, text }) => void
       this.onState = onState;
       this.timers = timers;
@@ -496,11 +737,20 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
         .join(' ')
         .slice(-BEFORE_CHARS);
       const outline = this.getOutline();
-      const prompt = buildUpdatePrompt({ outline, before, items, final });
+      const day = isoDay(this.getDate?.());
+      const prompt = buildUpdatePrompt({ outline, before, items, final, date: day });
       // A redraw may replace only a note the model saw whole: the outline it was sent.
       const seen = describeOutline(outline);
-      // `parts` says exactly which stretches the notes came from.
-      const source = { start: items[0].start, end: last.end, text: items.map((item) => item.text).join(' '), parts: items.map(keyOf) };
+      // `parts` says exactly which stretches the notes came from, and `lines`
+      // what each said and when (an announcement quotes the instructor from them).
+      const source = {
+        start: items[0].start,
+        end: last.end,
+        text: items.map((item) => item.text).join(' '),
+        parts: items.map(keyOf),
+        lines: items.map((item) => ({ start: item.start, text: item.text, speaker: item.speaker || '' })),
+        day, // the lecture date the model was given, or ''
+      };
       const generation = this.generation;
       const abort = new AbortController();
       this.abort = abort;
@@ -1501,10 +1751,24 @@ Reply with the markup only: no Markdown, no code fences, no comments.`;
     NOTE_TYPES,
     formatTime,
     describeOutline,
+    ANNOUNCEMENT_NOTE,
+    ANNOUNCEMENT_FORMAT,
+    announcementCue,
     buildUpdatePrompt,
     buildEditPrompt,
     buildQuestionPrompt,
     countSentences,
+    ANNOUNCEMENT_KINDS,
+    parseDay,
+    dayParts,
+    formatDay,
+    describeDay,
+    isoDay,
+    plausibleDay,
+    parseClock,
+    splitSentences,
+    announcementWords,
+    quoteFor,
     BlockStream,
     prepareMarkup,
     decodeEntities,
