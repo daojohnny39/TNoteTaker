@@ -4237,8 +4237,8 @@ function renderHome({ added = null } = {}) {
   $('search').placeholder = placeholder;
   $('search').setAttribute('aria-label', placeholder);
   // While searching the list, the results come straight under the box. While
-  // it loads, nothing is said about classes (a computer new to the account
-  // would show the row that invites making one).
+  // it loads, the Classes row stays hidden until the account's classes are
+  // known (a computer new to the account would show it empty).
   const loading = !library.ready || (['idle', 'syncing'].includes(library.sync.state) && !all.length && !classes.length);
   $('classes').hidden = Boolean(searchText) || loading;
   $('all-heading').hidden = !shown.length;
@@ -4315,13 +4315,11 @@ function renderStartButtons() {
 }
 
 // The list's Classes row: a tile per class, newest lecture first, then Not in
-// a class. Before the first class, the row that says what classes are for.
+// a class. Before the first class, just the heading and New class.
 function renderClasses(classes, all) {
   const { stats, none } = LibraryCore.classStats(classes, all, (l) => classOf(l)?.id || null);
   const sorted = LibraryCore.sortClasses(classes, stats);
   const any = sorted.length > 0;
-  $('classes-intro').hidden = any;
-  $('new-class-btn').hidden = !any;
   const more = sorted.length > SHOWN_CLASSES;
   const visible = more && !showAllClasses ? sorted.slice(0, SHOWN_CLASSES) : sorted;
   const show = $('show-classes');
@@ -4599,7 +4597,6 @@ $('class-btn').addEventListener('click', () => {
   else openMoveMenu(lecture.id, $('class-btn'), { onScreen: true });
 });
 $('new-class-btn').addEventListener('click', (event) => openClassDialog(event.currentTarget));
-$('new-class-cta').addEventListener('click', (event) => openClassDialog(event.currentTarget));
 $('class-more').addEventListener('click', () => ($('class-menu').hidden ? openClassMenu() : closeMenus()));
 
 // --- Moving lectures between classes ----------------------------------------------
@@ -5051,7 +5048,7 @@ function deleteClass(id, { keyboard = false } = {}) {
           if (deletingClasses.get(id) === info) deletingClasses.delete(id);
         });
     },
-    returnFocus: $('new-class-btn').hidden ? $('new-class-cta') : $('new-class-btn'),
+    returnFocus: $('new-class-btn'),
   });
 }
 

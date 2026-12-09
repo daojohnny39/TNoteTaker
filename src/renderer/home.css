@@ -65,7 +65,6 @@ body[data-place="class"] .new-btn { display: none; }
 .class-mark.big { width: 56px; height: 56px; border-radius: 14px; }
 .class-mark.big .i { width: 26px; height: 26px; }
 .class-mark.none { background: var(--chip); color: var(--text-2); }
-.class-mark.plain { border: 1px solid var(--line); background: var(--fill); color: var(--text-2); }
 
 .home { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .home-scroll {
@@ -145,17 +144,16 @@ body[data-place="class"] .new-btn { display: none; }
 
 /* ---------------------------------------------------------------------------
    The list's Classes row: a tile per class, then Not in a class. Before the
-   first class, one dashed row says what classes are for. */
+   first class, just the heading and its New class button. */
 
 .classes { margin-bottom: 36px; }
-.home-section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; min-height: 44px; margin-bottom: 12px; }
+.home-section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; min-height: 44px; }
 .home-section-title { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
 .all-heading { margin-bottom: 16px; }
 .new-class-btn { height: 44px; padding: 0 16px 0 12px; border-color: var(--line-strong); border-radius: 10px; }
-.new-class-btn .i,
-.new-class-cta .i { width: 15px; height: 15px; stroke-width: 2; }
+.new-class-btn .i { width: 15px; height: 15px; stroke-width: 2; }
 
-.class-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; margin: 0; padding: 0; list-style: none; }
+.class-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; margin: 12px 0 0; padding: 0; list-style: none; }
 .class-tiles:empty { display: none; }
 .class-tile {
   position: relative;
@@ -214,20 +212,6 @@ body[data-place="class"] .new-btn { display: none; }
 .show-classes { margin-top: 12px; color: var(--text-2); font-size: 13px; }
 .classes-note { display: flex; align-items: center; gap: 6px; margin: 10px 0 0; color: var(--muted); font-size: 12.5px; }
 .classes-note .i { width: 15px; height: 15px; }
-
-.classes-intro {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 14px 16px;
-  padding: 16px;
-  border: 1px dashed var(--line-strong);
-  border-radius: 14px;
-}
-.classes-intro-text { flex: 1 1 280px; min-width: 0; }
-.classes-intro-title { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; }
-.classes-intro-help { margin: 2px 0 0; color: var(--muted); font-size: 13px; }
-.new-class-cta { height: 44px; padding: 0 20px 0 16px; border-radius: 999px; font-size: 14px; font-weight: 600; }
 
 /* ---------------------------------------------------------------------------
    A class's screen (and Not in a class): its mark, name and lectures, with
