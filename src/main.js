@@ -31,6 +31,7 @@ const { createAi } = require('./ai');
 const { SYSTEM_PROMPT: NOTES_SYSTEM_PROMPT } = require('./renderer/notes-core');
 const { createDevices } = require('./devices');
 const { createLibrary } = require('./library');
+const { AFTER_PID, appEnv, macAppBundle, openNewCopy, restartArgs, waitForExit } = require('./relaunch');
 const { collectSpecs } = require('./specs');
 const { createUpdater } = require('./updater');
 const { encodeWav, WavWriter } = require('./wav');
@@ -69,6 +70,10 @@ const startupMuted = process.argv.includes('--mute');
 // Set by the app itself when it restarts after an update or a branch switch.
 const updatedFrom = argValue('--updated-from');
 const switched = process.argv.includes('--switched');
+// The Mac app starts its restarted copy while it's still shutting down (see
+// relaunch.js). This copy waits until the old one is gone, so the two never use
+// the data folder at the same time.
+waitForExit(Number(argValue(AFTER_PID)));
 
 // A second copy on one computer (for trying out offloading) needs its own data
 // folder, so it gets its own sign-in and device id: TNT_USER_DATA=<folder>.
@@ -89,6 +94,7 @@ let account = null; // the TNoteTaker account, created once the app is ready
 let devices = null; // the account's other computers, created once the app is ready
 let library = null; // saved lectures, created once the app is ready
 let servingBlocker = null; // keeps this computer awake while it runs Whisper for another
+let relaunchArgs = null; // the Mac app's restart after an update, opened in will-quit
 let status = {
   state: 'starting',
   message: 'Loading model…',
@@ -126,15 +132,19 @@ function checkForUpdates() {
 }
 
 // Restarts with the same command line, minus the flags that only make sense once.
+// The Mac app opens its new copy once this one has shut down (in will-quit).
 function restartAfterUpdate(from, { switchedBranch = false } = {}) {
-  const args = [];
-  const argv = process.argv.slice(1);
-  for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--file' || argv[i] === '--updated-from') i++;
-    else if (argv[i] !== '--mute' && argv[i] !== '--switched') args.push(argv[i]);
-  }
-  app.relaunch({ args: [...args, '--updated-from', from, ...(switchedBranch ? ['--switched'] : [])] });
+  const args = restartArgs(process.argv.slice(1), from, { switched: switchedBranch });
+  if (macAppBundle()) relaunchArgs = args;
+  else app.relaunch({ args });
   app.quit();
+}
+
+// Opens the Mac app's restarted copy through Launch Services. If that fails,
+// app.relaunch() is still better than not coming back at all.
+function openRestartedCopy(args) {
+  const env = appEnv(process.env, app.getPath('userData'));
+  if (!openNewCopy(macAppBundle(), args, { env })) app.relaunch({ args });
 }
 
 async function installUpdate() {
@@ -652,6 +662,15 @@ function createWindow() {
   });
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event) => event.preventDefault());
+  // A page that crashes or gets killed leaves a blank window with nothing to
+  // click. Load it again, but not over and over if it keeps crashing.
+  const page = win.webContents;
+  let reloadedAt = 0;
+  page.on('render-process-gone', (_event, { reason }) => {
+    if (reason === 'clean-exit' || page.isDestroyed() || Date.now() - reloadedAt < 30_000) return;
+    reloadedAt = Date.now();
+    page.reload();
+  });
   win.on('focus', () => {
     if (Date.now() - lastUpdateCheck > FOCUS_CHECK_GAP) checkForUpdates();
     // Lectures saved on another computer meanwhile; at most once a minute.
@@ -807,4 +826,6 @@ app.on('will-quit', () => {
   // A recording save still in progress leaves no half-written file behind.
   for (const writer of recordingSaves.values()) writer.abortNow();
   recordingSaves.clear();
+  // Last, so the new copy only starts once this one has saved and stopped everything.
+  if (relaunchArgs) openRestartedCopy(relaunchArgs);
 });

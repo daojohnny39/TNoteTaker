@@ -197,6 +197,7 @@ The app updates itself from GitHub, but only when you say so. It follows `main` 
 
 - **Installing takes two clicks.** Click **Update available**, then confirm. The confirmation lists the changes and warns if restarting would clear a transcript. Nothing installs without it.
 - **What an update does:** pulls the new code, runs `npm install` if `package.json` changed, and restarts the app. Settings → Updates shows the current version, and after the restart a banner lists what changed.
+- **On a Mac, the restart opens the app the way the Dock does,** once the old copy has quit (`src/relaunch.js`). Electron's own restart (`app.relaunch()`) left a blank window there: macOS counted the new copy as part of the old one and killed its page, `whisper-server` and voice model a second after the old one quit.
 - The button is locked while transcribing.
 - It only fast-forwards. It won't update a copy that has uncommitted changes to tracked files or commits that aren't on GitHub. It says why instead.
 - If `npm install` fails, the update is undone, so the code always matches the installed packages.

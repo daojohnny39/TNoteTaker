@@ -129,6 +129,58 @@ function electronChanged() {
   }
 }
 
+function argValue(flag) {
+  const i = process.argv.indexOf(flag);
+  return i !== -1 ? process.argv[i + 1] : undefined;
+}
+
+// Blocks until process pid has exited, for at most 20 seconds.
+function waitForExit(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return;
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    try {
+      process.kill(pid, 0);
+    } catch {
+      return;
+    }
+    Atomics.wait(pause, 0, 0, 50);
+  }
+}
+
+// Starts the rebuilt app through Launch Services, the way the Dock does. A copy
+// started with app.relaunch() counts as part of this one, and about a second
+// after this one exits, macOS kills its page and helpers, leaving a blank window.
+// --after-pid makes the new copy wait for this one to exit.
+function relaunch(args) {
+  const kept = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--after-pid') i++;
+    else kept.push(args[i]);
+  }
+  // \`open\` doesn't pass this process's environment on, so TNoteTaker's own
+  // settings (TNT_USER_DATA and the like) go along by hand.
+  const env = [];
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.startsWith('TNT_')) env.push('--env', key + '=' + (key === 'TNT_USER_DATA' && value ? path.resolve(value) : value));
+  }
+  try {
+    execFileSync('/usr/bin/open', ['-n', ...env, '-a', TARGET, '--args', ...kept, '--after-pid', String(process.pid)], {
+      stdio: 'ignore',
+      timeout: 15_000,
+    });
+  } catch (err) {
+    // A timeout can come after the new copy already started; a second one
+    // would share its data folder.
+    if (err.code !== 'ETIMEDOUT') app.relaunch({ args: kept });
+  }
+}
+
+// After an update, the old copy opens this one while it shuts down. Wait until
+// it's gone, so a rebuild doesn't replace the app under it.
+waitForExit(Number(argValue('--after-pid')));
+
 // Set on the restart after a rebuild, so a failed rebuild can't loop.
 const rebuilt = process.argv.includes('--rebuilt');
 process.argv = process.argv.filter((arg) => arg !== '--rebuilt');
@@ -145,7 +197,7 @@ if (!fs.existsSync(path.join(CLONE, 'src', 'main.js'))) {
       stdio: ['ignore', 'ignore', 'pipe'],
       timeout: 5 * 60_000,
     });
-    app.relaunch({ args: [...process.argv.slice(1), '--rebuilt'] });
+    relaunch([...process.argv.slice(1), '--rebuilt']);
     app.exit(0);
   } catch (err) {
     app.whenReady().then(() =>
