@@ -1235,14 +1235,14 @@ If it's one listed under "Announcements so far" and something about it is new, w
   // (loops) go around the side.
   //
   // In: nodes [{ id, w, h }] (sizes measured by the caller), edges [{ from, to }],
-  // direction 'down' or 'right'. Out: { nodes: Map id → { x, y, w, h } (top-left),
+  // direction 'down' or 'right', and the gaps between rows and between boxes in a row. Out: { nodes: Map id → { x, y, w, h } (top-left),
   // edges: [{ from, to, points, back, self }], width, height }.
 
   const LAYER_GAP = 46;
   const NODE_GAP = 30;
   const DUMMY_W = 14;
 
-  function layoutGraph({ nodes, edges, direction = 'down', layerGap = LAYER_GAP }) {
+  function layoutGraph({ nodes, edges, direction = 'down', layerGap = LAYER_GAP, nodeGap = NODE_GAP }) {
     const across = direction === 'right';
     // Lay out top to bottom; for 'right', swap each size first and the result after.
     const size = new Map(nodes.map((n) => [n.id, across ? { w: n.h, h: n.w } : { w: n.w, h: n.h }]));
@@ -1367,10 +1367,10 @@ If it's one listed under "Announcements so far" and something about it is new, w
       for (const id of l) {
         const v = verts.get(id);
         x.set(id, cursor + v.w / 2);
-        cursor += v.w + NODE_GAP;
+        cursor += v.w + nodeGap;
       }
     }
-    const gapBetween = (a, b) => (verts.get(a).w + verts.get(b).w) / 2 + (verts.get(a).dummy && verts.get(b).dummy ? NODE_GAP / 3 : NODE_GAP);
+    const gapBetween = (a, b) => (verts.get(a).w + verts.get(b).w) / 2 + (verts.get(a).dummy && verts.get(b).dummy ? nodeGap / 3 : nodeGap);
     for (let iter = 0; iter < 12; iter++) {
       const downward = iter % 2 === 0;
       const range = downward ? [...Array(layerCount).keys()] : [...Array(layerCount).keys()].reverse();
@@ -1728,6 +1728,222 @@ If it's one listed under "Announcements so far" and something about it is new, w
     return { x: points[0].x, y: points[0].y, angle: 0 };
   }
 
+  // Points about `step` apart along a path the functions above wrote (absolute
+  // M and C commands only), to tell what a stroke passes through.
+  function pathPoints(d, step = 2) {
+    const tokens = String(d || '').match(/[MC]|-?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi) || [];
+    const out = [];
+    let i = 0;
+    let at = null;
+    let command = '';
+    const num = () => Number(tokens[i++]);
+    while (i < tokens.length) {
+      if (tokens[i] === 'M' || tokens[i] === 'C') command = tokens[i++];
+      if (command === 'M') {
+        at = { x: num(), y: num() };
+        out.push(at);
+      } else if (command === 'C' && at) {
+        const p1 = { x: num(), y: num() };
+        const p2 = { x: num(), y: num() };
+        const p3 = { x: num(), y: num() };
+        const length = Math.hypot(p1.x - at.x, p1.y - at.y) + Math.hypot(p2.x - p1.x, p2.y - p1.y) + Math.hypot(p3.x - p2.x, p3.y - p2.y);
+        const n = Math.max(1, Math.ceil(length / step));
+        for (let k = 1; k <= n; k++) {
+          const t = k / n;
+          const s = 1 - t;
+          out.push({
+            x: s * s * s * at.x + 3 * s * s * t * p1.x + 3 * s * t * t * p2.x + t * t * t * p3.x,
+            y: s * s * s * at.y + 3 * s * s * t * p1.y + 3 * s * t * t * p2.y + t * t * t * p3.y,
+          });
+        }
+        at = p3;
+      } else {
+        break;
+      }
+    }
+    return out.filter((p) => Number.isFinite(p.x) && Number.isFinite(p.y));
+  }
+
+  // Where each arrow's label goes: beside its own arrow, clear of every line,
+  // box and other label. Each label tries spots along its arrow, on either side,
+  // each slid just far enough off its own line; the best is the nearest to the
+  // middle of the arrow that touches nothing (above a level arrow, right of an
+  // upright one, outside a loop) and isn't close to another arrow; only if none
+  // is clear, the one that touches least. The drawing may grow to fit a label;
+  // that costs a little.
+  //
+  // In: labels [{ points (the arrow, box to box), w, h, outward (a loop) }],
+  // strokes [[{ x, y }]] per label (its arrow as drawn, head included), other
+  // strokes [[{ x, y }]] (every other arrow), boxes [{ x, y, w, h }], the
+  // drawing's width and height, and the widest it can get without being
+  // shrunk. Out: per label { x, y, w, h, clear, near }: clear when it touches
+  // nothing, near when another arrow passes close by.
+  const LABEL_GAP = 4; // between a label and a line or box
+  const LABEL_CLOSE = 8; // and further from other arrows than that, when it can be
+  const LABEL_SPOTS = [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8];
+
+  function placeEdgeLabels({ labels, strokes, others = [], boxes = [], width = 0, height = 0, maxWidth = Infinity }) {
+    // Each stroke with the box around it, to skip the ones nowhere near.
+    const bounded = (points, owner) => {
+      const xs = points.map((p) => p.x);
+      const ys = points.map((p) => p.y);
+      return { owner, points, x: Math.min(...xs), y: Math.min(...ys), w: Math.max(...xs) - Math.min(...xs), h: Math.max(...ys) - Math.min(...ys) };
+    };
+    const lines = strokes.map((s, i) => bounded(s, i));
+    for (const s of others) lines.push(bounded(s, -1));
+    const center = { x: width / 2, y: height / 2 };
+    const overlap = (a, b) => Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)) * Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
+    const grow = (r, by) => ({ x: r.x - by, y: r.y - by, w: r.w + by * 2, h: r.h + by * 2 });
+    const inside = (p, r) => p.x > r.x && p.x < r.x + r.w && p.y > r.y && p.y < r.y + r.h;
+    const touches = (a, b) => a.x <= b.x + b.w && a.x + a.w >= b.x && a.y <= b.y + b.h && a.y + a.h >= b.y;
+
+    // How far to slide a w x h label from `from` along `dir` before nothing in
+    // `points` is within LABEL_GAP of it. Each point blocks an interval of t.
+    const slide = (from, dir, w, h, points, limit) => {
+      const hw = w / 2 + LABEL_GAP;
+      const hh = h / 2 + LABEL_GAP;
+      const blocked = [];
+      for (const p of points) {
+        const axis = (offset, d, half) => {
+          if (Math.abs(d) < 1e-9) return Math.abs(offset) < half ? [-Infinity, Infinity] : null;
+          const a = (offset - half) / d;
+          const b = (offset + half) / d;
+          return a < b ? [a, b] : [b, a];
+        };
+        const x = axis(p.x - from.x, dir.x, hw);
+        const y = axis(p.y - from.y, dir.y, hh);
+        if (!x || !y) continue;
+        const lo = Math.max(x[0], y[0]);
+        const hi = Math.min(x[1], y[1]);
+        if (lo < hi && hi > 0) blocked.push([lo, hi]);
+      }
+      blocked.sort((a, b) => a[0] - b[0]);
+      let t = 0;
+      for (const [lo, hi] of blocked) if (lo < t && hi > t) t = hi;
+      return t <= limit ? t : null;
+    };
+
+    // Every spot each label could take, with what it costs apart from the
+    // other labels: they only come in when choosing.
+    const options = labels.map((label, i) => {
+      const { w, h } = label;
+      const own = strokes[i] || [];
+      const path = label.points;
+      let length = 0;
+      for (let k = 0; k + 1 < path.length; k++) length += Math.hypot(path[k + 1].x - path[k].x, path[k + 1].y - path[k].y);
+      const found = [];
+      for (const spot of LABEL_SPOTS) {
+        const at = pointAlong(path, spot);
+        const along = { x: Math.cos(at.angle), y: Math.sin(at.angle) };
+        const level = Math.abs(along.x) >= 0.7;
+        const dirs = [
+          { x: -along.y, y: along.x },
+          { x: along.y, y: -along.x },
+          { x: 0, y: -1 },
+          { x: 0, y: 1 },
+          { x: -1, y: 0 },
+          { x: 1, y: 0 },
+        ];
+        for (const dir of dirs) {
+          const t = slide(at, dir, w, h, own, w / 2 + h + 24);
+          if (t === null) continue;
+          const rect = { x: at.x + dir.x * t - w / 2, y: at.y + dir.y * t - h / 2, w, h };
+          // The side a reader looks for a label on.
+          const mid = { x: rect.x + w / 2 - at.x, y: rect.y + h / 2 - at.y };
+          let liked;
+          if (label.outward) liked = mid.x * (at.x - center.x) + mid.y * (at.y - center.y) > 0;
+          else liked = level ? mid.y < -1 : mid.x > 1;
+          let cost = t + Math.abs(spot - 0.5) * length * 0.3 + (liked ? 0 : 8);
+          // Touching another arrow, or close enough that a reader can't tell
+          // which arrow it names.
+          const near = grow(rect, LABEL_GAP);
+          const around = grow(rect, LABEL_GAP + LABEL_CLOSE);
+          let hits = 0;
+          let closest = Infinity;
+          for (const line of lines) {
+            if (line.owner === i || !line.points.length || !touches(line, around)) continue;
+            for (const p of line.points) {
+              if (inside(p, near)) hits++;
+              else if (inside(p, around)) closest = Math.min(closest, Math.hypot(Math.max(rect.x - p.x, 0, p.x - rect.x - w), Math.max(rect.y - p.y, 0, p.y - rect.y - h)));
+            }
+          }
+          if (closest < Infinity) cost += (LABEL_GAP + LABEL_CLOSE - closest) * 3;
+          let area = 0;
+          for (const b of boxes) area += overlap(near, grow(b, 1));
+          cost += hits * 60 + area * 3;
+          // Growing the drawing: free within a few pixels of its edge, cheap
+          // for a label's worth more while it stays narrower than maxWidth
+          // (half the room left for each side, since labels can grow both),
+          // dear past that.
+          const outX = Math.max(0, -6 - rect.x, rect.x + w - width - 6);
+          const outY = Math.max(0, -6 - rect.y, rect.y + h - height - 6);
+          const cheap = Math.min(40, Math.max(0, (maxWidth - width - 12) / 2));
+          cost += Math.min(outX, cheap) * 0.2 + Math.max(0, outX - cheap) * 1.5 + outY * 1.5;
+          found.push({ cost, rect, clear: !hits && !area, near: closest < Infinity });
+        }
+      }
+      if (!found.length) {
+        const mid = pointAlong(path, 0.5);
+        found.push({ cost: Infinity, rect: { x: mid.x - w / 2, y: mid.y - h / 2, w, h }, clear: false, near: false });
+      }
+      return found;
+    });
+
+    // The labels with the fewest clear spots choose first, then each chooses
+    // again knowing where all the others went, until none moves.
+    const order = labels
+      .map((label, i) => ({ i, free: options[i].filter((o) => o.clear).length, w: label.w }))
+      .sort((a, b) => a.free - b.free || b.w - a.w || a.i - b.i)
+      .map((x) => x.i);
+    const chosen = new Array(labels.length).fill(null);
+    const crowding = (i, rect) => {
+      let area = 0;
+      for (let j = 0; j < chosen.length; j++) if (j !== i && chosen[j]) area += overlap(grow(rect, 2), chosen[j].rect);
+      return area;
+    };
+    const choose = (i) => {
+      let best = null;
+      for (const o of options[i]) {
+        const cost = o.cost + crowding(i, o.rect) * 3;
+        if (!best || cost < best.cost) best = { cost, o };
+      }
+      const moved = chosen[i] !== best.o;
+      chosen[i] = best.o;
+      return moved;
+    };
+    for (const i of order) choose(i);
+    for (let pass = 0; pass < 3; pass++) {
+      let moved = false;
+      for (const i of order) moved = choose(i) || moved;
+      if (!moved) break;
+    }
+    return chosen.map((o, i) => ({ ...o.rect, clear: o.clear && !crowding(i, o.rect), near: o.near }));
+  }
+
+  // How many arrow labels in a layout (from layoutGraph) would have no clear
+  // spot, with strokes drawn by a stand-in hand. `sizeOf(edge)` is a label's
+  // { w, h }, or nothing for an arrow without one; maxWidth as for placeEdgeLabels.
+  function crowdedLabels(layout, sizeOf, maxWidth = Infinity) {
+    const r = createRandom('labels');
+    const drawn = layout.edges.map((e) => ({
+      e,
+      size: e.label ? sizeOf(e) : null,
+      stroke: [...pathPoints(roughConnector(r, e.points, { curved: e.back || e.self })), ...pathPoints(arrowHead(r, e.points.at(-2), e.points.at(-1)))],
+    }));
+    const labeled = drawn.filter((a) => a.size);
+    if (!labeled.length) return 0;
+    const spots = placeEdgeLabels({
+      labels: labeled.map((a) => ({ points: a.e.points, outward: Boolean(a.e.back || a.e.self), w: a.size.w, h: a.size.h })),
+      strokes: labeled.map((a) => a.stroke),
+      others: drawn.filter((a) => !a.size).map((a) => a.stroke),
+      boxes: [...layout.nodes.values()],
+      width: layout.width,
+      height: layout.height,
+      maxWidth,
+    });
+    return spots.filter((s) => !s.clear).length;
+  }
+
   // Splits a label into lines no wider than `max`, using `measure(text)` for widths.
   function wrapText(text, max, measure) {
     const words = oneLine(text).split(' ').filter(Boolean);
@@ -1795,6 +2011,9 @@ If it's one listed under "Announcements so far" and something about it is new, w
     hatch,
     smoothPath,
     pointAlong,
+    pathPoints,
+    placeEdgeLabels,
+    crowdedLabels,
     wrapText,
     tuning: { MIN_SENTENCES, MIN_CHARS, FULL_CHARS, MAX_CHARS, QUIET_MS },
   };

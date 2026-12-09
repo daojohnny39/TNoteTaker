@@ -379,6 +379,124 @@ test('a diagram can run left to right, and copes with odd input', () => {
   assert.deepEqual(core.layoutGraph({ nodes: [], edges: [] }).nodes.size, 0);
 });
 
+// Places arrow labels the way the notes page does: strokes drawn first, then
+// each label beside its own arrow. Label sizes come from `size(edge)`.
+function placeLabels(result, size, seed = 'n1:1') {
+  const r = core.createRandom(seed);
+  const drawn = result.edges.map((e) => {
+    const line = core.roughConnector(r, e.points, { curved: e.back || e.self });
+    const head = core.arrowHead(r, e.points.at(-2), e.points.at(-1));
+    return { edge: e, stroke: [...core.pathPoints(line), ...core.pathPoints(head)] };
+  });
+  const labeled = drawn.filter((a) => a.edge.label);
+  const spots = core.placeEdgeLabels({
+    labels: labeled.map((a) => ({ points: a.edge.points, outward: Boolean(a.edge.back || a.edge.self), ...size(a.edge) })),
+    strokes: labeled.map((a) => a.stroke),
+    others: drawn.filter((a) => !a.edge.label).map((a) => a.stroke),
+    boxes: [...result.nodes.values()],
+    width: result.width,
+    height: result.height,
+  });
+  return { drawn, labeled, spots };
+}
+
+// How close any stroke comes to a label, and whether labels touch boxes or each other.
+function labelTrouble({ drawn, spots }, boxes) {
+  let nearest = Infinity;
+  for (const spot of spots) {
+    for (const { stroke } of drawn) {
+      for (const p of stroke) {
+        nearest = Math.min(nearest, Math.hypot(Math.max(spot.x - p.x, 0, p.x - spot.x - spot.w), Math.max(spot.y - p.y, 0, p.y - spot.y - spot.h)));
+      }
+    }
+  }
+  const onBox = spots.some((s) => boxes.some((b) => overlap(s, b)));
+  const onLabel = spots.some((s, i) => spots.some((t, j) => i !== j && overlap(s, t)));
+  return { nearest, onBox, onLabel };
+}
+
+test('arrow labels sit beside their arrows, clear of every line, box and other label', () => {
+  for (const direction of ['down', 'right']) {
+    // As the notes page does: spread the boxes out while labels have nowhere clear to go.
+    const lay = (more) =>
+      core.layoutGraph({
+        nodes: POWER.nodes.map((id) => ({ id, w: 60, h: 30 })),
+        edges: POWER.edges.map(([from, to]) => ({ from, to, label: `${from} to ${to}` })),
+        direction,
+        layerGap: (direction === 'right' ? 90 : 54) + more * (direction === 'right' ? 30 : 40),
+        nodeGap: 30 + more * 16,
+      });
+    const size = () => ({ w: 64, h: 19 });
+    const tries = [0, 1, 2].map(lay);
+    const crowded = tries.map((l) => core.crowdedLabels(l, size));
+    if (direction === 'down') assert.ok(crowded[0] > 0, 'packed tight, a label has nowhere to go');
+    const result = tries[crowded.indexOf(0)];
+    assert.ok(result, `${direction}: spreading out makes room (${crowded})`);
+    const placed = placeLabels(result, size);
+    assert.equal(placed.spots.length, POWER.edges.length);
+    assert.ok(placed.spots.every((s) => s.clear), `${direction}: every label found a clear spot`);
+    const trouble = labelTrouble(placed, [...result.nodes.values()]);
+    assert.ok(trouble.nearest >= 3, `${direction}: a line comes within ${trouble.nearest.toFixed(1)}px of a label`);
+    assert.ok(!trouble.onBox && !trouble.onLabel, `${direction}: a label covers a box or another label`);
+  }
+
+  // One level arrow between two boxes: the label goes above it, between the boxes.
+  const pair = core.layoutGraph({ nodes: [{ id: 'a', w: 80, h: 40 }, { id: 'b', w: 80, h: 40 }], edges: [{ from: 'a', to: 'b', label: 'fractions combined' }], direction: 'right', layerGap: 160 });
+  const level = placeLabels(pair, () => ({ w: 134, h: 19 }));
+  const [above] = level.spots;
+  const a = pair.nodes.get('a');
+  const b = pair.nodes.get('b');
+  assert.ok(above.y + above.h < a.y + a.h / 2 - 3, 'above the line');
+  assert.ok(above.x >= a.x + a.w && above.x + above.w <= b.x, 'between the boxes');
+  // An upright arrow: the label goes to its right.
+  const upright = core.layoutGraph({ nodes: [{ id: 'a', w: 80, h: 40 }, { id: 'b', w: 80, h: 40 }], edges: [{ from: 'a', to: 'b', label: 'then' }], layerGap: 54 });
+  const [right] = placeLabels(upright, () => ({ w: 40, h: 19 })).spots;
+  assert.ok(right.x > upright.nodes.get('a').x + 40 + 3, 'right of the line');
+  // A loop back goes around the side; its label sits right beside that side.
+  const loop = core.layoutGraph({ nodes: ['a', 'b', 'c'].map((id) => ({ id, w: 80, h: 40 })), edges: [{ from: 'a', to: 'b' }, { from: 'b', to: 'c' }, { from: 'c', to: 'a', label: 'again' }], layerGap: 54 });
+  const back = loop.edges.find((e) => e.back);
+  const looped = placeLabels(loop, () => ({ w: 44, h: 19 }));
+  const [beside] = looped.spots;
+  const lane = back.points[1].x;
+  assert.ok(beside.clear && Math.min(Math.abs(beside.x - lane), Math.abs(beside.x + beside.w - lane)) < 12, 'beside the loop');
+  assert.ok(beside.y + beside.h > back.points[2].y && beside.y < back.points[1].y, 'along its side');
+  // The same note always puts its labels in the same places.
+  assert.deepEqual(placeLabels(loop, () => ({ w: 44, h: 19 })).spots, placeLabels(loop, () => ({ w: 44, h: 19 })).spots);
+});
+
+test('a crowded diagram still keeps every label off the other arrows when it can', () => {
+  // Four arrows out of one box, all labeled: they fan out through one gap.
+  const ids = ['hub', 'a', 'b', 'c', 'd'];
+  for (const direction of ['down', 'right']) {
+    const lay = (more) =>
+      core.layoutGraph({
+        nodes: ids.map((id) => ({ id, w: 70, h: 32 })),
+        edges: ids.slice(1).map((to) => ({ from: 'hub', to, label: `goes to ${to}` })),
+        direction,
+        layerGap: (direction === 'right' ? 26 + 60 : 54) + more * (direction === 'right' ? 30 : 40),
+        nodeGap: 30 + more * 16,
+      });
+    const size = () => ({ w: 62, h: 19 });
+    const result = [0, 1, 2].map(lay).find((l) => !core.crowdedLabels(l, size));
+    assert.ok(result, `${direction}: spreading out makes room`);
+    const placed = placeLabels(result, size);
+    const trouble = labelTrouble(placed, [...result.nodes.values()]);
+    assert.ok(!trouble.onLabel, `${direction}: labels overlap`);
+    assert.ok(!trouble.onBox, `${direction}: a label covers a box`);
+    assert.ok(trouble.nearest >= 3, `${direction}: a line comes within ${trouble.nearest.toFixed(1)}px of a label`);
+  }
+});
+
+test('a stroke is read back as points along it', () => {
+  const r = core.createRandom('s');
+  const points = core.pathPoints(core.roughLine(r, 0, 0, 100, 0));
+  assert.ok(points.length > 40);
+  assert.ok(points.every((p) => p.x > -3 && p.x < 103 && Math.abs(p.y) < 5));
+  assert.ok(Math.abs(points[0].x) < 2 && Math.abs(points.at(-1).x - 100) < 2);
+  assert.deepEqual(core.pathPoints('M1 2C1 2 1 2 1 2M-3.5 .5'), [{ x: 1, y: 2 }, { x: 1, y: 2 }, { x: -3.5, y: 0.5 }]);
+  assert.deepEqual(core.pathPoints(''), []);
+});
+
 test('the model sees a diagram by its box ids, as the prompt says it will', () => {
   const states = {
     direction: 'right',

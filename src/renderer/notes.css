@@ -340,12 +340,11 @@
 }
 .diagram-edge-label {
   position: absolute;
-  transform: translateX(-50%);
-  padding: 0 3px;
+  padding: 0 3px; /* edgeLabel in notes.js counts it */
   border-radius: 4px;
   background: color-mix(in oklab, var(--paper) 85%, transparent);
   color: var(--pen-soft);
-  font: 13.5px/18px var(--note-font); /* EDGE_SIZE in notes.js */
+  font: 13.5px/18px var(--note-font); /* EDGE_SIZE and EDGE_LINE in notes.js */
   white-space: nowrap;
 }
 .note[data-type="definition"] .diagram-edge-label,

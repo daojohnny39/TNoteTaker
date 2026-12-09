@@ -38,6 +38,8 @@
   // lay them out: sizes as in notes.css.
   const LABEL_SIZE = 16;
   const EDGE_SIZE = 13.5;
+  const EDGE_LINE = 18;
+  const EDGE_WRAP = 150; // an arrow label longer than this goes on two lines
   const CHART_LABEL_SIZE = 13;
   const LABEL_LINE = 22;
   const LABEL_MAX = 160;
@@ -827,23 +829,59 @@
       return { ...n, lines, w, h: hh };
     });
     // Arrow labels need room between the rows (or columns) they sit between.
-    const labelW = Math.max(0, ...edges.map((e) => (e.label ? measureText(e.label, EDGE_SIZE) : 0)));
-    const lay = (dir) => Core.layoutGraph({ nodes: sized, edges, direction: dir, layerGap: dir === 'right' ? Math.max(46, labelW + 26) : labelW ? 54 : 46 });
-    // Too wide for the page: the other way round, if that fits better.
-    let layout = lay(direction);
+    // (The layout keeps the first of two arrows between the same boxes.)
+    const edgeLabels = new Map();
+    for (const e of edges) {
+      const key = `${e.from}\u0000${e.to}`;
+      if (!edgeLabels.has(key)) edgeLabels.set(key, e.label ? edgeLabel(e.label) : null);
+    }
+    const labelOf = (e) => edgeLabels.get(`${e.from}\u0000${e.to}`);
+    const labels = [...edgeLabels.values()].filter(Boolean);
+    const labelW = Math.max(0, ...labels.map((l) => l.w));
+    const labelH = Math.max(0, ...labels.map((l) => l.h));
+    const lay = (dir, more = 0) =>
+      Core.layoutGraph({
+        nodes: sized,
+        edges,
+        direction: dir,
+        layerGap: (dir === 'right' ? Math.max(46, labelW + 18) : labelW ? Math.max(54, labelH + 30) : 46) + more * (dir === 'right' ? 30 : 40),
+        nodeGap: 30 + more * 16,
+      });
+    // Too wide for the page: the other way round, if that fits better. One a
+    // little wider than maxWidth (drawNote shrinks it a few percent) keeps the
+    // direction the model asked for.
+    const PAD = 14;
+    const maxWidth = WIDE_W - NOTE_PAD * 2 - PAD * 2;
+    const fit = (l) => Math.min(1, maxWidth / Math.max(1, l.width)) * (l.height > 900 ? 900 / l.height : 1);
+    let dir = direction;
+    let layout = lay(dir);
     if (layout.width > WIDE_W - 30) {
       const other = lay(direction === 'right' ? 'down' : 'right');
-      const fit = (l) => Math.min(1, (WIDE_W - 30) / Math.max(1, l.width)) * (l.height > 900 ? 900 / l.height : 1);
-      if (fit(other) > fit(layout)) layout = other;
+      if (fit(other) > fit(layout)) {
+        layout = other;
+        dir = direction === 'right' ? 'down' : 'right';
+      }
     }
-    const PAD = 14;
-    const labelRoom = edges.some((e) => e.label) ? 16 : 0;
-    const width = Math.ceil(layout.width + PAD * 2 + labelRoom);
-    const height = Math.ceil(layout.height + PAD * 2);
-    const s = svg('svg', { class: 'ink-svg', width, height, viewBox: `${-PAD} ${-PAD} ${width} ${height}`, 'aria-hidden': 'true' });
+    // Labels with nowhere clear to go: spread the boxes out, as long as the
+    // drawing still fits as well as it did and doesn't grow much more than
+    // the labels it makes room for (at most twice as big for each).
+    if (labels.length) {
+      const area = (l) => Math.max(1, l.width) * Math.max(1, l.height);
+      const first = layout;
+      const before = Core.crowdedLabels(layout, labelOf, maxWidth);
+      let crowded = before;
+      for (let more = 1; more <= 2 && crowded; more++) {
+        const roomier = lay(dir, more);
+        if (fit(roomier) < fit(layout)) break;
+        const now = Core.crowdedLabels(roomier, labelOf, maxWidth);
+        if (now < crowded && area(roomier) <= area(first) * 2 ** (before - now)) {
+          layout = roomier;
+          crowded = now;
+        }
+      }
+    }
+    const s = svg('svg', { class: 'ink-svg', 'aria-hidden': 'true' });
     s.dataset.deco = '';
-    box.style.width = `${width}px`;
-    box.style.height = `${height}px`;
     box.append(s);
 
     // Draw in reading order: from the first node down its arrows; each arrow
@@ -864,29 +902,35 @@
     }
     const drawnEdges = new Set();
     const r = d.rand;
+    // Placed once every stroke is known: where they go depends on all of them.
+    const arrows = [];
+    const boxLabels = [];
 
     const drawEdge = (edge) => {
       // data-edge and data-node tell which arrow or box a stroke belongs to.
       const index = edges.findIndex((x) => x.from === edge.from && x.to === edge.to);
       const g = svg('g', { class: 'edge', 'data-edge': index });
       const pts = edge.points;
-      const path = svg('path', { d: Core.roughConnector(r, pts, { curved: edge.back || edge.self }) });
+      const line = Core.roughConnector(r, pts, { curved: edge.back || edge.self });
+      const path = svg('path', { d: line });
       const tipFrom = pts.at(-2);
       const tip = pts.at(-1);
-      const head = svg('path', { d: Core.arrowHead(r, tipFrom, tip) });
+      const tipLines = Core.arrowHead(r, tipFrom, tip);
+      const head = svg('path', { d: tipLines });
       g.append(path, head);
       s.append(g);
       d.ops.push({ kind: 'stroke', el: path }, { kind: 'stroke', el: head, fast: true });
+      let label = null;
       if (edge.label) {
-        const at = Core.pointAlong(pts, edge.back ? 0.5 : 0.42);
-        const label = h('div', 'diagram-edge-label');
+        label = h('div', 'diagram-edge-label');
         label.dataset.edge = String(index);
-        const horizontal = Math.abs(Math.cos(at.angle)) > 0.7;
-        label.style.left = `${at.x + PAD + (horizontal ? 0 : 6)}px`;
-        label.style.top = `${at.y + PAD - (horizontal ? 18 : 10)}px`;
-        d.words(label, edge.label);
+        labelOf(edge).lines.forEach((line, i) => {
+          if (i) label.append(' ', document.createElement('br'));
+          d.words(label, line);
+        });
         box.append(label);
       }
+      arrows.push({ edge, label, stroke: [...Core.pathPoints(line), ...Core.pathPoints(tipLines)] });
     };
 
     for (const id of order) {
@@ -907,8 +951,6 @@
       d.ops.push({ kind: 'stroke', el: shape });
       const label = h('div', `diagram-label shape-${n.shape}`);
       label.dataset.node = n.id;
-      label.style.left = `${b.x + PAD}px`;
-      label.style.top = `${b.y + PAD}px`;
       label.style.width = `${b.w}px`;
       label.style.height = `${b.h}px`;
       const inner = h('span');
@@ -918,9 +960,65 @@
       });
       label.append(inner);
       box.append(label);
+      boxLabels.push({ el: label, b });
     }
     for (const edge of layout.edges) if (!drawnEdges.has(edge)) drawEdge(edge);
+
+    // Each arrow label beside its arrow, clear of the lines, boxes and other
+    // labels; the drawing grows to fit one that sits outside it.
+    const labeled = arrows.filter((a) => a.label);
+    const spots = Core.placeEdgeLabels({
+      labels: labeled.map((a) => ({ points: a.edge.points, outward: Boolean(a.edge.back || a.edge.self), ...labelOf(a.edge) })),
+      strokes: labeled.map((a) => a.stroke),
+      others: arrows.filter((a) => !a.label).map((a) => a.stroke),
+      boxes: [...layout.nodes.values()],
+      width: layout.width,
+      height: layout.height,
+      maxWidth,
+    });
+    const minX = Math.min(0, ...spots.map((p) => p.x));
+    const minY = Math.min(0, ...spots.map((p) => p.y));
+    const maxX = Math.max(layout.width, ...spots.map((p) => p.x + p.w));
+    const maxY = Math.max(layout.height, ...spots.map((p) => p.y + p.h));
+    const width = Math.ceil(maxX - minX + PAD * 2);
+    const height = Math.ceil(maxY - minY + PAD * 2);
+    const left = PAD - minX;
+    const top = PAD - minY;
+    s.setAttribute('width', width);
+    s.setAttribute('height', height);
+    s.setAttribute('viewBox', `${-left} ${-top} ${width} ${height}`);
+    box.style.width = `${width}px`;
+    box.style.height = `${height}px`;
+    for (const { el, b } of boxLabels) {
+      el.style.left = `${b.x + left}px`;
+      el.style.top = `${b.y + top}px`;
+    }
+    labeled.forEach((a, i) => {
+      const spot = spots[i];
+      a.label.style.left = `${spot.x + left}px`;
+      // The lines sit in the middle of the room the words were given.
+      a.label.style.top = `${spot.y + top + (spot.h - labelOf(a.edge).lines.length * EDGE_LINE) / 2}px`;
+    });
     return { el: box, width, height };
+  }
+
+  // An arrow label's lines (a long one on two, or three around a very long
+  // word, so it fits beside an arrow) and
+  // the room it takes: its words, its padding (.diagram-edge-label in
+  // notes.css), and the full height of the font's letters.
+  function edgeLabel(text) {
+    const measure = (t) => measureText(t, EDGE_SIZE);
+    const whole = measure(text);
+    let lines = [oneLine(text)];
+    // Two lines about as long as each other; a long word may make them uneven.
+    for (let max = whole / 2 + 12; whole > EDGE_WRAP && max < whole; max += 12) {
+      lines = Core.wrapText(text, max, measure);
+      if (lines.length <= 2) break;
+    }
+    const m = measurer.measureText(text);
+    const tall = Math.max(EDGE_LINE, Math.ceil((m.fontBoundingBoxAscent || 0) + (m.fontBoundingBoxDescent || 0)) || Math.ceil(EDGE_SIZE * 1.4));
+    const w = Math.ceil(Math.max(...lines.map((line) => measureText(line, EDGE_SIZE)))) + 6 + 2;
+    return { lines, w, h: (lines.length - 1) * EDGE_LINE + tall };
   }
 
   // --- Charts -----------------------------------------------------------------
