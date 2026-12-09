@@ -29,6 +29,7 @@ const path = require('node:path');
 const { createAccount } = require('./account');
 const { createAi } = require('./ai');
 const { SYSTEM_PROMPT: NOTES_SYSTEM_PROMPT } = require('./renderer/notes-core');
+const { passWithoutLoops } = require('./renderer/loops');
 const { createDevices } = require('./devices');
 const { createLibrary } = require('./library');
 const { AFTER_PID, appEnv, macAppBundle, openNewCopy, restartArgs, waitForExit } = require('./relaunch');
@@ -534,22 +535,29 @@ async function transcribe({ pcm, prompt, final }) {
     throw new Error('Invalid audio chunk.');
   }
 
+  const audio = new Blob([encodeWav(pcm)], { type: 'audio/wav' });
+  const started = performance.now();
+  // Whisper sometimes gets stuck repeating itself; renderer/loops.js keeps that out of the transcript.
+  const run = (context, retries) => inference(audio, context, retries);
+  const { text, looped } = await passWithoutLoops(run, typeof prompt === 'string' ? prompt : '', Boolean(final));
+  return { text, ms: Math.round(performance.now() - started), looped };
+}
+
+async function inference(audio, prompt, retries) {
+  if (!server) throw new Error('whisper-server is not ready.');
   const form = new FormData();
-  form.append('file', new Blob([encodeWav(pcm)], { type: 'audio/wav' }), 'chunk.wav');
+  form.append('file', audio, 'chunk.wav');
   form.append('response_format', 'json');
   form.append('language', LANGUAGE);
-  form.append('prompt', typeof prompt === 'string' ? prompt : '');
+  form.append('prompt', prompt);
   form.append('temperature', '0');
-  // Retrying at higher temperatures fixes garbled output but costs time. Only the
-  // final pass over an utterance gets retries; live previews stay fast.
-  form.append('temperature_inc', final ? '0.2' : '0');
+  form.append('temperature_inc', retries ? '0.2' : '0');
   form.append('suppress_non_speech', 'true');
 
-  const started = performance.now();
   const res = await fetch(`http://127.0.0.1:${server.port}/inference`, { method: 'POST', body: form });
   const body = await res.text();
   if (!res.ok) throw new Error(`whisper-server error ${res.status}: ${body.slice(0, 200)}`);
-  return { text: JSON.parse(body).text ?? '', ms: Math.round(performance.now() - started) };
+  return JSON.parse(body).text ?? '';
 }
 
 function setVoice(patch) {

@@ -338,8 +338,8 @@ class Transcriber {
 
       const sincePreview = n - (this.preview ? this.preview.frames : 0);
       if (n >= MIN_PREVIEW_FRAMES && sincePreview >= PREVIEW_EVERY && this.countSpeech(n - sincePreview, n) > 0) {
-        const text = await this.transcribe(n, false);
-        this.preview = { frames: n, text };
+        const { text, looped } = await this.transcribe(n, false);
+        this.preview = { frames: n, text, looped };
         this.transcript.showPreview(cleanText(text), this.droppedFrames / FRAMES_PER_SECOND);
         continue;
       }
@@ -355,10 +355,14 @@ class Transcriber {
     const end = (this.droppedFrames + cut) / FRAMES_PER_SECOND;
     const lastSpeech = this.lastSpeechBefore(cut);
     const p = this.preview;
-    // Reuse the latest preview if it heard every word before the cut and none after it.
-    const reuse = p && p.frames > lastSpeech && this.countSpeech(cut, p.frames) === 0;
+    // Reuse the latest preview if it heard every word before the cut and none after
+    // it, unless Whisper got stuck in a loop there: the final pass's retries may get past it.
+    const reuse = p && !p.looped && p.frames > lastSpeech && this.countSpeech(cut, p.frames) === 0;
     // Both copy their audio before their first await, so drop() can't pull it away.
-    const [text, voice] = await Promise.all([reuse ? p.text : this.transcribe(cut, true), this.voicePrint(0, cut)]);
+    const [text, voice] = await Promise.all([
+      reuse ? p.text : this.transcribe(cut, true).then((pass) => pass.text),
+      this.voicePrint(0, cut),
+    ]);
     this.drop(cut);
 
     const clean = cleanText(text);
@@ -474,17 +478,22 @@ class Transcriber {
     }
   }
 
+  // One pass over frames [0, frames). Resolves to { text, looped }; `looped`
+  // says Whisper got stuck in a loop there (loops.js).
   async transcribe(frames, final) {
     const pcm = toPcm(this.samples.subarray(0, frames * FRAME));
 
     let prompt = this.history.slice(-PROMPT_CHARS);
     if (prompt.length === PROMPT_CHARS) prompt = prompt.slice(prompt.indexOf(' ') + 1);
+    // The computer that runs the pass keeps loops out, but one on an older
+    // version doesn't, so this side checks the prompt and the text too.
+    prompt = Loops.collapseLoops(prompt, { every: true });
 
     // `from` is where the audio starts on the transcript's timeline, in samples.
-    const { text, ms, where } = await engine.transcribe({ stream: this.stream, from: this.droppedFrames * FRAME, pcm, prompt, final });
+    const pass = await engine.transcribe({ stream: this.stream, from: this.droppedFrames * FRAME, pcm, prompt, final });
     this.coveredFrames = this.droppedFrames + frames;
-    this.transcript.passStats(ms, frames / FRAMES_PER_SECOND, where);
-    return text;
+    this.transcript.passStats(pass.ms, frames / FRAMES_PER_SECOND, pass.where);
+    return { text: Loops.collapseLoops(pass.text), looped: pass.looped === true || Loops.hasLoop(pass.text) };
   }
 
   drop(n) {
