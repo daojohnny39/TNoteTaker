@@ -721,9 +721,15 @@ app.whenReady().then(() => {
   ipcMain.handle('library:adopted', (_event, { id, version } = {}) => library.adopted(id, version));
   ipcMain.handle('library:rename', (_event, { id, title } = {}) => library.rename(id, title));
   ipcMain.handle('library:delete', (_event, id) => library.remove(id));
+  ipcMain.handle('library:move', (_event, { ids, classId } = {}) => library.move(ids, classId));
+  ipcMain.handle('library:add-class', (_event, info) => library.addClass(info));
+  ipcMain.handle('library:change-class', (_event, { id, changes } = {}) => library.changeClass(id, changes));
+  ipcMain.handle('library:delete-class', (_event, id) => library.removeClass(id));
   ipcMain.on('library:closing', (event, request) => {
     try {
       for (const id of Array.isArray(request?.remove) ? request.remove : []) library.remove(id);
+      for (const id of Array.isArray(request?.removeClasses) ? request.removeClasses : []) library.removeClass(id);
+      for (const change of Array.isArray(request?.classChanges) ? request.classChanges : []) library.changeClass(change?.id, change?.changes);
       if (request?.save) library.saveNow(request.save);
     } finally {
       event.returnValue = true;

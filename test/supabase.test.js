@@ -16,12 +16,14 @@ const ROOT = path.join(__dirname, '..');
 const SETUP = parseSetup(fs.readFileSync(path.join(ROOT, 'supabase', 'setup.sql'), 'utf8'));
 const tableNames = (schema) => schema.tables.map((t) => t.name);
 
-test('the check can read all of setup.sql, and finds the lectures tables and lecture_quota()', () => {
+test('the check can read all of setup.sql, and finds the lectures and classes tables and lecture_quota()', () => {
   // (Which columns: library.test.js holds the app to them.)
   assert.deepEqual(SETUP.unread, []);
-  assert.deepEqual(tableNames(SETUP), ['lectures', 'lecture_quotas']);
+  assert.deepEqual(tableNames(SETUP), ['lectures', 'lecture_quotas', 'classes']);
   assert.ok(SETUP.tables[0].columns.includes('body') && SETUP.tables[0].columns.includes('updated_at'));
-  // lectures_before_write() is a trigger function, which the API can't call.
+  // Added to a table that was already there, so in an alter table of its own.
+  assert.ok(SETUP.tables[0].columns.includes('class_id'));
+  // lectures_before_write() and classes_before_write() are trigger functions, which the API can't call.
   assert.deepEqual(SETUP.functions, [{ name: 'lecture_quota', args: [] }]);
 });
 
@@ -324,7 +326,7 @@ test('the app asks only for tables and functions that setup.sql makes', () => {
     for (const [, kind, name] of code.matchAll(/(?<![A-Z]\w*)\.(from|rpc)\(\s*['"`]([^'"`$]*)['"`]/g)) used[kind].add(name);
   }
   // Guards against the pattern above matching nothing, which would pass anything.
-  assert.ok(used.from.has('lectures') && used.rpc.has('lecture_quota'), 'expected library.js to use lectures and lecture_quota');
+  assert.ok(used.from.has('lectures') && used.from.has('classes') && used.rpc.has('lecture_quota'), 'expected library.js to use lectures, classes and lecture_quota');
   assert.deepEqual([...used.from].filter((name) => !tableNames(SETUP).includes(name)), []);
   assert.deepEqual([...used.rpc].filter((name) => !SETUP.functions.some((f) => f.name === name)), []);
 });

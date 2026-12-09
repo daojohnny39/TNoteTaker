@@ -4,7 +4,23 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { formatBytes, formatDuration, bytesPerHour, storage, groupLectures, cardMeta, matches, DEFAULT_BYTES_PER_HOUR } = require('../src/renderer/library-core.js');
+const {
+  formatBytes,
+  formatDuration,
+  bytesPerHour,
+  storage,
+  groupLectures,
+  cardMeta,
+  matches,
+  CLASS_COLORS,
+  nextColor,
+  classStats,
+  sortClasses,
+  tileMeta,
+  classMeta,
+  sameName,
+  DEFAULT_BYTES_PER_HOUR,
+} = require('../src/renderer/library-core.js');
 
 const MB = 1024 * 1024;
 
@@ -85,4 +101,57 @@ test('search matches every word, in the title, the topics or the date', () => {
   assert.ok(matches(lecture, 'krebs bio'));
   assert.ok(matches(lecture, 'dec 2'));
   assert.ok(!matches(lecture, 'krebs chemistry'));
+});
+
+test('search finds a lecture by the name of its class too', () => {
+  const lecture = { title: 'Garbage collection', preview: 'Reference counting', startedAt: '2026-12-07T17:12:00Z', duration: 1920, noteCount: 51 };
+  assert.equal(matches(lecture, 'testing'), false);
+  assert.equal(matches(lecture, 'testing', 'Software Testing'), true);
+  assert.equal(matches(lecture, 'software garbage', 'Software Testing'), true);
+});
+
+test('a new class gets a color no class has yet, or the one fewest have', () => {
+  assert.equal(CLASS_COLORS.length, 6);
+  assert.equal(nextColor([]), 'clay');
+  assert.equal(nextColor([{ color: 'clay' }, { color: 'moss' }]), 'ochre');
+  const all = CLASS_COLORS.map((c) => ({ color: c.id }));
+  assert.equal(nextColor(all), 'clay');
+  assert.equal(nextColor([...all, { color: 'clay' }, { color: 'ochre' }]), 'moss');
+  // A color this version doesn't know doesn't count.
+  assert.equal(nextColor([{ color: 'saffron' }]), 'clay');
+});
+
+test('class tiles lead with the class whose lecture is newest, or the one made since', () => {
+  const classes = [
+    { id: 'pl', name: 'Programming Languages', createdAt: '2026-11-01T00:00:00Z' },
+    { id: 'st', name: 'Software Testing', createdAt: '2026-11-01T00:00:00Z' },
+    { id: 'new', name: 'Biology', createdAt: '2026-12-08T09:00:00Z' },
+    { id: 'old', name: 'Art', createdAt: '2026-09-01T00:00:00Z' },
+  ];
+  const lectures = [
+    { id: 'a', classId: 'pl', startedAt: '2026-12-07T17:12:00Z', duration: 1920 },
+    { id: 'b', classId: 'pl', startedAt: '2026-12-04T17:18:00Z', duration: 900 },
+    { id: 'c', classId: 'st', startedAt: '2026-11-19T16:00:00Z', duration: 2400 },
+    { id: 'd', classId: null, startedAt: '2026-12-02T18:00:00Z', duration: 3660 },
+    { id: 'e', classId: 'gone', startedAt: '2026-12-01T18:00:00Z', duration: 60 },
+  ];
+  // A lecture whose class is gone is in none.
+  const known = new Set(classes.map((c) => c.id));
+  const { stats, none } = classStats(classes, lectures, (l) => (known.has(l.classId) ? l.classId : null));
+  assert.deepEqual(stats.get('pl'), { count: 2, duration: 2820, last: Date.parse('2026-12-07T17:12:00Z') });
+  assert.equal(none.count, 2);
+  assert.deepEqual(sortClasses(classes, stats).map((c) => c.id), ['new', 'pl', 'st', 'old']);
+  assert.equal(tileMeta(stats.get('pl')), `2 lectures · last one ${new Date('2026-12-07T17:12:00Z').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })}`);
+  assert.equal(tileMeta(stats.get('old')), 'No lectures yet');
+  assert.equal(classMeta(stats.get('pl')), '2 lectures · 47 min');
+  assert.equal(classMeta({ count: 3, duration: 4560 }), '3 lectures · 1 h 16 min');
+  assert.equal(classMeta({ count: 1, duration: 0 }), '1 lecture');
+  assert.equal(classMeta({ count: 0, duration: 0 }), 'No lectures yet');
+});
+
+test('class names match whatever their case and spacing', () => {
+  const classes = [{ id: 'pl', name: 'Programming Languages' }];
+  assert.equal(sameName(classes, '  programming   languages ')?.id, 'pl');
+  assert.equal(sameName(classes, 'Programming'), null);
+  assert.equal(sameName(classes, '   '), null);
 });
