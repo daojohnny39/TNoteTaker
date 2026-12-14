@@ -260,3 +260,7 @@ While a copy follows a test branch, a yellow badge with the branch name sits nex
 Each pass costs about the same no matter how much audio it covers. Turbo keeps the full large-v3 encoder, which always processes a padded 30 s window. Shrinking that window (`audio_ctx`) makes turbo output garbage, so that shortcut doesn't work.
 
 What this means: on a CPU-only laptop, turbo runs far behind live. Those machines need a smaller model (e.g. `small`), Parakeet (the whisper.cpp release now includes `parakeet-cli`), or cloud speech-to-text.
+
+## License
+
+TNoteTaker is released under the [MIT License](LICENSE). The fonts in `src/renderer/fonts/` keep their own licenses, which sit next to them: the SIL Open Font License for Inter, Playpen Sans and Shantell Sans, and MIT for Comic Mono.
