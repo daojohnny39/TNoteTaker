@@ -393,7 +393,7 @@ function probeCertificate(url, { timeout = 10_000 } = {}) {
 // sent: against `pin` (a fingerprint) when there is one, otherwise against the
 // certificates the computer trusts. A certificate that fails says so
 // (TNT_CERT_MISMATCH, TNT_UNTRUSTED_CERT), with its fingerprint.
-function send(url, { method = 'GET', headers = {}, body = null, timeout = REQUEST_TIMEOUT, pin = '' } = {}) {
+function send(url, { method = 'GET', headers = {}, body = null, timeout = REQUEST_TIMEOUT, pin = '', freshTls = false } = {}) {
   return new Promise((resolve, reject) => {
     let target;
     try {
@@ -410,6 +410,14 @@ function send(url, { method = 'GET', headers = {}, body = null, timeout = REQUES
     const options = { method, headers: { ...headers }, timeout };
     if (body != null) options.headers['Content-Length'] = Buffer.byteLength(body);
     const want = cleanFingerprint(pin);
+    // A sign-in needs the peer certificate itself, and a resumed TLS session leaves
+    // getPeerCertificate(true) empty (`{}`). The global agent resumes sessions and
+    // keeps resumed sockets open for the next request, so a sign-in goes on an agent
+    // like it with nothing to reuse: a new socket, a full handshake. (Pinned requests
+    // make their own socket below.)
+    if (secure && freshTls && !want) {
+      options.agent = new https.Agent({ ...https.globalAgent.options, keepAlive: false, maxCachedSessions: 0 });
+    }
     let mismatch = null;
     if (secure && want) {
       options.createConnection = (_opts, done) => {
@@ -479,6 +487,8 @@ function createRemoteStore(baseUrl, { token = '', writerKey = '', pin = '', onRe
   const writerKeys = (Array.isArray(writerKey) ? writerKey : [writerKey]).filter(Boolean).slice(0, 5);
   const origin = String(baseUrl || '').trim().replace(/\/+$/, '');
   if (!origin) throw new Error('Remote storage URL is required');
+  // This address as a sign-in names it, if it's https (see signIn).
+  const address = urlIdentity(origin);
   const pinned = cleanFingerprint(pin);
 
   async function request(method, pathname, { json, buffer, headers = {}, tokenOverride, withPeer = false } = {}) {
@@ -500,7 +510,7 @@ function createRemoteStore(baseUrl, { token = '', writerKey = '', pin = '', onRe
       throw Object.assign(new Error('This server only takes secure (https) connections now.'), { status: 426, code: 'TNT_NEEDS_HTTPS' });
     }
     onRequest?.(method, `${origin}${pathname}`, reqHeaders);
-    const res = await send(`${origin}${pathname}`, { method, headers: reqHeaders, body, timeout, pin: pinned });
+    const res = await send(`${origin}${pathname}`, { method, headers: reqHeaders, body, timeout, pin: pinned, freshTls: withPeer });
     if (res.status === 404) return null;
     if (res.status === 426 && origin.startsWith('http:')) httpsOnlyOrigins.add(origin);
     if (res.status < 200 || res.status >= 300) {
@@ -564,21 +574,28 @@ function createRemoteStore(baseUrl, { token = '', writerKey = '', pin = '', onRe
     // Returns a session token for this server.
     async signIn({ userId, publicKey, sign }) {
       const { data, peerFingerprint } = await request('POST', '/v1/auth/challenge', { json: {}, tokenOverride: '', withPeer: true });
-      const { nonce, server } = data || {};
+      const { nonce, server, publicUrl } = data || {};
       // Only what this connection really is gets signed: the certificate it came over.
-      // A server naming another server (to pass the signature on and sign in there as
-      // you) gets nothing.
+      // Or, with no pin, the https address this store was given, when the server says
+      // that address is its own: behind a proxy that adds TLS (Cloudflare, Apache) the
+      // certificate is the proxy's, and the computer's trusted authorities have just
+      // checked it is that address's. A server naming another server, or another
+      // address (another path on the same host too), gets nothing.
       // Over https only: plain http says nothing about which server answered (anyone
       // can name any host), so a signature there could be passed on.
       if (!peerFingerprint) {
         throw Object.assign(new Error('Signing in to a friend’s server needs a secure (https) connection.'), { code: 'TNT_NEEDS_HTTPS' });
       }
-      if (server !== `sha256:${peerFingerprint}` || typeof nonce !== 'string') {
+      let signFor = '';
+      if (server === `sha256:${peerFingerprint}`) signFor = server;
+      else if (!pinned && address && publicUrl === address) signFor = address;
+      if (!signFor || typeof nonce !== 'string') {
         throw Object.assign(new Error('This server asked to be signed in to as a different server, so it wasn’t.'), { code: 'TNT_WRONG_SERVER' });
       }
-      const signature = await sign(loginMessage(server, nonce, userId));
+      const signature = await sign(loginMessage(signFor, nonce, userId));
       const res = await request('POST', '/v1/auth/login', {
-        json: { userId, publicKey, nonce, signature },
+        // `server` says which of the two was signed (servers before it read only the certificate).
+        json: { userId, publicKey, nonce, signature, server: signFor },
         tokenOverride: '',
       });
       return res?.token || '';
@@ -690,6 +707,21 @@ const httpsOnlyOrigins = new Set();
 // fingerprint, or its address over plain http), so a server can't pass the
 // signature on to another one.
 const loginMessage = (server, nonce, userId) => `tnt-login\n${server}\n${nonce}\n${userId}`;
+
+// An https address as a sign-in names a server (see signIn): its origin and path,
+// with no trailing slash, so `https://Host:443/tnt/` is `https://host/tnt`. '' when
+// it isn't an https URL, or has a ?query or #fragment (requests go after those, so
+// the path alone wouldn't say where they land).
+function urlIdentity(url) {
+  let parsed;
+  try {
+    parsed = url instanceof URL ? url : new URL(String(url));
+  } catch {
+    return '';
+  }
+  if (parsed.protocol !== 'https:' || parsed.search || parsed.hash || /[?#]/.test(String(url))) return '';
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
+}
 
 function readBody(req, limit) {
   return new Promise((resolve, reject) => {
@@ -960,6 +992,27 @@ function createStorageServer(options = {}) {
   // What this server is, in what a device signs to sign in here (see loginMessage):
   // its certificate. Sign-ins are over https only (see the challenge below).
   const serverIdentity = () => `sha256:${fingerprint}`;
+
+  // Its public https address too (`publicUrl`, from --public-url), '' if none: a
+  // device that reached it there through a proxy that adds TLS (Cloudflare, Apache)
+  // sees the proxy's certificate, not this one, so it signs the address instead (see
+  // signIn). Only a device that was given that address, and whose computer checked the
+  // address's certificate, signs it, so it can be offered to anyone.
+  const publicIdentity = () => urlIdentity(publicUrl);
+
+  // Who asked, for the limit on sign-in challenges: the connection's address, or, from
+  // a proxy on this computer (cloudflared, Apache), every request comes from here, so
+  // the address the proxy last added to X-Forwarded-For (one a client can't write).
+  // Weaker in two setups, still better than one bucket for everyone: behind Cloudflare
+  // and then a local proxy, that's the Cloudflare edge's address, shared by all who
+  // come through it; a local proxy that doesn't add one (nginx without
+  // `proxy_set_header X-Forwarded-For`) passes on whatever the client wrote.
+  function askerAddress(req) {
+    const from = req.socket.remoteAddress || '';
+    const local = from === '::1' || from.startsWith('127.') || from.startsWith('::ffff:127.');
+    if (!local) return from;
+    return String(req.headers['x-forwarded-for'] || '').split(',').map((s) => s.trim()).filter(Boolean).at(-1) || from;
+  }
 
   function canAccessSharedClass(auth, shareId) {
     if (auth.role === 'owner') return true;
@@ -1261,14 +1314,16 @@ function createStorageServer(options = {}) {
 
       // Friends sign in over https only, where the certificate says which server this is.
       // (Over http a server's name is whatever the request says, so another server
-      // could pass a sign-in on.) A server behind a proxy that adds TLS can't take them.
+      // could pass a sign-in on.) Behind a proxy that adds TLS (Cloudflare, Apache), the
+      // proxy reaches this server over https too, and --public-url is the address
+      // friends use (see publicIdentity).
       if (parts[0] === 'v1' && parts[1] === 'auth' && !(req.socket.encrypted && fingerprint)) {
         return sendJson(res, 403, { error: 'Sign in to this server over https.', https: true });
       }
 
       if (parts[0] === 'v1' && parts[1] === 'auth' && parts[2] === 'challenge' && req.method === 'POST') {
         const now = Date.now();
-        const from = req.socket.remoteAddress || '';
+        const from = askerAddress(req);
         for (const [nonce, c] of challenges) if (c.expires < now) challenges.delete(nonce);
         // 20 waiting per address; past 1,000 in all, the oldest go. So nobody can
         // use them up and keep everyone else from signing in.
@@ -1277,14 +1332,18 @@ function createStorageServer(options = {}) {
         }
         while (challenges.size >= 1000) challenges.delete(challenges.keys().next().value);
         const nonce = crypto.randomBytes(24).toString('base64url');
-        challenges.set(nonce, { expires: now + CHALLENGE_MS, from });
-        return sendJson(res, 200, { nonce, server: serverIdentity(req) });
+        // `server` is always the certificate (all an app before `publicUrl` reads, and
+        // what a pinned app signs); `publicUrl` is offered as well, if there is one.
+        const address = publicIdentity();
+        challenges.set(nonce, { expires: now + CHALLENGE_MS, from, address });
+        return sendJson(res, 200, address ? { nonce, server: serverIdentity(), publicUrl: address } : { nonce, server: serverIdentity() });
       }
 
       if (parts[0] === 'v1' && parts[1] === 'auth' && parts[2] === 'login' && req.method === 'POST') {
         const body = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString('utf8'));
         const nonce = String(body?.nonce || '');
-        const expires = challenges.get(nonce)?.expires;
+        const challenge = challenges.get(nonce);
+        const expires = challenge?.expires;
         challenges.delete(nonce); // one try per challenge
         let userId = '';
         try {
@@ -1294,10 +1353,15 @@ function createStorageServer(options = {}) {
         }
         const user = state.users[userId];
         const key = String(body?.publicKey || '');
+        // What the device signed: the certificate (apps before `publicUrl` don't say), or
+        // the public address this challenge offered.
+        const signedFor = typeof body?.server === 'string' && body.server ? body.server : serverIdentity();
+        const offered = signedFor === serverIdentity() || (Boolean(challenge?.address) && signedFor === challenge.address);
         const ok = expires > Date.now()
+          && offered
           && isFriend(userId)
           && user.keys.includes(key)
-          && verifyDevice(key, loginMessage(serverIdentity(req), nonce, userId), String(body?.signature || ''));
+          && verifyDevice(key, loginMessage(signedFor, nonce, userId), String(body?.signature || ''));
         if (!ok) return sendJson(res, 403, { error: 'Only the server owner’s friends can sign in here. Ask them to add your TNoteTaker email as a friend.' });
         const token = `${SESSION_PREFIX}${crypto.randomBytes(24).toString('base64url')}`;
         const expiresAt = new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000).toISOString();
@@ -1727,6 +1791,7 @@ module.exports = {
   decodeClaimLink,
   makeDeviceKey,
   isDeviceKey,
+  urlIdentity,
   signWithDevice,
   verifyDevice,
   probeCertificate,

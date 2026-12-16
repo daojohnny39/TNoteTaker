@@ -309,7 +309,7 @@ function createLibrary({
           hidden: Boolean(info.hidden),
           // A name, color or visibility change not yet sent to shared storage.
           classMetaDirty: info.classMetaDirty === true,
-          publishedDir: info.publishedDir === true,
+          publishedDir: typeof info.publishedDir === 'string' ? info.publishedDir : (info.publishedDir === true ? 'true' : ''),
         };
       }
       const shared = {};
@@ -1383,7 +1383,7 @@ function createLibrary({
     let directoryStore = personal?.kind === 'remote'
       ? personal
       : (hostInfo?.enabled && hostInfo.url && hostInfo.ownerKey
-        ? createRemoteStore(hostInfo.url, { token: hostInfo.ownerKey })
+        ? createRemoteStore(hostInfo.url, { token: hostInfo.ownerKey, pin: hostInfo.pin || '' })
         : null);
     // Only a server's owner may list classes on it; a friend's server says no once.
     if (directoryStore && directoryDenied.has(directoryStore.origin)) directoryStore = null;
@@ -1393,7 +1393,7 @@ function createLibrary({
       // (with `hidden` respected) so approved friends can see your classes and request to join.
       if (!cls.shareId && directoryStore) {
         const keyId = cls.id;
-        if (!cls.publishedDir || cls.classMetaDirty) {
+        if (cls.publishedDir !== directoryStore.origin || cls.classMetaDirty) {
           try {
             await directoryStore.putClassInfo(keyId, {
               shareId: keyId,
@@ -1404,7 +1404,7 @@ function createLibrary({
               ownerName: me.name,
               updatedAt: new Date().toISOString(),
             });
-            cls.publishedDir = true;
+            cls.publishedDir = directoryStore.origin;
             cls.classMetaDirty = false;
             writeIndex();
           } catch (err) {

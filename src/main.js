@@ -44,6 +44,7 @@ const {
   decodeClassInvite,
   decodeClaimLink,
   probeCertificate,
+  urlIdentity,
 } = require('./storage');
 const { loadOrMakeCertificate, cleanFingerprint } = require('./tls');
 const { connectionSecurity, openNetworkStatus } = require('./network');
@@ -116,6 +117,9 @@ let storageServer = null; // built-in long-term storage HTTP host
 let storageHostState = { enabled: false, running: false, url: '', port: DEFAULT_STORAGE_PORT, error: '' };
 let friendServer = null; // lightweight direct friend & shared-class host (no personal drive shared)
 let friendHostState = { enabled: false, running: false, url: '', port: DEFAULT_FRIEND_PORT, error: '' };
+// The address and certificate each host last ran with, to ask the library to sync
+// when one starts or moves (see refreshForHost).
+const hostRefreshed = { storage: '', friend: '' };
 let servingBlocker = null; // keeps this computer awake while it runs Whisper for another
 let relaunchArgs = null; // the Mac app's restart after an update, opened in will-quit
 let status = {
@@ -454,6 +458,15 @@ function activeShareHostSnapshot() {
   return storageHostSnapshot();
 }
 
+// The library publishes your class names to the host that's running (see
+// syncExternalStorage in library.js), so it syncs again when a host starts, or comes
+// back on a new address or certificate; not on every settings change.
+function refreshForHost(which, snap) {
+  const key = snap.running ? `${snap.url}|${snap.pin}` : '';
+  if (key && key !== hostRefreshed[which]) library?.refresh?.();
+  hostRefreshed[which] = key;
+}
+
 async function syncStorageHost() {
   if (!prefs) return storageHostSnapshot();
   if (!prefs.storageHostEnabled) {
@@ -462,6 +475,7 @@ async function syncStorageHost() {
       storageServer = null;
     }
     storageHostState = { enabled: false, running: false, url: '', port: prefs.storageHostPort, error: '' };
+    hostRefreshed.storage = '';
     send('storage:host-status', storageHostSnapshot());
     return storageHostSnapshot();
   }
@@ -531,6 +545,7 @@ async function syncStorageHost() {
   }
   const snap = storageHostSnapshot();
   send('storage:host-status', snap);
+  refreshForHost('storage', snap);
   return snap;
 }
 
@@ -542,6 +557,7 @@ async function syncFriendHost() {
       friendServer = null;
     }
     friendHostState = { enabled: Boolean(prefs.friendHostEnabled), running: false, url: '', port: prefs.friendHostPort, error: '' };
+    hostRefreshed.friend = '';
     return friendHostSnapshot();
   }
   let generated = false;
@@ -608,7 +624,9 @@ async function syncFriendHost() {
   } catch (err) {
     friendHostState = { enabled: true, running: false, url: '', port: prefs.friendHostPort, error: err.message };
   }
-  return friendHostSnapshot();
+  const snap = friendHostSnapshot();
+  refreshForHost('friend', snap);
+  return snap;
 }
 
 // The storage key, only while the URL is the one it was given for (storage-keys.js).
@@ -1626,9 +1644,11 @@ app.whenReady().then(() => {
 
   // Sessions on friends' servers, from signing in with this computer's key: one per
   // account, server and certificate, kept in memory only and dropped when the
-  // account changes (see the account's onChange below).
+  // account changes (see the account's onChange below). A server is its whole address:
+  // two under one host (`/alice`, `/bob`, or `/bob?x=1` beside the root) never get
+  // each other's session.
   const friendSessions = new Map();
-  const sessionKey = (url, pin) => `${account?.status()?.user?.id || ''}|${originOf(url)}|${pin}`;
+  const sessionKey = (url, pin) => `${account?.status()?.user?.id || ''}|${urlIdentity(url) || String(url || '').trim().replace(/\/+$/, '')}|${pin}`;
 
   async function friendStore(friend) {
     const url = String(friend?.serverUrl || '').replace(/\/+$/, '');
