@@ -1645,9 +1645,10 @@ app.whenReady().then(() => {
   // Sessions on friends' servers, from signing in with this computer's key: one per
   // account, server and certificate, kept in memory only and dropped when the
   // account changes (see the account's onChange below). A server is its whole address:
-  // two under one host (`/alice`, `/bob`) never get each other's session.
+  // two under one host (`/alice`, `/bob`, or `/bob?x=1` beside the root) never get
+  // each other's session.
   const friendSessions = new Map();
-  const sessionKey = (url, pin) => `${account?.status()?.user?.id || ''}|${urlIdentity(url) || originOf(url)}|${pin}`;
+  const sessionKey = (url, pin) => `${account?.status()?.user?.id || ''}|${urlIdentity(url) || String(url || '').trim().replace(/\/+$/, '')}|${pin}`;
 
   async function friendStore(friend) {
     const url = String(friend?.serverUrl || '').replace(/\/+$/, '');
