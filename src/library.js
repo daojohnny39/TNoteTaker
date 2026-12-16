@@ -1145,6 +1145,7 @@ function createLibrary({
     return 'ok';
   }
 
+  // (Returns true when moved, 'unreachable' when nothing answered at https, else false.)
   // A class whose server now takes https only (it answered 426 at its http address):
   // moved to its https address when its certificate can be trusted (one from an
   // authority, or a fingerprint known for it: this computer's own server, or the
@@ -1164,7 +1165,7 @@ function createLibrary({
         writeIndex();
         emit();
       }
-      return false;
+      return 'unreachable';
     }
     if (user !== forUser || !index) return false;
     if (seen.trusted || (known && known === seen.fingerprint)) {
@@ -1186,8 +1187,8 @@ function createLibrary({
       // owner's profile can arrive after the first sync). Never over http meanwhile.
       const known = typeof getPinFor === 'function' && getPinFor(cls.shareUrl.replace(/^http:/i, 'https:'), cls);
       if (retriedMove.has(cls.id) && !known) return { added: 0 };
-      retriedMove.add(cls.id);
-      await moveShareToHttps(cls, forUser);
+      // A try that reached nothing (offline, say) doesn't use up this start's try.
+      if ((await moveShareToHttps(cls, forUser)) !== 'unreachable') retriedMove.add(cls.id);
       if (cls.shareNeedsInvite || user !== forUser || !index) return { added: 0 };
     }
     try {
@@ -1195,7 +1196,7 @@ function createLibrary({
     } catch (err) {
       const httpsOnly = err?.status === 426 || err?.code === 'TNT_NEEDS_HTTPS';
       if (!httpsOnly || moved || !/^http:/i.test(cls.shareUrl || '')) throw err;
-      if (!(await moveShareToHttps(cls, forUser))) return { added: 0 };
+      if ((await moveShareToHttps(cls, forUser)) !== true) return { added: 0 };
       return syncOneSharedClass(cls, forUser, { moved: true });
     }
   }

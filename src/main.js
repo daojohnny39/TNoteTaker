@@ -1545,7 +1545,14 @@ app.whenReady().then(() => {
   // claimed it), else a server this computer runs. A computer with neither keeps
   // the server already in the profile (another computer's), and clears it only if
   // it's the one this computer put there and stopped running.
-  async function publishProfile() {
+  // One at a time: a host turned on and off quickly mustn't race its own clear.
+  let publishing = Promise.resolve();
+  function publishProfile() {
+    publishing = publishing.catch(() => {}).then(publishProfileNow);
+    return publishing;
+  }
+
+  async function publishProfileNow() {
     const user = account?.status()?.user;
     if (!user) return;
     const claimed = account.claimedServer?.();
@@ -1567,7 +1574,8 @@ app.whenReady().then(() => {
       // only if it's still the one this computer put there (both in one step each).
       ok = (await account.setProfileName(name)).ok;
       const mine = prefs.publishedServer?.[user.id] || '';
-      if (ok && mine) ok = (await account.clearProfileServer(mine)).ok;
+      // (As the same account: another may have signed in during the wait.)
+      if (ok && mine && account.status()?.user?.id === user.id) ok = (await account.clearProfileServer(mine)).ok;
     }
     if (!ok || account.status()?.user?.id !== user.id) return;
     lastProfile = intent;
