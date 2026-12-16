@@ -559,7 +559,9 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
     });
     try {
       const saved = await keyStore.getItem('keys');
-      if (saved && typeof saved === 'object' && !Array.isArray(saved)) usedKeys = saved;
+      if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+        usedKeys = Object.fromEntries(Object.entries(saved).map(([id, keys]) => [id, Array.isArray(keys) ? keys.filter(writerKeyOk) : []]));
+      }
     } catch {
       // None yet.
     }
@@ -594,7 +596,11 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
 
   function keepOldWriterKeys(saved, keys) {
     if (!client) return;
-    const list = [...new Set([...saved, ...keys])].slice(-4);
+    // Up to 4 in the account; a full list isn't pushed around (each computer
+    // keeps its own keys anyway).
+    const room = Math.max(0, 4 - saved.length);
+    if (!room) return;
+    const list = [...new Set([...saved, ...keys.slice(-room)])];
     if (list.join(',') === sentOld) return;
     sentOld = list.join(',');
     client.auth.updateUser({ data: { shareWriterKeysOld: list } }).then(({ error }) => {
