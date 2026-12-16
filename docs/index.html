@@ -1,0 +1,465 @@
+<!DOCTYPE html>
+<html lang="en" data-note-font="playpen">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TNoteTaker — Local lecture transcription &amp; live handwritten notes</title>
+  <meta name="description" content="Whisper large-v3-turbo runs locally on your GPU, isolates the instructor's voice with TitaNet, and streams live handwritten notes next to the transcript.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='5' fill='%23c0563a'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400;1,500;1,600&family=Karla:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+  <script>
+    // Set the theme before the first paint so dark-mode visitors don't see a light flash.
+    document.documentElement.dataset.theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="#top">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <span>TNoteTaker</span>
+    </a>
+    <nav class="top-nav" aria-label="Primary">
+      <a href="#demo">Demo</a>
+      <a href="#pipeline">Architecture</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/daojohnny39/TNoteTaker" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <button type="button" class="theme-btn" id="theme-toggle" aria-label="Toggle color theme" title="Toggle light or dark paper">
+        <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"></circle>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+        </svg>
+        <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+        </svg>
+      </button>
+    </nav>
+  </header>
+
+  <main id="top">
+    <!-- Hero: editorial serif + hairline rule aesthetic from johnnydao.vercel.app -->
+    <section class="hero">
+      <p class="eyebrow enter" style="--delay: 40ms">
+        <span class="draw-line origin-right" aria-hidden="true"></span>
+        <span>Open Source · MIT License · Electron Desktop</span>
+        <span class="draw-line origin-left" aria-hidden="true"></span>
+      </p>
+
+      <h1 class="hero-title enter" style="--delay: 140ms">TNoteTaker</h1>
+
+      <p class="hero-lead enter" style="--delay: 260ms">
+        Live lecture transcription on your own machine—filtering out side talk, offloading Whisper to your desktop GPU,
+        and drawing structured notes beside the transcript as the lecture unfolds.
+      </p>
+
+      <div class="hero-actions enter" style="--delay: 380ms">
+        <a class="sweep-btn primary" href="#install">
+          <span>Install for macOS, Windows &amp; Linux</span>
+          <span class="btn-arrow" aria-hidden="true">→</span>
+        </a>
+        <a class="sweep-btn" href="https://github.com/daojohnny39/TNoteTaker" target="_blank" rel="noopener noreferrer">
+          <span>Source on GitHub</span>
+          <span class="btn-arrow" aria-hidden="true">↗</span>
+        </a>
+      </div>
+
+      <dl class="hero-facts enter" style="--delay: 480ms">
+        <div>
+          <dt>Speech</dt>
+          <dd>Whisper large-v3-turbo (q5_0)</dd>
+        </div>
+        <div>
+          <dt>Voices</dt>
+          <dd>TitaNet ONNX speaker prints</dd>
+        </div>
+        <div>
+          <dt>Notes</dt>
+          <dd>Claude, ChatGPT &amp; Antigravity</dd>
+        </div>
+        <div>
+          <dt>Offload</dt>
+          <dd>Direct WebRTC audio stream</dd>
+        </div>
+      </dl>
+    </section>
+
+    <!-- Live Interactive App Mockup -->
+    <section class="section" id="demo" aria-labelledby="demo-heading">
+      <div class="section-head">
+        <div>
+          <p class="kicker">Interactive Preview</p>
+          <h2 class="section-title" id="demo-heading">Two columns, one live lecture</h2>
+        </div>
+        <div class="demo-controls">
+          <div class="font-picker" role="radiogroup" aria-label="Preview notes font">
+            <label><input type="radio" name="demo-font" value="playpen" checked><span class="fp-playpen">Playpen</span></label>
+            <label><input type="radio" name="demo-font" value="shantell"><span class="fp-shantell">Shantell</span></label>
+            <label><input type="radio" name="demo-font" value="inter"><span class="fp-inter">Inter</span></label>
+            <label><input type="radio" name="demo-font" value="opendyslexic"><span class="fp-od">OpenDyslexic</span></label>
+          </div>
+          <button type="button" class="replay-btn" id="replay-demo">
+            <span class="replay-dot" aria-hidden="true"></span>
+            <span id="replay-label">Replay lecture</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="app-frame" role="region" aria-label="TNoteTaker workspace preview">
+        <!-- App top bar -->
+        <div class="app-topbar">
+          <div class="app-topbar-left">
+            <span class="app-back">‹ Lectures</span>
+            <span class="class-chip"><i class="class-dot"></i>BIO 201</span>
+            <span class="app-doc-title">Cellular Respiration &amp; ATP Synthase</span>
+            <span class="app-saved">Saved</span>
+          </div>
+          <div class="app-topbar-right">
+            <span class="engine-badge" title="Whisper offloaded over WebRTC to a desktop RTX 5070">Desktop GPU · CUDA · 0.1 s/pass</span>
+          </div>
+        </div>
+
+        <!-- Split workspace -->
+        <div class="app-workspace">
+          <!-- Left pane: Live transcript + voice filtering -->
+          <div class="transcript-pane">
+            <div class="pane-head">
+              <span class="pane-label">Transcript</span>
+              <label class="filter-toggle">
+                <input type="checkbox" id="filter-side-talk" checked>
+                <span>Leave out side talk</span>
+              </label>
+            </div>
+            <div class="transcript-body" id="transcript-body">
+              <div class="utt" data-step="0">
+                <span class="ts">04:12</span>
+                <p>Once glycolysis splits glucose into two pyruvate molecules in the cytosol, pyruvate enters the mitochondrial matrix and feeds the Krebs cycle.</p>
+              </div>
+
+              <div class="utt student folded" data-step="1" id="side-talk-utt">
+                <div class="utt-meta">
+                  <span class="ts">04:29</span>
+                  <span class="voice-tag">Student 1</span>
+                  <span class="voice-reason">Side talk</span>
+                  <button type="button" class="show-btn" id="toggle-side-talk" aria-expanded="false">Show</button>
+                </div>
+                <p class="side-text">“Wait, are we grabbing coffee right after this or heading to the library?”</p>
+              </div>
+
+              <div class="utt" data-step="2">
+                <span class="ts">04:41</span>
+                <p>Those electron carriers—NADH and FADH₂—hand high-energy electrons to the inner membrane chain, pumping protons across to build an electrochemical gradient.</p>
+              </div>
+
+              <div class="utt student kept" data-step="3">
+                <div class="utt-meta">
+                  <span class="ts">05:03</span>
+                  <span class="voice-tag">Student 2</span>
+                  <span class="voice-kept">Kept · Question</span>
+                </div>
+                <p>“Does ATP synthase run backward if the proton gradient collapses?”</p>
+              </div>
+
+              <div class="utt" data-step="4">
+                <span class="ts">05:11</span>
+                <p>
+                  <span id="committed-tail">Yes—without a steep proton gradient, the F₁ subunit can hydrolyze ATP to pump protons back out.</span>
+                  <span class="preview-text" id="live-preview"> Also remember Midterm 2 covers everything through oxidative phosphorylation next Friday…</span>
+                </p>
+              </div>
+            </div>
+
+            <div class="listening-bar">
+              <span class="rec-dot" aria-hidden="true"></span>
+              <span id="listen-label">Listening…</span>
+              <span class="eq-bars" aria-hidden="true">
+                <i></i><i></i><i></i><i></i><i></i>
+              </span>
+            </div>
+          </div>
+
+          <!-- Right pane: Handwritten notes board -->
+          <div class="notes-pane">
+            <div class="pane-head">
+              <span class="pane-label">Notes</span>
+              <span class="notes-badge" id="notes-state-badge">Writing notes…</span>
+            </div>
+
+            <div class="notes-paper" id="notes-paper">
+              <!-- Animated SVG Pencil -->
+              <svg class="pencil" id="demo-pencil" viewBox="0 0 28 28" aria-hidden="true">
+                <g transform="rotate(-35 14 14)">
+                  <rect x="11" y="3" width="6" height="16" rx="1.2" fill="#f2b84b" stroke="currentColor" stroke-width="1.3"></rect>
+                  <rect x="11" y="3" width="6" height="3.2" rx="1" fill="#e5867a" stroke="currentColor" stroke-width="1.3"></rect>
+                  <path d="M11 19 L14 25 L17 19 Z" fill="#f5e3c3" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"></path>
+                  <path d="M13 23 L14 25 L15 23 Z" fill="currentColor"></path>
+                </g>
+              </svg>
+
+              <div class="note-section" data-step="0">
+                <h3>Oxidative Phosphorylation</h3>
+                <svg class="section-rule" viewBox="0 0 360 8" preserveAspectRatio="none" aria-hidden="true">
+                  <path d="M 2 5 Q 110 2, 220 4.5 T 356 3.5"></path>
+                </svg>
+              </div>
+
+              <div class="notes-grid">
+                <!-- Shaded Definition Card -->
+                <article class="note-card shaded" data-type="definition" data-step="0">
+                  <span class="note-kind">Definition</span>
+                  <h4>Chemiosmotic Gradient</h4>
+                  <p>
+                    Protons pumped into the intermembrane space create an
+                    <mark class="hl">electrochemical potential</mark> that drives
+                    <strong>ATP synthase</strong> as H⁺ flows back into the matrix.
+                  </p>
+                </article>
+
+                <!-- Hand-drawn Flowchart Diagram -->
+                <article class="note-card" data-type="diagram" data-step="2">
+                  <span class="note-kind">Diagram</span>
+                  <h4>Energy Flow</h4>
+                  <svg class="flow-svg" viewBox="0 0 310 112" role="img" aria-label="Glycolysis to Krebs Cycle to Electron Transport diagram">
+                    <rect class="box" x="6" y="10" width="84" height="34" rx="8"></rect>
+                    <text x="48" y="31" text-anchor="middle">Glycolysis</text>
+                    <path class="arrow" d="M 92 27 C 104 26, 120 27, 136 27"></path>
+                    <path class="arrow" d="M 130 22 L 137 27 L 130 32"></path>
+                    <text class="edge-label" x="113" y="18" text-anchor="middle">2 pyr</text>
+
+                    <rect class="box" x="140" y="10" width="86" height="34" rx="8"></rect>
+                    <text x="183" y="31" text-anchor="middle">Krebs Cycle</text>
+
+                    <path class="arrow" d="M 183 45 C 184 56, 183 60, 183 67"></path>
+                    <path class="arrow" d="M 178 61 L 183 68 L 188 61"></path>
+                    <text class="edge-label" x="192" y="60">NADH / FADH₂</text>
+
+                    <rect class="box accent" x="106" y="70" width="154" height="34" rx="8"></rect>
+                    <text x="183" y="91" text-anchor="middle">Electron Transport</text>
+                  </svg>
+                </article>
+
+                <!-- Student Q&A Card -->
+                <article class="note-card" data-type="qa" data-step="3">
+                  <span class="note-kind">Student Question</span>
+                  <h4>Reversible ATP Synthase</h4>
+                  <p>
+                    If the H⁺ gradient collapses, F₁ runs in reverse—hydrolyzing
+                    <strong>ATP</strong> to pump protons back across the membrane.
+                  </p>
+                </article>
+
+                <!-- Announcement Card -->
+                <article class="note-card announcement" data-type="announcement" data-step="4">
+                  <div class="ann-row">
+                    <div class="cal-leaf" aria-hidden="true">
+                      <span class="cal-day">20</span>
+                      <span class="cal-mon">NOV</span>
+                    </div>
+                    <div>
+                      <span class="note-kind">Announcement</span>
+                      <h4>Midterm 2</h4>
+                      <p>Covers glycolysis through oxidative phosphorylation. Next Friday.</p>
+                    </div>
+                  </div>
+                </article>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Editorial Architecture Diagram (styled after johnnydao.vercel.app) -->
+    <section class="section" id="pipeline" aria-labelledby="pipeline-heading">
+      <div class="section-head">
+        <div>
+          <p class="kicker">How It Works</p>
+          <h2 class="section-title" id="pipeline-heading">Private audio in, structured notes out</h2>
+        </div>
+      </div>
+
+      <figure class="arch-diagram">
+        <div class="arch-node">
+          <p class="arch-title">16 kHz PCM Capture</p>
+          <p class="arch-sub">100 ms frames from the microphone or a media file</p>
+        </div>
+
+        <div class="arch-split" aria-hidden="true">
+          <span class="split-stem"></span>
+          <span class="split-left"></span>
+          <span class="split-right"></span>
+        </div>
+
+        <div class="arch-two">
+          <div class="arch-node">
+            <p class="arch-title">whisper.cpp Server</p>
+            <p class="arch-sub">Local CUDA · Metal · Vulkan, or WebRTC peer GPU over LAN / Tailscale</p>
+          </div>
+          <div class="arch-node">
+            <p class="arch-title">TitaNet Voice Prints</p>
+            <p class="arch-sub">Utility-process ONNX embeddings separate instructor &amp; fold side talk</p>
+          </div>
+        </div>
+
+        <div class="arch-merge" aria-hidden="true">
+          <span class="merge-left"></span>
+          <span class="merge-right"></span>
+          <span class="merge-stem"></span>
+        </div>
+
+        <div class="arch-node ink">
+          <p class="arch-title">Streaming Notes Model</p>
+          <p class="arch-sub">Claude Haiku 5.5, GPT-6 Luna, or Gemini 4 Hydrogen via your own signed-in CLI</p>
+        </div>
+
+        <div class="arch-drop" aria-hidden="true">
+          <span class="drop-stem"></span>
+        </div>
+
+        <div class="arch-two">
+          <div class="arch-node">
+            <p class="arch-title">Sanitized Notes Board</p>
+            <p class="arch-sub">Inert HTML &amp; hand-drawn SVG diagrams, charts, LaTeX &amp; pencil replay</p>
+          </div>
+          <div class="arch-node">
+            <p class="arch-title">Offline-First Sync</p>
+            <p class="arch-sub">Brotli-compressed lectures, classes &amp; conflict-safe Supabase sync</p>
+          </div>
+        </div>
+
+        <figcaption class="arch-caption">
+          Audio never touches TNoteTaker's servers. Offloading connects your laptop directly to your desktop GPU over an encrypted WebRTC data channel.
+        </figcaption>
+      </figure>
+    </section>
+
+    <!-- Capabilities & Measured Speed -->
+    <section class="section" aria-labelledby="features-heading">
+      <div class="section-head">
+        <div>
+          <p class="kicker">Built for Real Classrooms</p>
+          <h2 class="section-title" id="features-heading">Fast on a desktop, quiet on a laptop</h2>
+        </div>
+      </div>
+
+      <div class="feature-grid">
+        <article class="feature-card">
+          <span class="feature-tag" style="--tag-color: var(--class-clay)">Diarization</span>
+          <h3>Keeps the lecture, folds side talk</h3>
+          <p>
+            Tracks speaker embeddings continuously every 0.5 s—splitting mid-utterance when someone cuts in, adapting if a guest lecturer takes over, and keeping questions the instructor answers.
+          </p>
+        </article>
+
+        <article class="feature-card">
+          <span class="feature-tag" style="--tag-color: var(--class-teal)">WebRTC Offload</span>
+          <h3>Run Whisper on your home GPU</h3>
+          <p>
+            Signed-in devices discover each other automatically. Your laptop streams 16-bit audio deltas (~32 KB/s while talking) to your desktop GPU and falls back locally if the network drops.
+          </p>
+        </article>
+
+        <article class="feature-card">
+          <span class="feature-tag" style="--tag-color: var(--class-indigo)">Zero API Keys</span>
+          <h3>Use your Claude, ChatGPT, or Antigravity plan</h3>
+          <p>
+            Sign in right inside Settings through the bundled Claude Code or Codex CLI, or the Antigravity CLI if you have it installed—no raw API keys or extra subscriptions required.
+          </p>
+        </article>
+
+        <article class="feature-card">
+          <span class="feature-tag" style="--tag-color: var(--class-moss)">Accessibility</span>
+          <h3>Playpen, Shantell, Inter &amp; OpenDyslexic</h3>
+          <p>
+            Bundled offline fonts redraw every note, diagram, and chart on demand—and export cleanly to a single self-contained HTML page with fonts embedded.
+          </p>
+        </article>
+      </div>
+
+      <div class="bench-box">
+        <div class="bench-head">
+          <p class="kicker">Measured Speed · Whisper large-v3-turbo (q5_0)</p>
+          <p class="bench-note">Shorter pass time means lower lag behind live speech (previews run every 0.5 s).</p>
+        </div>
+        <div class="bench-rows">
+          <div class="bench-row">
+            <span class="bench-name">RTX 5070 (CUDA · 72 s lecture)</span>
+            <div class="bench-bar-wrap" aria-hidden="true"><span class="bench-bar" style="width: 3%"></span></div>
+            <span class="bench-val">~0.1 s / pass · instant (0–0.6 s lag)</span>
+          </div>
+          <div class="bench-row">
+            <span class="bench-name">Apple Silicon (Metal · 13 s clip)</span>
+            <div class="bench-bar-wrap" aria-hidden="true"><span class="bench-bar" style="width: 18%"></span></div>
+            <span class="bench-val">~1.1 s / pass · keeps up live</span>
+          </div>
+          <div class="bench-row">
+            <span class="bench-name">Ryzen 7 7800X3D (CPU, 8 threads · 72 s lecture)</span>
+            <div class="bench-bar-wrap" aria-hidden="true"><span class="bench-bar muted" style="width: 100%"></span></div>
+            <span class="bench-val">~6.0 s / pass · falls behind (7–14 s lag)</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Cross-Platform Install -->
+    <section class="section" id="install" aria-labelledby="install-heading">
+      <div class="section-head">
+        <div>
+          <p class="kicker">Get Started</p>
+          <h2 class="section-title" id="install-heading">Install or run from source</h2>
+        </div>
+      </div>
+
+      <div class="install-box">
+        <div class="install-tabs" role="tablist" aria-label="Operating system">
+          <button type="button" class="install-tab active" role="tab" id="tab-mac" aria-controls="panel-mac" aria-selected="true" data-os="mac">macOS</button>
+          <button type="button" class="install-tab" role="tab" id="tab-windows" aria-controls="panel-windows" aria-selected="false" tabindex="-1" data-os="windows">Windows</button>
+          <button type="button" class="install-tab" role="tab" id="tab-linux" aria-controls="panel-linux" aria-selected="false" tabindex="-1" data-os="linux">Linux</button>
+        </div>
+
+        <div class="install-panel active" role="tabpanel" id="panel-mac" aria-labelledby="tab-mac" data-os="mac">
+          <p class="install-note">Apple silicon recommended (Whisper runs on the GPU through Metal). Needs <a href="https://brew.sh" target="_blank" rel="noopener noreferrer">Homebrew</a>, Git and Node.js 22.12+. <code>npm run setup</code> downloads the models and <code>npm run mac-app</code> puts <strong>TNoteTaker</strong> in Applications.</p>
+          <div class="cmd-wrap">
+            <pre><code id="cmd-mac">brew install whisper-cpp
+git clone https://github.com/daojohnny39/TNoteTaker.git
+cd TNoteTaker &amp;&amp; npm install &amp;&amp; npm run setup &amp;&amp; npm run mac-app</code></pre>
+            <button type="button" class="copy-btn" data-copy="cmd-mac">Copy</button>
+          </div>
+          <p class="install-alt">Or download <code>TNoteTaker-Setup.dmg</code> (macOS 13 Ventura or later, installs what's missing) from the <a href="https://github.com/daojohnny39/TNoteTaker/releases/tag/installers" target="_blank" rel="noopener noreferrer">Installers release</a>.</p>
+        </div>
+
+        <div class="install-panel" role="tabpanel" id="panel-windows" aria-labelledby="tab-windows" data-os="windows">
+          <p class="install-note">Windows 10/11 (x64). Needs Git and Node.js 22.12+. <code>npm run setup</code> fetches the NVIDIA CUDA build of <code>whisper.cpp</code> when it finds an NVIDIA GPU, or the CPU build otherwise.</p>
+          <div class="cmd-wrap">
+            <pre><code id="cmd-windows">git clone https://github.com/daojohnny39/TNoteTaker.git
+cd TNoteTaker
+npm install
+npm run setup
+npm start</code></pre>
+            <button type="button" class="copy-btn" data-copy="cmd-windows">Copy</button>
+          </div>
+          <p class="install-alt">Or run <code>TNoteTaker-Setup.exe</code> (installs what's missing) from the <a href="https://github.com/daojohnny39/TNoteTaker/releases/tag/installers" target="_blank" rel="noopener noreferrer">Installers release</a>.</p>
+        </div>
+
+        <div class="install-panel" role="tabpanel" id="panel-linux" aria-labelledby="tab-linux" data-os="linux">
+          <p class="install-note">No <code>sudo</code> required. Installs Node.js 22+ in <code>~/.local</code> if missing, sets up models (or uses a CUDA/Vulkan <code>whisper-server</code> on <code>PATH</code>), and adds a desktop launcher.</p>
+          <div class="cmd-wrap">
+            <pre><code id="cmd-linux">git clone https://github.com/daojohnny39/TNoteTaker.git
+cd TNoteTaker
+bash scripts/Install-TNoteTaker.sh</code></pre>
+            <button type="button" class="copy-btn" data-copy="cmd-linux">Copy</button>
+          </div>
+          <p class="install-alt">Or run <code>npm install &amp;&amp; npm run setup &amp;&amp; npm run linux-app</code> inside an existing clone.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <p>TNoteTaker · Built by <a href="https://johnnydao.vercel.app/" target="_blank" rel="noopener noreferrer">Johnny Dao</a> · <a href="https://github.com/daojohnny39/TNoteTaker/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a></p>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>
