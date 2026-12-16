@@ -422,6 +422,37 @@ begin
 end;
 $$;
 
+-- Just your name, leaving the server as it is (a computer without a server of its own).
+create or replace function public.set_profile_name(new_name text)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+begin
+  if me is null then
+    raise exception 'TNT_NOT_SIGNED_IN' using errcode = 'P0001';
+  end if;
+  insert into public.profiles as p (user_id, display_name) values (me, left(trim(coalesce(new_name, '')), 60))
+  on conflict (user_id) do update set display_name = excluded.display_name, updated_at = now();
+end;
+$$;
+
+-- Takes your server out of your profile, only if it's still `old_url`: another
+-- computer may have put its own there since.
+create or replace function public.clear_profile_server(old_url text)
+returns void
+language sql
+security definer
+set search_path = ''
+as $$
+  update public.profiles
+  set server_url = '', server_pin = '', updated_at = now()
+  where user_id = (select auth.uid()) and server_url = old_url and old_url <> '';
+$$;
+
 -- Lists one of your computers' public keys (the newest 10 are kept).
 create or replace function public.add_device_key(new_key text)
 returns void
@@ -451,10 +482,12 @@ $$;
 revoke all on public.profiles, public.friend_requests, public.friendships from anon, authenticated;
 grant select on public.profiles to authenticated;
 revoke execute on function public.request_friend(text), public.answer_friend(uuid, boolean), public.cancel_friend_request(uuid),
-  public.remove_friend(uuid), public.my_friends(), public.set_profile(text, text, text), public.add_device_key(text)
+  public.remove_friend(uuid), public.my_friends(), public.set_profile(text, text, text), public.set_profile_name(text),
+  public.clear_profile_server(text), public.add_device_key(text)
   from public, anon;
 grant execute on function public.request_friend(text), public.answer_friend(uuid, boolean), public.cancel_friend_request(uuid),
-  public.remove_friend(uuid), public.my_friends(), public.set_profile(text, text, text), public.add_device_key(text)
+  public.remove_friend(uuid), public.my_friends(), public.set_profile(text, text, text), public.set_profile_name(text),
+  public.clear_profile_server(text), public.add_device_key(text)
   to authenticated;
 
 -- The API picks up the new table and function now rather than in a minute.

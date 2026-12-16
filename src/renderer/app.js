@@ -6592,7 +6592,9 @@ async function refreshFriendsDialog() {
   $('friend-host-toggle').checked = Boolean(res.friendHostEnabled);
   statusMsg.textContent = res.friendHostError
     ? `Couldn’t start sharing from this computer: ${res.friendHostError}`
-    : res.hasOwnServer
+    : res.httpServer
+      ? 'Friends can’t sign in to your server while it’s on http. Settings → Shared classes & long-term storage → Make it secure.'
+      : res.hasOwnServer
       ? 'Friends can see the classes you share and ask to join.'
       : 'Add friends by email. To share your own classes with them, turn on sharing from this computer, or claim a server in Settings.';
 

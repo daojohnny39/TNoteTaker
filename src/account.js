@@ -748,13 +748,10 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
   const setProfile = ({ name = '', url = '', pin = '' } = {}) =>
     friendCall('set_profile', { new_name: String(name).slice(0, 60), new_url: String(url).slice(0, 300), new_pin: String(pin) });
 
-  // Your own profile as it is in the account now (another computer may have changed it).
-  async function profile() {
-    if (!client || !user) return null;
-    const { data, error } = await client.from('profiles').select('display_name,server_url,server_pin').eq('user_id', user.id).maybeSingle();
-    if (error) return null;
-    return { name: String(data?.display_name || ''), url: String(data?.server_url || ''), pin: String(data?.server_pin || '') };
-  }
+  // Just the name, leaving the server another computer published.
+  const setProfileName = (name = '') => friendCall('set_profile_name', { new_name: String(name).slice(0, 60) });
+  // Takes the server out of the profile only if it's still `url` (checked in one step).
+  const clearProfileServer = (url) => friendCall('clear_profile_server', { old_url: String(url || '') });
 
   return {
     client,
@@ -765,7 +762,8 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
     cancelFriendRequest,
     removeFriend,
     setProfile,
-    profile,
+    setProfileName,
+    clearProfileServer,
     claimedServer,
     // The writer keys, newest first.
     writerKeys: () => (writerKey ? [writerKey, ...oldWriterKeys.filter((k) => k !== writerKey)].slice(0, 5) : []),

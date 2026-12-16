@@ -1559,22 +1559,19 @@ app.whenReady().then(() => {
     const name = resolveAuthorName();
     const intent = JSON.stringify([user.id, name, server]);
     if (intent === lastProfile) return;
-    let profile = { name, url: server?.url || '', pin: server?.pin || '' };
-    if (!server) {
-      const current = await account.profile();
-      if (!current || account.status()?.user?.id !== user.id) return;
+    let ok;
+    if (server) {
+      ok = (await account.setProfile({ name, url: server.url, pin: server.pin })).ok;
+    } else {
+      // Nothing read and written back: the name on its own, and a server cleared
+      // only if it's still the one this computer put there (both in one step each).
+      ok = (await account.setProfileName(name)).ok;
       const mine = prefs.publishedServer?.[user.id] || '';
-      const stillMine = mine && current.url === mine;
-      profile = { name, url: stillMine ? '' : current.url, pin: stillMine ? '' : current.pin };
-      if (current.name === profile.name && current.url === profile.url && current.pin === profile.pin) {
-        lastProfile = intent;
-        return;
-      }
+      if (ok && mine) ok = (await account.clearProfileServer(mine)).ok;
     }
-    const res = await account.setProfile(profile);
-    if (!res.ok || account.status()?.user?.id !== user.id) return;
+    if (!ok || account.status()?.user?.id !== user.id) return;
     lastProfile = intent;
-    prefs = { ...prefs, publishedServer: { ...(prefs.publishedServer || {}), [user.id]: server ? profile.url : '' } };
+    prefs = { ...prefs, publishedServer: { ...(prefs.publishedServer || {}), [user.id]: server ? server.url : '' } };
     writePrefsFile();
   }
 
@@ -1736,8 +1733,12 @@ app.whenReady().then(() => {
       }
     }
     if (account.status()?.user?.id !== forUser) return { ok: false, message: 'Signed out.', ...hostMeta() };
+    // Friends sign in over https only: a server of yours at an http address can't take them.
+    const claimed = account.claimedServer?.();
+    const httpServer = claimed?.url?.startsWith('http:') ? claimed.url : '';
     return {
       ok: true,
+      httpServer,
       me: { email: account.status()?.user?.email || '', displayName: resolveAuthorName() },
       friends: friendList.map(publicFriend),
       // (Leftovers between people who are friends now go in cleanUpRequests().)

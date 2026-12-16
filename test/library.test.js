@@ -1362,8 +1362,16 @@ test('a class joined over http moves to https when its server does, if its certi
     // A later start tries once more; still unknown, it stays marked (and nothing goes over http).
     await syncs(doesnt, 1);
     assert.equal(classOf(doesnt).shareNeedsInvite, true);
-    // Its owner's profile (with the certificate) arrives later: the next sync moves it.
+    // The certificate becomes known while the server can't be reached: still marked
+    // (its token doesn't go back to plain http).
+    await server.close();
     pins[1] = pin;
+    await syncs(doesnt, 1);
+    assert.equal(classOf(doesnt).shareNeedsInvite, true, 'a failed try keeps it marked');
+    assert.ok(classOf(doesnt).shareUrl.startsWith('http:'));
+    server = createStorageServer({ ...opts, httpsOnly: true });
+    await server.listen(port, '127.0.0.1');
+    // Reachable again: the next sync moves it.
     doesnt.refresh();
     for (let i = 0; i < 100 && classOf(doesnt).shareNeedsInvite; i++) {
       await timers[1].flush();

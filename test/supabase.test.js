@@ -32,6 +32,8 @@ test('the check can read all of setup.sql, and finds the lectures, classes and f
     { name: 'remove_friend', args: ['friend'] },
     { name: 'my_friends', args: [] },
     { name: 'set_profile', args: ['new_name', 'new_url', 'new_pin'] },
+    { name: 'set_profile_name', args: ['new_name'] },
+    { name: 'clear_profile_server', args: ['old_url'] },
     { name: 'add_device_key', args: ['new_key'] },
   ]);
 });

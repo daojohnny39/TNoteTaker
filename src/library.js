@@ -1156,10 +1156,11 @@ function createLibrary({
     try {
       seen = await probeCertificate(secureUrl);
     } catch {
-      // No https there (the "https only" answer wasn't the server's, or it changed
-      // back): the class stays where it is, unmarked.
-      if (cls.shareNeedsInvite && user === forUser && index) {
-        cls.shareNeedsInvite = false;
+      // Can't reach https there now (offline, the server down, or someone dropping
+      // it): the class stays marked, so its token never goes back to plain http. A
+      // new invite, or a later try that works, clears it.
+      if (!cls.shareNeedsInvite && user === forUser && index) {
+        cls.shareNeedsInvite = true;
         writeIndex();
         emit();
       }
