@@ -15,12 +15,14 @@
 
 const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { StringDecoder } = require('node:string_decoder');
 
 const PROVIDERS = {
   claude: { name: 'Claude', model: 'claude-haiku-5-5', modelName: 'Claude Haiku 5.5', folder: 'claude-code' },
   openai: { name: 'ChatGPT', model: 'gpt-6-luna', modelName: 'GPT-6 Luna', folder: 'codex' },
+  antigravity: { name: 'Antigravity', model: 'gemini-4-hydrogen', modelName: 'Gemini 4 Hydrogen', folder: 'antigravity' },
 };
 const IDS = Object.keys(PROVIDERS);
 
@@ -40,7 +42,7 @@ const MAX_OUTPUT = 1024 * 1024;
 const EXIT_GRACE = 1000;
 const MAX_CODE_LENGTH = 2000;
 // Sign-in pages the app may open in the browser; the programs print these.
-const SIGN_IN_HOSTS = ['claude.com', 'claude.ai', 'platform.claude.com', 'auth.openai.com'];
+const SIGN_IN_HOSTS = ['claude.com', 'claude.ai', 'platform.claude.com', 'auth.openai.com', 'accounts.google.com'];
 
 const TEST_SYSTEM = 'You check that a note-taking app can reach you. Follow the instruction exactly.';
 const TEST_PROMPT = 'Reply with exactly this text and nothing else: Ready to take notes.';
@@ -100,6 +102,9 @@ function missingMessage(id) {
   if (id === 'claude' && underRosetta()) {
     return 'Claude needs the Apple silicon build of this app, and this copy runs under Rosetta. Quit TNoteTaker and install Node.js for Apple silicon. Then, in the clone, delete node_modules and run npm install, and npm run mac-app if you open the app from Applications.';
   }
+  if (id === 'antigravity') {
+    return 'Antigravity CLI (agy) isn’t installed. Install it from https://antigravity.google and make sure agy is on PATH.';
+  }
   return `${PROVIDERS[id].name} support isn't installed. Run npm install.`;
 }
 
@@ -113,6 +118,28 @@ function findCodex() {
   } catch {
     return null;
   }
+}
+
+function findAntigravity() {
+  const exe = process.platform === 'win32' ? 'agy.exe' : 'agy';
+  const candidates = (process.env.PATH || '')
+    .split(path.delimiter)
+    .filter(Boolean)
+    .map((dir) => path.join(dir, exe));
+  if (process.platform === 'win32') {
+    if (process.env.LOCALAPPDATA) candidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'antigravity-cli', exe));
+    candidates.push(path.join(os.homedir(), '.local', 'bin', exe));
+  } else {
+    candidates.push(path.join(os.homedir(), '.local', 'bin', exe), `/usr/local/bin/${exe}`, `/opt/homebrew/bin/${exe}`);
+  }
+  for (const bin of candidates) {
+    try {
+      if (fs.statSync(bin).isFile()) return bin;
+    } catch {
+      // Not here.
+    }
+  }
+  return null;
 }
 
 // --- Reading the programs' output (no Electron here, so tests can cover it) ---
@@ -155,6 +182,17 @@ function parseCodexStatus(output) {
   const how = match[1].trim();
   if (/^chatgpt\b/i.test(how)) return { signedIn: true, account: '', plan: '', via: '' };
   return { signedIn: true, account: '', plan: '', via: /api key/i.test(how) ? 'an API key' : how };
+}
+
+// `agy login --status` exits 0 when signed in, 1 with "not signed in" otherwise.
+function parseAntigravityStatus(out) {
+  const combined = `${out?.stdout || ''}\n${out?.stderr || ''}`;
+  if (out?.code === 0) {
+    const email = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.exec(combined)?.[0] || '';
+    return { signedIn: true, account: email, plan: '', via: '' };
+  }
+  if (/\bnot signed in\b/i.test(combined)) return { signedIn: false };
+  return null;
 }
 
 // The sign-in page a login command prints, if it's one the app may open.
@@ -223,6 +261,43 @@ function parseCodexEvents(stdout) {
   return { text: text.trim(), model: '' };
 }
 
+// Partial response text from one line of `agy --output-format stream-json`.
+function antigravityStreamText(line) {
+  if (!line.startsWith('{') || !line.includes('text_delta')) return '';
+  try {
+    const event = JSON.parse(line);
+    if (event.event !== 'step_update') return '';
+    const step = event.step_update;
+    // Skip DONE so complete() doesn't emit the final response twice when ACTIVE chunks streamed.
+    if (step?.step_type !== 'agent_response' || step.state === 'DONE') return '';
+    return typeof step.text_delta === 'string' ? step.text_delta : '';
+  } catch {
+    return '';
+  }
+}
+
+// Antigravity's `--output-format stream-json` events, one JSON object per line.
+function parseAntigravityEvents(stdout) {
+  let model = '';
+  let result = null;
+  for (const line of stdout.split(/\r?\n/)) {
+    if (!line.trim().startsWith('{')) continue;
+    let event;
+    try {
+      event = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (event.event === 'init' && typeof event.init?.model === 'string') model = event.init.model;
+    else if (event.event === 'result' && event.result) result = event.result;
+  }
+  if (!result) throw new Error(lastLine(stdout) || 'Antigravity returned no answer.');
+  if (result.status !== 'SUCCESS') {
+    throw new Error(typeof result.error === 'string' && result.error ? result.error : `Antigravity stopped (${result.status || 'error'}).`);
+  }
+  return { text: String(result.response ?? '').trim(), model };
+}
+
 // The last meaningful line of a program's output, for error messages.
 function lastLine(output) {
   const lines = String(output)
@@ -266,24 +341,51 @@ function programFor(id, dataDir) {
       parseResult: (out) => parseClaudeResult(out.stdout),
     };
   }
+  if (id === 'openai') {
+    return {
+      bin: findCodex(),
+      home,
+      workDir,
+      env: { CODEX_HOME: home },
+      status: ['login', 'status'],
+      signIn: () => ['login'],
+      signInMethods: ['plan'],
+      signOut: ['logout'],
+      // The prompt comes on stdin ("-"). Read-only sandbox, no saved session, and none of
+      // the student's config or rules.
+      complete: (system) => [
+        'exec', '--json', '--model', PROVIDERS.openai.model, '--skip-git-repo-check', '--ephemeral',
+        '--ignore-user-config', '--ignore-rules', '--sandbox', 'read-only', '--color', 'never',
+        '-c', 'model_reasoning_effort="low"', '-c', `developer_instructions=${tomlString(system)}`, '-',
+      ],
+      parseStatus: (out) => parseCodexStatus(`${out.stdout}\n${out.stderr}`),
+      parseResult: (out) => parseCodexEvents(out.stdout),
+    };
+  }
   return {
-    bin: findCodex(),
+    bin: findAntigravity(),
     home,
     workDir,
-    env: { CODEX_HOME: home },
-    status: ['login', 'status'],
+    // Keep the user's real HOME so keyring auth and browser launch work; --settings and
+    // --disable-slash-commands isolate each notes request.
+    env: {},
+    status: ['login', '--status'],
     signIn: () => ['login'],
     signInMethods: ['plan'],
     signOut: ['logout'],
-    // The prompt comes on stdin ("-"). Read-only sandbox, no saved session, and none of
-    // the student's config or rules.
-    complete: (system) => [
-      'exec', '--json', '--model', PROVIDERS.openai.model, '--skip-git-repo-check', '--ephemeral',
-      '--ignore-user-config', '--ignore-rules', '--sandbox', 'read-only', '--color', 'never',
-      '-c', 'model_reasoning_effort="low"', '-c', `developer_instructions=${tomlString(system)}`, '-',
+    complete: () => [
+      '--model', PROVIDERS.antigravity.model,
+      '--effort', 'low',
+      '--disable-slash-commands',
+      '--input-format', 'stream-json',
+      '--output-format', 'stream-json',
+      '--settings', JSON.stringify({ toolPermission: 'strict', permissions: { deny: ['*'] } }),
     ],
-    parseStatus: (out) => parseCodexStatus(`${out.stdout}\n${out.stderr}`),
-    parseResult: (out) => parseCodexEvents(out.stdout),
+    formatInput: (system, prompt) => `${JSON.stringify({ event: 'user', message: { content: `${system}\n\n${prompt}` } })}\n`,
+    streams: true,
+    streamText: antigravityStreamText,
+    parseStatus: (out) => parseAntigravityStatus(out),
+    parseResult: (out) => parseAntigravityEvents(out.stdout),
   };
 }
 
@@ -481,9 +583,13 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) 
       input: null,
       timeout: SIGN_IN_TIMEOUT,
       onOutput: (output) => {
-        if (attempt.url) return;
-        attempt.url = findSignInUrl(output);
-        if (attempt.url) set(id, { canOpenPage: true });
+        if (!attempt.url) {
+          attempt.url = findSignInUrl(output);
+          if (attempt.url) set(id, { canOpenPage: true });
+        }
+        if (id === 'antigravity' && !accounts[id].needsCode && /paste the authorization code/i.test(output)) {
+          set(id, { needsCode: true });
+        }
       },
     });
     attempt.proc = run.proc;
@@ -531,13 +637,13 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) 
     return { ok: true };
   }
 
-  // Passes the code from Claude Code's manual login page to Claude Code, which asked
-  // for it ("Paste code here"). The app doesn't keep it.
+  // Passes the code from a manual login page (Claude Code or Antigravity) to the CLI,
+  // which asked for it on stdin. The app doesn't keep it.
   function submitCode(id, code) {
     check(id);
     const attempt = signIns[id];
     const clean = typeof code === 'string' ? code.trim() : '';
-    if (!attempt || id !== 'claude') return { ok: false, message: 'Nothing is waiting for a code.' };
+    if (!attempt || (id !== 'claude' && id !== 'antigravity')) return { ok: false, message: 'Nothing is waiting for a code.' };
     if (!clean || clean.length > MAX_CODE_LENGTH || /\s/.test(clean)) return { ok: false, message: 'That doesn’t look like a sign-in code.' };
     attempt.proc.stdin.write(`${clean}\n`);
     return { ok: true };
@@ -584,7 +690,8 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) 
           onText(piece);
         }
       : undefined;
-    const run = launch(program, program.complete(system, { stream }), { input: prompt, timeout, onLine });
+    const input = program.formatInput ? program.formatInput(system, prompt) : prompt;
+    const run = launch(program, program.complete(system, { stream }), { input, timeout, onLine });
     running.add(run.proc);
     requests[id].add(run.proc);
     let aborted = false;
@@ -617,6 +724,7 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) 
     // Whatever didn't stream (all of it, for Codex) arrives now.
     if (onText) {
       if (!streamed) onText(result.text);
+      else if (result.text.startsWith(streamed) && result.text.length > streamed.length) onText(result.text.slice(streamed.length));
       else if (result.text.startsWith(streamed.trim()) && result.text.length > streamed.trim().length) onText(result.text.slice(streamed.trim().length));
     }
     return { ...result, model: result.model || PROVIDERS[id].model, ms: Date.now() - started };
@@ -663,12 +771,16 @@ module.exports = {
   createAi,
   findClaude,
   findCodex,
+  findAntigravity,
   parseClaudeStatus,
   parseCodexStatus,
+  parseAntigravityStatus,
   findSignInUrl,
   launch,
   programFor,
   parseClaudeResult,
   parseCodexEvents,
+  parseAntigravityEvents,
   claudeStreamText,
+  antigravityStreamText,
 };

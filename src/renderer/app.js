@@ -2490,7 +2490,7 @@ $('notice-close').addEventListener('click', () => showNotice(''));
 
 const themeInputs = [...document.querySelectorAll('input[name="theme"]')];
 const noteFontInputs = [...document.querySelectorAll('input[name="note-font"]')];
-const NOTE_FONTS = ['playpen', 'shantell', 'inter'];
+const NOTE_FONTS = ['playpen', 'shantell', 'inter', 'opendyslexic'];
 let themeFadeTimer = null;
 
 // The notes font: set on the root element for notes.css, and the page is drawn
@@ -2549,9 +2549,14 @@ for (const input of noteFontInputs) input.addEventListener('change', () => setPr
 $('stats-toggle').addEventListener('change', (event) => setPrefs({ showStats: event.target.checked }));
 $('advanced-toggle').addEventListener('change', (event) => setPrefs({ advancedSettings: event.target.checked }));
 $('notes-toggle').addEventListener('change', (event) => setPrefs({ notesEnabled: event.target.checked }));
-for (const input of document.querySelectorAll('input[name="notes-provider"]')) {
-  input.addEventListener('change', () => setPrefs({ notesProvider: input.value }));
-}
+const notesProviderSeg = $('notes-provider-segmented');
+const notesProviderThumb = notesProviderSeg.querySelector('.seg-thumb');
+const notesProviderLabels = new Map(
+  [...notesProviderSeg.querySelectorAll('label')].map((label) => [label.querySelector('input').value, label]),
+);
+notesProviderSeg.addEventListener('change', (event) => {
+  if (event.target.name === 'notes-provider') setPrefs({ notesProvider: event.target.value });
+});
 $('voices-toggle').addEventListener('change', (event) => setPrefs({ filterVoices: event.target.checked }));
 $('share-toggle').addEventListener('change', (event) => {
   setPrefs({ shareEngine: event.target.checked });
@@ -2559,10 +2564,10 @@ $('share-toggle').addEventListener('change', (event) => {
 });
 
 // ---------------------------------------------------------------------------
-// AI accounts in Settings: the Claude or ChatGPT plan that will write notes. The
-// main process (ai.js) runs the sign-in and the test; this only shows them.
+// AI accounts in Settings: the Claude, ChatGPT, or Antigravity plan that will
+// write notes. The main process (ai.js) runs the sign-in and the test; this only shows them.
 
-const ACCOUNT_IDS = ['claude', 'openai'];
+const ACCOUNT_IDS = ['claude', 'openai', 'antigravity'];
 const accountCards = {};
 
 function accountCard({ id, otherSignIns }) {
@@ -3327,12 +3332,15 @@ function syncNotes() {
   renderNotesUi();
 }
 
-// "Notes by Claude / ChatGPT" in Settings, when both are signed in.
+// "Notes by Claude / ChatGPT / Antigravity" in Settings, when 2 or more are signed in.
 function renderNotesProvider() {
-  const both = ACCOUNT_IDS.every((id) => aiAccounts?.[id]?.state === 'signed-in');
-  $('notes-provider-row').hidden = !both;
+  const ready = ACCOUNT_IDS.filter((id) => aiAccounts?.[id]?.state === 'signed-in');
+  $('notes-provider-row').hidden = ready.length < 2;
+  if (ready.length < 2) return;
+  notesProviderSeg.classList.toggle('two', ready.length === 2);
+  notesProviderSeg.replaceChildren(notesProviderThumb, ...ready.map((id) => notesProviderLabels.get(id)).filter(Boolean));
   const current = notesAccount();
-  for (const input of document.querySelectorAll('input[name="notes-provider"]')) input.checked = input.value === current;
+  for (const input of notesProviderSeg.querySelectorAll('input[name="notes-provider"]')) input.checked = input.value === current;
 }
 
 // The line next to the Notes heading, and what the page says while empty.
@@ -3378,7 +3386,7 @@ function renderNotesUi() {
     body = 'Notes are turned off. The transcript still works.';
     action = 'Turn on notes';
   } else if (aiAccounts && !account) {
-    body = 'Sign in to Claude or ChatGPT, on your own plan, and notes are drawn here as the lecture goes.';
+    body = 'Sign in to Claude, ChatGPT, or Antigravity, on your own plan, and notes are drawn here as the lecture goes.';
     action = 'Sign in';
   } else if (mode !== 'idle' || transcript.hasText) {
     title = 'Listening…';
@@ -3489,7 +3497,10 @@ $('copy-notes-btn').addEventListener('click', async () => {
 // looks the same on any computer: the notes font, Inter for the labels over
 // the notes (its basic letters will do), and the code font if there's code.
 async function savedFontFaces(noteFont) {
-  const families = new Set([{ shantell: 'TNT Shantell', inter: 'TNT Inter' }[noteFont] || 'TNT Playpen', 'TNT Inter']);
+  const families = new Set([
+    { shantell: 'TNT Shantell', inter: 'TNT Inter', opendyslexic: 'TNT OpenDyslexic' }[noteFont] || 'TNT Playpen',
+    'TNT Inter',
+  ]);
   // (With Inter, code is in the system's own monospace font.)
   if (noteFont !== 'inter' && board.page.querySelector('code, .code-box')) families.add('TNT Mono');
   const labelsOnly = noteFont !== 'inter';
@@ -3516,7 +3527,8 @@ async function savedFontFaces(noteFont) {
       const woff2 = file.endsWith('.woff2');
       const range = rule.style.getPropertyValue('unicode-range');
       const weight = rule.style.getPropertyValue('font-weight');
-      return `@font-face{font-family:"${family}";src:url(data:font/${woff2 ? 'woff2' : 'ttf'};base64,${data[file]}) format("${woff2 ? 'woff2' : 'truetype'}");${weight ? `font-weight:${weight};` : ''}${range ? `unicode-range:${range};` : ''}}`;
+      const style = rule.style.getPropertyValue('font-style');
+      return `@font-face{font-family:"${family}";src:url(data:font/${woff2 ? 'woff2' : 'ttf'};base64,${data[file]}) format("${woff2 ? 'woff2' : 'truetype'}");${weight ? `font-weight:${weight};` : ''}${style ? `font-style:${style};` : ''}${range ? `unicode-range:${range};` : ''}}`;
     })
     .join('\n');
 }

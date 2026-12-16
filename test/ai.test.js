@@ -6,12 +6,16 @@ const os = require('node:os');
 const path = require('node:path');
 const { test } = require('node:test');
 const {
+  antigravityStreamText,
   claudeStreamText,
   createAi,
+  findAntigravity,
   findClaude,
   findCodex,
   findSignInUrl,
   launch,
+  parseAntigravityEvents,
+  parseAntigravityStatus,
   parseClaudeResult,
   parseClaudeStatus,
   parseCodexEvents,
@@ -249,4 +253,98 @@ test('a notes request stops when it is cancelled', async () => {
   await assert.rejects(request, /Stopped/);
   assert.ok(Date.now() - started < 3000, 'the program kept running');
   ai.stopAll();
+});
+
+test('reads Antigravity sign-in status, URLs, and headless stream-json events', () => {
+  assert.deepEqual(parseAntigravityStatus({ code: 0, stdout: 'Signed in as ada@example.com\n', stderr: '' }), {
+    signedIn: true,
+    account: 'ada@example.com',
+    plan: '',
+    via: '',
+  });
+  assert.deepEqual(parseAntigravityStatus({ code: 0, stdout: '', stderr: '' }), { signedIn: true, account: '', plan: '', via: '' });
+  assert.deepEqual(parseAntigravityStatus({ code: 1, stdout: '', stderr: 'Error: not signed in\n' }), { signedIn: false });
+  assert.equal(parseAntigravityStatus({ code: 2, stdout: '', stderr: 'boom\n' }), null);
+
+  const googleUrl = 'https://accounts.google.com/o/oauth2/auth?client_id=x&state=y';
+  assert.equal(findSignInUrl(`Open this URL:\n  ${googleUrl}\n`), googleUrl);
+
+  const agy = programFor('antigravity', os.tmpdir());
+  assert.deepEqual(agy.status, ['login', '--status']);
+  assert.deepEqual(agy.signIn('plan'), ['login']);
+  assert.deepEqual(agy.signOut, ['logout']);
+  const args = agy.complete('system');
+  assert.ok(args.includes('--disable-slash-commands'));
+  assert.ok(args.includes('gemini-4-hydrogen'));
+  assert.deepEqual(JSON.parse(agy.formatInput('sys', 'user prompt')), {
+    event: 'user',
+    message: { content: 'sys\n\nuser prompt' },
+  });
+
+  const active = JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'ACTIVE', text_delta: '<note>' } });
+  const done = JSON.stringify({ event: 'step_update', step_update: { step_type: 'agent_response', state: 'DONE', text_delta: '<note>ok</note>' } });
+  const init = JSON.stringify({ event: 'init', init: { model: 'gemini-4-hydrogen' } });
+  const result = JSON.stringify({ event: 'result', result: { status: 'SUCCESS', response: '<note>ok</note>\n' } });
+  assert.equal(antigravityStreamText(active), '<note>');
+  assert.equal(antigravityStreamText(done), '');
+  assert.deepEqual(parseAntigravityEvents(`${init}\n${active}\n${done}\n${result}\n`), {
+    text: '<note>ok</note>',
+    model: 'gemini-4-hydrogen',
+  });
+  assert.throws(
+    () => parseAntigravityEvents(`${JSON.stringify({ event: 'result', result: { status: 'ERROR', error: 'quota exceeded' } })}\n`),
+    /quota exceeded/,
+  );
+  // findAntigravity returns a file path when agy is installed, or null otherwise.
+  const bin = findAntigravity();
+  assert.ok(bin === null || fs.statSync(bin).isFile());
+});
+
+test('streams Antigravity notes and detects manual code prompts during sign-in', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tnt-ai-agy-'));
+  const agyStandIn = {
+    bin: process.execPath,
+    home: path.join(dir, 'home'),
+    workDir: path.join(dir, 'work'),
+    env: {},
+    status: ['-e', 'process.exit(0)'],
+    signIn: () => ['-e', 'console.log("https://accounts.google.com/o/oauth2/auth?state=1"); console.log("Paste the authorization code:"); process.stdin.once("data", () => process.exit(0));'],
+    signInMethods: ['plan'],
+    signOut: ['-e', 'process.exit(0)'],
+    complete: () => ['-e', 'let s=""; process.stdin.on("data",d=>s+=d); process.stdin.on("end",()=>{ const msg=JSON.parse(s.trim()).message.content; console.log(JSON.stringify({event:"step_update",step_update:{step_type:"agent_response",state:"ACTIVE",text_delta:"Hi "}})); console.log(JSON.stringify({event:"result",result:{status:"SUCCESS",response:"Hi "+msg.split("\\n\\n")[1]}})); });'],
+    formatInput: (system, prompt) => `${JSON.stringify({ event: 'user', message: { content: `${system}\n\n${prompt}` } })}\n`,
+    streams: true,
+    streamText: antigravityStreamText,
+    parseStatus: (out) => parseAntigravityStatus(out),
+    parseResult: (out) => parseAntigravityEvents(out.stdout),
+  };
+  const ai = createAi({ dataDir: dir, openExternal: async () => {}, programs: { antigravity: agyStandIn } });
+  await ai.refresh('antigravity');
+  assert.equal(ai.status().antigravity.state, 'signed-in');
+  assert.equal(ai.notesAccount('antigravity'), 'antigravity');
+
+  const pieces = [];
+  const answer = await ai.complete('antigravity', { system: 'sys', prompt: 'there', onText: (t) => pieces.push(t) });
+  assert.deepEqual(pieces, ['Hi ', 'there']);
+  assert.equal(answer.text, 'Hi there');
+
+  // Sign-in detects Google URL and manual code prompt, and submits the code on stdin.
+  const opened = [];
+  const aiSignIn = createAi({
+    dataDir: dir,
+    openExternal: async (url) => opened.push(url),
+    programs: { antigravity: agyStandIn },
+  });
+  aiSignIn.signIn('antigravity');
+  for (let i = 0; i < 40 && !aiSignIn.status().antigravity.needsCode; i++) await new Promise((r) => setTimeout(r, 25));
+  assert.equal(aiSignIn.status().antigravity.canOpenPage, true);
+  assert.equal(aiSignIn.status().antigravity.needsCode, true);
+  assert.equal((await aiSignIn.openSignInPage('antigravity')).ok, true);
+  assert.match(opened[0], /^https:\/\/accounts\.google\.com\//);
+  assert.equal(aiSignIn.submitCode('antigravity', 'auth-code-123').ok, true);
+  for (let i = 0; i < 40 && aiSignIn.status().antigravity.state !== 'signed-in'; i++) await new Promise((r) => setTimeout(r, 25));
+  assert.equal(aiSignIn.status().antigravity.state, 'signed-in');
+
+  ai.stopAll();
+  aiSignIn.stopAll();
 });

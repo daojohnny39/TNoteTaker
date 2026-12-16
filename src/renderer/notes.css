@@ -1,14 +1,17 @@
 /* The notes page: notes on cards, written in by a pencil. notes.js draws into it.
-   Fonts: Playpen Sans, Shantell Sans and Inter (SIL Open Font License; Inter's
-   @font-face is in styles.css) for the notes, Comic Mono (MIT) for code;
-   licenses in fonts/. Settings picks the notes font, which sets data-note-font
-   on the root element. */
+   Fonts: Playpen Sans, Shantell Sans, Inter (in styles.css), and OpenDyslexic
+   (SIL Open Font License) for the notes, Comic Mono (MIT) for code; licenses
+   in fonts/. Settings picks the notes font, which sets data-note-font on root. */
 
 @font-face { font-family: "TNT Playpen"; src: url("fonts/PlaypenSans-latin.woff2") format("woff2"); font-weight: 100 800; font-display: block; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
 @font-face { font-family: "TNT Playpen"; src: url("fonts/PlaypenSans-latin-ext.woff2") format("woff2"); font-weight: 100 800; font-display: block; unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF; }
 @font-face { font-family: "TNT Playpen"; src: url("fonts/PlaypenSans-greek.woff2") format("woff2"); font-weight: 100 800; font-display: block; unicode-range: U+0370-0377, U+037A-037F, U+0384-038A, U+038C, U+038E-03A1, U+03A3-03FF; }
 @font-face { font-family: "TNT Shantell"; src: url("fonts/ShantellSans-latin.woff2") format("woff2"); font-weight: 300 800; font-display: block; unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD; }
 @font-face { font-family: "TNT Shantell"; src: url("fonts/ShantellSans-latin-ext.woff2") format("woff2"); font-weight: 300 800; font-display: block; unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF; }
+@font-face { font-family: "TNT OpenDyslexic"; src: url("fonts/OpenDyslexic-Regular.woff2") format("woff2"); font-weight: 400; font-style: normal; font-display: block; }
+@font-face { font-family: "TNT OpenDyslexic"; src: url("fonts/OpenDyslexic-Bold.woff2") format("woff2"); font-weight: 700; font-style: normal; font-display: block; }
+@font-face { font-family: "TNT OpenDyslexic"; src: url("fonts/OpenDyslexic-Italic.woff2") format("woff2"); font-weight: 400; font-style: italic; font-display: block; }
+@font-face { font-family: "TNT OpenDyslexic"; src: url("fonts/OpenDyslexic-BoldItalic.woff2") format("woff2"); font-weight: 700; font-style: italic; font-display: block; }
 @font-face { font-family: "TNT Mono"; src: url("fonts/ComicMono.ttf") format("truetype"); font-display: block; }
 
 :root {
@@ -30,6 +33,7 @@
   --font-playpen: "TNT Playpen", "Segoe Print", "Bradley Hand", system-ui, sans-serif;
   --font-shantell: "TNT Shantell", "Segoe Print", "Bradley Hand", system-ui, sans-serif;
   --font-inter: "TNT Inter", "Segoe UI Variable Text", "Segoe UI", -apple-system, system-ui, sans-serif;
+  --font-opendyslexic: "TNT OpenDyslexic", system-ui, sans-serif;
   --label-font: var(--font-inter);
   /* The notes font (Settings): Playpen Sans unless another is picked. */
   --note-font: var(--font-playpen);
@@ -41,6 +45,10 @@
   --note-font: var(--font-inter);
   --note-size: 16px;
   --note-mono: "Cascadia Mono", "SF Mono", Consolas, ui-monospace, monospace;
+}
+:root[data-note-font="opendyslexic"] {
+  --note-font: var(--font-opendyslexic);
+  --note-size: 16px;
 }
 
 @media (prefers-color-scheme: dark) {

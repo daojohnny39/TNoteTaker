@@ -558,13 +558,14 @@
             <label><input type="radio" name="theme" value="dark"><span>Dark</span></label>
           </div>
         </div>
-        <div class="row">
+        <div class="row stacked">
           <span class="label" id="note-font-label">Notes font</span>
           <div class="segmented fonts" role="radiogroup" aria-labelledby="note-font-label">
             <span class="seg-thumb" aria-hidden="true"></span>
             <label><input type="radio" name="note-font" value="playpen"><span class="font-playpen">Playpen</span></label>
             <label><input type="radio" name="note-font" value="shantell"><span class="font-shantell">Shantell</span></label>
             <label><input type="radio" name="note-font" value="inter"><span class="font-inter">Inter</span></label>
+            <label><input type="radio" name="note-font" value="opendyslexic" title="OpenDyslexic"><span class="font-opendyslexic">OpenDyslexic</span></label>
           </div>
         </div>
         <label class="row adv-only">
@@ -627,8 +628,9 @@
       <section class="group" id="ai-group" aria-labelledby="ai-heading">
         <h3 id="ai-heading">Notes and AI accounts</h3>
         <p class="help intro">
-          A fast model on your own Claude or ChatGPT plan writes the notes. Sign in on Claude's or OpenAI's own page;
-          there's nothing else to install.
+          A fast model on your own Claude, ChatGPT, or Antigravity plan writes the notes. Sign in on your
+          provider's page; Claude and ChatGPT come ready to use, and Antigravity uses the <code>agy</code> CLI if
+          installed.
         </p>
         <div class="accounts" id="accounts"></div>
         <label class="row notes-row">
@@ -640,10 +642,11 @@
         </label>
         <div class="row notes-row" id="notes-provider-row" hidden>
           <span class="label" id="notes-provider-label">Notes by</span>
-          <div class="segmented two" role="radiogroup" aria-labelledby="notes-provider-label">
+          <div class="segmented" id="notes-provider-segmented" role="radiogroup" aria-labelledby="notes-provider-label">
             <span class="seg-thumb" aria-hidden="true"></span>
             <label><input type="radio" name="notes-provider" value="claude"><span>Claude</span></label>
             <label><input type="radio" name="notes-provider" value="openai"><span>ChatGPT</span></label>
+            <label><input type="radio" name="notes-provider" value="antigravity"><span>Antigravity</span></label>
           </div>
         </div>
       </section>

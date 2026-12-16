@@ -60,8 +60,8 @@ const WINDOW_BACKGROUND = { light: '#f5f4f0', dark: '#121211' };
 const TOP_BAR_HEIGHT = 52;
 const THEMES = ['system', 'light', 'dark'];
 const MAX_SAVE_CHARS = 50_000_000;
-const NOTES_PROVIDERS = ['claude', 'openai'];
-const NOTE_FONTS = ['playpen', 'shantell', 'inter'];
+const NOTES_PROVIDERS = ['claude', 'openai', 'antigravity'];
+const NOTE_FONTS = ['playpen', 'shantell', 'inter', 'opendyslexic'];
 const NOTES_TIMEOUT = 90_000;
 const MAX_NOTES_PROMPT = 40_000;
 

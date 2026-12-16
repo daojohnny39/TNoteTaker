@@ -1232,6 +1232,7 @@ body.dragging .drop-box { transform: none; }
 .group h4 { margin: 22px 0 2px; font-size: 14px; font-weight: 600; }
 
 .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.row.stacked { flex-direction: column; align-items: stretch; gap: 8px; }
 .row + .row { margin-top: 16px; }
 label.row { cursor: pointer; }
 .label { display: block; font-weight: 500; }
@@ -1280,16 +1281,28 @@ p.help:empty { display: none; }
 }
 .segmented.two { grid-template-columns: repeat(2, 1fr); }
 .segmented.two .seg-thumb { width: calc((100% - 6px) / 2); }
-.segmented.two:has(label:nth-of-type(2) input:checked) .seg-thumb { transform: translateX(100%); }
-.segmented:has(input[value="light"]:checked) .seg-thumb { transform: translateX(100%); }
-.segmented:has(input[value="dark"]:checked) .seg-thumb { transform: translateX(200%); }
-.segmented:has(input[value="shantell"]:checked) .seg-thumb { transform: translateX(100%); }
-.segmented:has(input[value="inter"]:checked) .seg-thumb { transform: translateX(200%); }
+.segmented:has(label:nth-of-type(2) input:checked) .seg-thumb { transform: translateX(100%); }
+.segmented:has(label:nth-of-type(3) input:checked) .seg-thumb { transform: translateX(200%); }
+/* 2x2 segmented grid for the 4 notes fonts so full names fit cleanly without crowding. */
+.segmented.fonts {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-rows: repeat(2, 1fr);
+}
+.segmented.fonts .seg-thumb {
+  bottom: auto;
+  width: calc((100% - 6px) / 2);
+  height: calc((100% - 6px) / 2);
+}
+.segmented.fonts:has(label:nth-of-type(1) input:checked) .seg-thumb { transform: translate(0, 0); }
+.segmented.fonts:has(label:nth-of-type(2) input:checked) .seg-thumb { transform: translate(100%, 0); }
+.segmented.fonts:has(label:nth-of-type(3) input:checked) .seg-thumb { transform: translate(0, 100%); }
+.segmented.fonts:has(label:nth-of-type(4) input:checked) .seg-thumb { transform: translate(100%, 100%); }
 /* Each font's name in that font. */
-.segmented.fonts label { padding: 0 11px; font-size: 13.5px; }
+.segmented.fonts label { padding: 0 12px; font-size: 13.5px; white-space: nowrap; }
 .font-playpen { font-family: var(--font-playpen); }
 .font-shantell { font-family: var(--font-shantell); }
 .font-inter { font-family: var(--font-inter); }
+.font-opendyslexic { font-family: var(--font-opendyslexic); font-size: 12.5px; }
 
 .switch {
   position: relative;
