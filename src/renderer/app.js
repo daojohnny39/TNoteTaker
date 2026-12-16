@@ -2632,7 +2632,7 @@ $('prefer-gpu-toggle').addEventListener('change', (event) => {
   setPrefs({ preferRemoteGpu: event.target.checked }).then(() => syncLink());
 });
 $('display-name-input').addEventListener('change', (event) => {
-  setPrefs({ displayName: event.target.value.trim() }).then(() => window.tnt.refreshLibrary().catch(() => {}));
+  setPrefs({ displayName: event.target.value.trim() }).then(() => window.tnt.refreshLectures().catch(() => {}));
 });
 $('storage-mode-segmented').addEventListener('change', (event) => {
   if (event.target.name === 'storage-mode') {

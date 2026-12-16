@@ -80,7 +80,7 @@ contextBridge.exposeInMainWorld('tnt', {
   testStorage: (draft) => ipcRenderer.invoke('storage:test', draft),
   storageHostStatus: () => ipcRenderer.invoke('storage:host-status'),
   regenerateStorageKey: () => ipcRenderer.invoke('storage:regenerate-key'),
-  onStorageHostStatus: (cb) => listen('storage:host-status', cb),
+  onStorageHostStatus: (callback) => ipcRenderer.on('storage:host-status', (_event, status) => callback(status)),
   // The window is closing: saved before it goes, so this one waits for the answer.
   closingLectures: (request) => ipcRenderer.sendSync('library:closing', request),
 });
