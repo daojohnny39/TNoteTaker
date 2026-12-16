@@ -748,6 +748,14 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
   const setProfile = ({ name = '', url = '', pin = '' } = {}) =>
     friendCall('set_profile', { new_name: String(name).slice(0, 60), new_url: String(url).slice(0, 300), new_pin: String(pin) });
 
+  // Your own profile as it is in the account now (another computer may have changed it).
+  async function profile() {
+    if (!client || !user) return null;
+    const { data, error } = await client.from('profiles').select('display_name,server_url,server_pin').eq('user_id', user.id).maybeSingle();
+    if (error) return null;
+    return { name: String(data?.display_name || ''), url: String(data?.server_url || ''), pin: String(data?.server_pin || '') };
+  }
+
   return {
     client,
     deviceKey,
@@ -757,6 +765,7 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
     cancelFriendRequest,
     removeFriend,
     setProfile,
+    profile,
     claimedServer,
     // The writer keys, newest first.
     writerKeys: () => (writerKey ? [writerKey, ...oldWriterKeys.filter((k) => k !== writerKey)].slice(0, 5) : []),

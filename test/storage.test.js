@@ -416,19 +416,19 @@ test('a changed or reset owner key stops working', async () => {
 
 test('user ids that differ only in case are one user (Windows and Mac folders ignore case)', async () => {
   const dir = tempDir();
-  const server = createStorageServer({ rootDir: dir, ownerKey: 'k-owner', claimedBy: 'owner', allowFriendPersonalBackups: true });
+  const server = createStorageServer({ rootDir: dir, tls: TLS, ownerKey: 'k-owner', claimedBy: 'owner', allowFriendPersonalBackups: true });
   try {
     const { port } = await server.listen(0, '127.0.0.1');
-    const url = `http://127.0.0.1:${port}`;
+    const url = `https://127.0.0.1:${port}`;
     const victimDev = friendDevice('victim-id');
     const otherDev = friendDevice('other-id');
     // A friend list with a case twin keeps one user.
-    await createRemoteStore(url, { token: 'k-owner' }).syncFriends([victimDev.entry, { ...otherDev.entry, userId: 'VICTIM-ID' }, otherDev.entry]);
+    await createRemoteStore(url, { pin: PIN, token: 'k-owner' }).syncFriends([victimDev.entry, { ...otherDev.entry, userId: 'VICTIM-ID' }, otherDev.entry]);
     assert.deepEqual(Object.keys(server.state().users).sort(), ['other-id', 'owner', 'victim-id']);
-    const anon = createRemoteStore(url);
-    const victim = createRemoteStore(url, { token: await victimDev.signIn(anon) });
+    const anon = createRemoteStore(url, { pin: PIN });
+    const victim = createRemoteStore(url, { pin: PIN, token: await victimDev.signIn(anon) });
     await victim.putPersonalLecture('victim-id', 'p1', { id: 'p1', title: 'Mine' }, Buffer.from('private'));
-    const other = createRemoteStore(url, { token: await otherDev.signIn(anon) });
+    const other = createRemoteStore(url, { pin: PIN, token: await otherDev.signIn(anon) });
     await assert.rejects(() => other.listPersonalLectures('VICTIM-ID'), (err) => err.status === 403);
     await assert.rejects(() => other.getPersonalLectureBody('Victim-Id', 'p1'), (err) => err.status === 403);
     assert.equal((await victim.listPersonalLectures('victim-id')).length, 1);
@@ -475,17 +475,17 @@ test('shared lectures can be changed only by whoever added them', async () => {
 
 test('only the owner says who the friends are', async () => {
   const dir = tempDir();
-  const server = createStorageServer({ rootDir: dir, ownerKey: 'k-owner', claimedBy: 'owner' });
+  const server = createStorageServer({ rootDir: dir, tls: TLS, ownerKey: 'k-owner', claimedBy: 'owner' });
   try {
     const { port } = await server.listen(0, '127.0.0.1');
-    const url = `http://127.0.0.1:${port}`;
+    const url = `https://127.0.0.1:${port}`;
     const amy = friendDevice('amy');
-    await createRemoteStore(url, { token: 'k-owner' }).syncFriends([amy.entry]);
-    const amyStore = createRemoteStore(url, { token: await amy.signIn(createRemoteStore(url)) });
+    await createRemoteStore(url, { pin: PIN, token: 'k-owner' }).syncFriends([amy.entry]);
+    const amyStore = createRemoteStore(url, { pin: PIN, token: await amy.signIn(createRemoteStore(url, { pin: PIN })) });
     // A friend can't change the list (or add themselves a key).
     await assert.rejects(() => amyStore.syncFriends([amy.entry, friendDevice('eve').entry]), (err) => err.status === 403);
     // An invalid key in the list is left out.
-    await createRemoteStore(url, { token: 'k-owner' }).syncFriends([{ userId: 'bob', keys: ['not-a-key'] }]);
+    await createRemoteStore(url, { pin: PIN, token: 'k-owner' }).syncFriends([{ userId: 'bob', keys: ['not-a-key'] }]);
     assert.deepEqual(server.state().users.bob.keys, []);
   } finally {
     await server.close();
@@ -541,7 +541,7 @@ test('state from before: ids lowercased, self-registered members dropped, their 
   write('personal/Solo-Id/lectures/p1.json', JSON.stringify({ id: 'p1' }));
   // Solo's recording from before writers were kept, under the old id's case.
   write('shared/BIO/lectures/solo-lec.json', JSON.stringify({ id: 'solo-lec', authorId: 'Solo-Id' }));
-  const server = createStorageServer({ rootDir: dir });
+  const server = createStorageServer({ rootDir: dir, tls: TLS });
   try {
     const st = server.state();
     // Members chose their own ids back then: out, until the owner's app sends its friends.
@@ -549,15 +549,15 @@ test('state from before: ids lowercased, self-registered members dropped, their 
     assert.equal(st.claimedBy, 'owner-id');
     assert.deepEqual(st.classes.bio.members, ['owner-id', 'solo-id']);
     const { port } = await server.listen(0, '127.0.0.1');
-    const url = `http://127.0.0.1:${port}`;
+    const url = `https://127.0.0.1:${port}`;
     for (const old of ['tnt-usr:twin', 'tnt-usr:real', 'tnt-usr:solo']) {
-      await assert.rejects(() => createRemoteStore(url, { token: old }).getMe(), (err) => err.status === 401);
+      await assert.rejects(() => createRemoteStore(url, { pin: PIN, token: old }).getMe(), (err) => err.status === 401);
     }
     // Solo is the owner's friend after all: signed in with a device key, their
     // backups are there under the lowercase id…
     const solo = friendDevice('solo-id');
-    await createRemoteStore(url, { token: 'k-owner' }).syncFriends([solo.entry]);
-    const soloStore = createRemoteStore(url, { token: await solo.signIn(createRemoteStore(url)) });
+    await createRemoteStore(url, { pin: PIN, token: 'k-owner' }).syncFriends([solo.entry]);
+    const soloStore = createRemoteStore(url, { pin: PIN, token: await solo.signIn(createRemoteStore(url, { pin: PIN })) });
     assert.equal((await soloStore.listPersonalLectures('solo-id')).length, 1);
     // …and their own older recording is still theirs to change.
     await soloStore.putSharedLecture('bio', 'solo-lec', { id: 'solo-lec', title: 'Edited' });
@@ -569,24 +569,24 @@ test('state from before: ids lowercased, self-registered members dropped, their 
 
 test('after a reset, the old owner and their friends are out, and the classes go to the new owner', async () => {
   const dir = tempDir();
-  const server = createStorageServer({ rootDir: dir, allowFriendPersonalBackups: true });
+  const server = createStorageServer({ rootDir: dir, tls: TLS, allowFriendPersonalBackups: true });
   try {
     const { port } = await server.listen(0, '127.0.0.1');
-    const url = `http://127.0.0.1:${port}`;
-    const anon = createRemoteStore(url);
+    const url = `https://127.0.0.1:${port}`;
+    const anon = createRemoteStore(url, { pin: PIN });
     const first = await anon.claimServer({ claimCode: server.state().claimCode, ownerId: 'u-old' });
-    const old = createRemoteStore(url, { token: first.ownerKey });
+    const old = createRemoteStore(url, { pin: PIN, token: first.ownerKey });
     await old.putClassInfo('bio', { name: 'Bio' });
     await old.putPersonalLecture('u-old', 'p1', { id: 'p1' }, Buffer.from('SECRET'));
     const pal = friendDevice('u-pal');
     await old.syncFriends([pal.entry]);
-    const palStore = createRemoteStore(url, { token: await pal.signIn(anon) });
+    const palStore = createRemoteStore(url, { pin: PIN, token: await pal.signIn(anon) });
     const code = server.resetClaim();
     await assert.rejects(() => palStore.classDirectory(), (err) => err.status === 401);
     await assert.rejects(() => pal.signIn(anon), (err) => err.status === 403);
     const fresh = await anon.claimServer({ claimCode: code, ownerId: 'u-new' });
     assert.equal(server.state().classes.bio.ownerId, 'u-new');
-    assert.equal((await createRemoteStore(url, { token: fresh.ownerKey }).createClassInvite('bio')).ok, true);
+    assert.equal((await createRemoteStore(url, { pin: PIN, token: fresh.ownerKey }).createClassInvite('bio')).ok, true);
   } finally {
     await server.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -661,21 +661,21 @@ test('a server can’t get a signature meant for another server (relaying a sign
 
 test('a friend’s join stops working once they’re unfriended; a plain invite doesn’t', async () => {
   const dir = tempDir();
-  const server = createStorageServer({ rootDir: dir, ownerKey: 'k-owner', claimedBy: 'owner', secret: 's-4' });
+  const server = createStorageServer({ rootDir: dir, tls: TLS, ownerKey: 'k-owner', claimedBy: 'owner', secret: 's-4' });
   try {
     const { port } = await server.listen(0, '127.0.0.1');
-    const url = `http://127.0.0.1:${port}`;
-    const owner = createRemoteStore(url, { token: 'k-owner' });
+    const url = `https://127.0.0.1:${port}`;
+    const owner = createRemoteStore(url, { pin: PIN, token: 'k-owner' });
     await owner.putClassInfo('bio', { name: 'Bio', ownerId: 'owner' });
     const pal = friendDevice('u-pal');
     await owner.syncFriends([pal.entry]);
-    const palStore = createRemoteStore(url, { token: await pal.signIn(createRemoteStore(url)) });
+    const palStore = createRemoteStore(url, { pin: PIN, token: await pal.signIn(createRemoteStore(url, { pin: PIN })) });
     await palStore.requestJoinClass('bio');
     const { incoming } = await owner.listJoinRequests();
     const approved = await owner.respondJoinRequest(incoming[0].id, 'approve');
-    const joined = createRemoteStore(url, { token: decodeClassInvite(approved.request.invite).shareToken });
+    const joined = createRemoteStore(url, { pin: PIN, token: decodeClassInvite(approved.request.invite).shareToken });
     assert.equal((await joined.listSharedLectures('bio')).length, 0);
-    const plain = createRemoteStore(url, { token: (await owner.createClassInvite('bio')).shareToken });
+    const plain = createRemoteStore(url, { pin: PIN, token: (await owner.createClassInvite('bio')).shareToken });
     await owner.syncFriends([]);
     await assert.rejects(() => joined.listSharedLectures('bio'), (err) => err.status === 403);
     assert.equal((await plain.listSharedLectures('bio')).length, 0, 'an invite you hand out still works');
@@ -687,12 +687,21 @@ test('a friend’s join stops working once they’re unfriended; a plain invite 
 
 test('sign-in challenges: 20 waiting per address', async () => {
   const dir = tempDir();
-  const server = createStorageServer({ rootDir: dir, ownerKey: 'k-owner', claimedBy: 'owner' });
+  const server = createStorageServer({ rootDir: dir, tls: TLS, ownerKey: 'k-owner', claimedBy: 'owner' });
   try {
     const { port } = await server.listen(0, '127.0.0.1');
-    const ask = () => fetch(`http://127.0.0.1:${port}/v1/auth/challenge`, { method: 'POST' });
-    for (let i = 0; i < 20; i++) assert.equal((await ask()).status, 200);
-    assert.equal((await ask()).status, 429);
+    const https = require('node:https');
+    const ask = () => new Promise((resolve, reject) => {
+      const req = https.request({ host: '127.0.0.1', port, path: '/v1/auth/challenge', method: 'POST', rejectUnauthorized: false }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    for (let i = 0; i < 20; i++) assert.equal(await ask(), 200);
+    assert.equal(await ask(), 429);
+    // Plain http gets no challenge at all (if the server takes http).
   } finally {
     await server.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -732,5 +741,24 @@ test('invites carry a self-made certificate’s fingerprint, even with a public 
   } finally {
     await Promise.all([selfMade.close(), authority.close()]);
     for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('no sign-in over plain http: a server’s name there is whatever the request says', async () => {
+  const dir = tempDir();
+  const server = createStorageServer({ rootDir: dir, tls: TLS, httpsOnly: false, ownerKey: 'k-owner', claimedBy: 'owner' });
+  try {
+    const { port } = await server.listen(0, '127.0.0.1');
+    const sam = friendDevice('u-sam');
+    await createRemoteStore(`https://127.0.0.1:${port}`, { token: 'k-owner', pin: PIN }).syncFriends([sam.entry]);
+    // The server won't hand out a challenge over http (a relay would ask with a forged Host)…
+    const res = await fetch(`http://127.0.0.1:${port}/v1/auth/challenge`, { method: 'POST', headers: { Host: 'mallory.example' } });
+    assert.equal(res.status, 403);
+    // …and the app won't sign one there.
+    await assert.rejects(() => sam.signIn(createRemoteStore(`http://127.0.0.1:${port}`)), (err) => ['TNT_NEEDS_HTTPS'].includes(err.code) || err.status === 403);
+    assert.ok(await sam.signIn(createRemoteStore(`https://127.0.0.1:${port}`, { pin: PIN })));
+  } finally {
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -1317,20 +1317,23 @@ test('a class joined over http moves to https when its server does, if its certi
     assert.ok(minted.storageUrl.startsWith('http:'));
     // Two classmates: one whose app knows the certificate (say from the owner's
     // profile), one whose app doesn't.
-    const make = (dir, known) => {
+    const pins = [pin, ''];
+    const timers = [fakeTimers(), fakeTimers()];
+    const make = (dir, n) => {
+      const account = fakeAccount();
       const lib = createLibrary({
         dataDir: dir,
-        getClient: () => fakeAccount().client,
+        getClient: () => account.client,
         getAuthor: () => ({ name: 'Mate' }),
         getWriterKeys: () => ['mate-writer-key-0123456789abcdef-secret'],
-        getPinFor: () => known,
-        timers: fakeTimers(),
+        getPinFor: () => pins[n],
+        timers: timers[n],
       });
       lib.start(USER);
       return lib;
     };
-    const knows = make(dirs[0], pin);
-    const doesnt = make(dirs[1], '');
+    const knows = make(dirs[0], 0);
+    const doesnt = make(dirs[1], 1);
     assert.equal((await knows.joinSharedClass(minted.invite)).ok, true);
     assert.equal((await doesnt.joinSharedClass(minted.invite)).ok, true);
     // The server goes https only.
@@ -1349,6 +1352,30 @@ test('a class joined over http moves to https when its server does, if its certi
     assert.equal(classOf(doesnt).shareNeedsInvite, true, 'the other waits for a new invite');
     assert.ok(classOf(doesnt).shareUrl.startsWith('http:'));
     assert.ok(joinedId(knows) && joinedId(doesnt));
+    const syncs = async (lib, n) => {
+      lib.refresh();
+      for (let i = 0; i < 30; i++) {
+        await timers[n].flush();
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+    // A later start tries once more; still unknown, it stays marked (and nothing goes over http).
+    await syncs(doesnt, 1);
+    assert.equal(classOf(doesnt).shareNeedsInvite, true);
+    // Its owner's profile (with the certificate) arrives later: the next sync moves it.
+    pins[1] = pin;
+    doesnt.refresh();
+    for (let i = 0; i < 100 && classOf(doesnt).shareNeedsInvite; i++) {
+      await timers[1].flush();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(classOf(doesnt).shareNeedsInvite, false, 'retried once the certificate is known');
+    assert.ok(classOf(doesnt).shareUrl.startsWith('https:'));
+    // Back to a classmate who doesn't know it, for the new-invite case below.
+    pins[1] = '';
+    doesnt.unlinkSharedClass(joinedId(doesnt));
+    assert.equal((await doesnt.joinSharedClass(minted.invite)).ok, true);
+    assert.equal(classOf(doesnt).shareNeedsInvite, true);
     // A new https invite for the same class is taken, and it syncs again.
     const fresh = await secureOwner.createClassInvite(bio);
     assert.equal((await doesnt.joinSharedClass(fresh.invite)).ok, true);

@@ -1156,7 +1156,13 @@ function createLibrary({
     try {
       seen = await probeCertificate(secureUrl);
     } catch {
-      // No https there either: try again on the next sync.
+      // No https there (the "https only" answer wasn't the server's, or it changed
+      // back): the class stays where it is, unmarked.
+      if (cls.shareNeedsInvite && user === forUser && index) {
+        cls.shareNeedsInvite = false;
+        writeIndex();
+        emit();
+      }
       return false;
     }
     if (user !== forUser || !index) return false;
@@ -1170,8 +1176,19 @@ function createLibrary({
     return !cls.shareNeedsInvite;
   }
 
+  const retriedMove = new Set(); // classes whose new-invite mark was retried this session
+
   async function syncOneSharedClass(cls, forUser, { moved = false } = {}) {
-    if (!cls?.shareId || !index || user !== forUser || cls.shareNeedsInvite) return { added: 0 };
+    if (!cls?.shareId || !index || user !== forUser) return { added: 0 };
+    if (cls.shareNeedsInvite) {
+      // Tried again once per start, and whenever its certificate becomes known (the
+      // owner's profile can arrive after the first sync). Never over http meanwhile.
+      const known = typeof getPinFor === 'function' && getPinFor(cls.shareUrl.replace(/^http:/i, 'https:'), cls);
+      if (retriedMove.has(cls.id) && !known) return { added: 0 };
+      retriedMove.add(cls.id);
+      await moveShareToHttps(cls, forUser);
+      if (cls.shareNeedsInvite || user !== forUser || !index) return { added: 0 };
+    }
     try {
       return await syncSharedClassNow(cls, forUser);
     } catch (err) {

@@ -565,11 +565,15 @@ function createRemoteStore(baseUrl, { token = '', writerKey = '', pin = '', onRe
     async signIn({ userId, publicKey, sign }) {
       const { data, peerFingerprint } = await request('POST', '/v1/auth/challenge', { json: {}, tokenOverride: '', withPeer: true });
       const { nonce, server } = data || {};
-      // Only what this connection really is gets signed: the certificate it came over,
-      // or the address it was made to. A server naming another server (to pass the
-      // signature on and sign in there as you) gets nothing.
-      const mine = [`http:${new URL(origin).host}`, ...(peerFingerprint ? [`sha256:${peerFingerprint}`] : [])];
-      if (!mine.includes(server) || typeof nonce !== 'string') {
+      // Only what this connection really is gets signed: the certificate it came over.
+      // A server naming another server (to pass the signature on and sign in there as
+      // you) gets nothing.
+      // Over https only: plain http says nothing about which server answered (anyone
+      // can name any host), so a signature there could be passed on.
+      if (!peerFingerprint) {
+        throw Object.assign(new Error('Signing in to a friend’s server needs a secure (https) connection.'), { code: 'TNT_NEEDS_HTTPS' });
+      }
+      if (server !== `sha256:${peerFingerprint}` || typeof nonce !== 'string') {
         throw Object.assign(new Error('This server asked to be signed in to as a different server, so it wasn’t.'), { code: 'TNT_WRONG_SERVER' });
       }
       const signature = await sign(loginMessage(server, nonce, userId));
@@ -954,8 +958,8 @@ function createStorageServer(options = {}) {
   const CHALLENGE_MS = 2 * 60_000;
 
   // What this server is, in what a device signs to sign in here (see loginMessage):
-  // its certificate over https, its address over plain http.
-  const serverIdentity = (req) => (req.socket.encrypted ? `sha256:${fingerprint}` : `http:${req.headers.host || ''}`);
+  // its certificate. Sign-ins are over https only (see the challenge below).
+  const serverIdentity = () => `sha256:${fingerprint}`;
 
   function canAccessSharedClass(auth, shareId) {
     if (auth.role === 'owner') return true;
@@ -1253,6 +1257,13 @@ function createStorageServer(options = {}) {
         }
         persistStateSync();
         return sendJson(res, 200, { ok: true, friends: Object.values(next).filter((u) => u.role === 'member').length });
+      }
+
+      // Friends sign in over https only, where the certificate says which server this is.
+      // (Over http a server's name is whatever the request says, so another server
+      // could pass a sign-in on.) A server behind a proxy that adds TLS can't take them.
+      if (parts[0] === 'v1' && parts[1] === 'auth' && !(req.socket.encrypted && fingerprint)) {
+        return sendJson(res, 403, { error: 'Sign in to this server over https.', https: true });
       }
 
       if (parts[0] === 'v1' && parts[1] === 'auth' && parts[2] === 'challenge' && req.method === 'POST') {

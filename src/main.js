@@ -1541,9 +1541,10 @@ app.whenReady().then(() => {
 
   // The server your friends reach you on, in your profile.
   let lastProfile = '';
-  // The account's claimed server (whichever computer claimed it), else a server this
-  // computer runs. A computer with neither leaves the profile alone, so it doesn't
-  // blank the server another computer published; it clears only one it published.
+  // Your name, and the server: the account's claimed server (whichever computer
+  // claimed it), else a server this computer runs. A computer with neither keeps
+  // the server already in the profile (another computer's), and clears it only if
+  // it's the one this computer put there and stopped running.
   async function publishProfile() {
     const user = account?.status()?.user;
     if (!user) return;
@@ -1555,15 +1556,25 @@ app.whenReady().then(() => {
         : prefs.friendHostEnabled && friendServer && friendHostState.url
           ? { url: friendHostState.url, pin: friendServer.fingerprint() }
           : null;
-    const mineBefore = prefs.publishedServer?.[user.id] || '';
-    if (!server && !mineBefore) return;
-    const profile = { name: resolveAuthorName(), url: server?.url || '', pin: server?.pin || '' };
-    const signature = JSON.stringify([user.id, profile]);
-    if (signature === lastProfile) return;
+    const name = resolveAuthorName();
+    const intent = JSON.stringify([user.id, name, server]);
+    if (intent === lastProfile) return;
+    let profile = { name, url: server?.url || '', pin: server?.pin || '' };
+    if (!server) {
+      const current = await account.profile();
+      if (!current || account.status()?.user?.id !== user.id) return;
+      const mine = prefs.publishedServer?.[user.id] || '';
+      const stillMine = mine && current.url === mine;
+      profile = { name, url: stillMine ? '' : current.url, pin: stillMine ? '' : current.pin };
+      if (current.name === profile.name && current.url === profile.url && current.pin === profile.pin) {
+        lastProfile = intent;
+        return;
+      }
+    }
     const res = await account.setProfile(profile);
     if (!res.ok || account.status()?.user?.id !== user.id) return;
-    lastProfile = signature;
-    prefs = { ...prefs, publishedServer: { ...(prefs.publishedServer || {}), [user.id]: profile.url } };
+    lastProfile = intent;
+    prefs = { ...prefs, publishedServer: { ...(prefs.publishedServer || {}), [user.id]: server ? profile.url : '' } };
     writePrefsFile();
   }
 
@@ -1650,6 +1661,7 @@ app.whenReady().then(() => {
     friendsLoadedFor = '';
     lastProfile = '';
     lastFriendSync = '';
+    friendsCheckedAt = 0; // the new account's friends are read at once
   }
 
   // A request left over between two people who are friends now (both had asked):
@@ -1663,8 +1675,12 @@ app.whenReady().then(() => {
   // Joins a class a friend's server says this computer was let into, if this
   // computer asked for it. The friend's server address and certificate come from
   // their profile, not the invite, so a server can't send your recordings elsewhere.
-  async function joinApproved(store, friend, shareId, invite) {
-    const key = `${friend.serverUrl}|${shareId}`;
+  const joinKey = (userId, url, shareId) => `${userId}|${url}|${String(shareId || '').toLowerCase()}`;
+
+  async function joinApproved(store, friend, shareId, invite, forUser) {
+    // Only into the library of the account that asked (another may have signed in since).
+    if (!forUser || account?.status()?.user?.id !== forUser) return false;
+    const key = joinKey(forUser, friend.serverUrl, shareId);
     if (!store.joins[key]) return false;
     const parsed = decodeClassInvite(invite);
     if (!parsed || parsed.shareId !== String(shareId || '').toLowerCase()) return false;
@@ -1703,13 +1719,14 @@ app.whenReady().then(() => {
     const store = loadJoinStore();
     const joinOutgoing = [];
     for (const friend of friendList) {
-      if (!friend.serverUrl || !Object.keys(store.joins).some((k) => k.startsWith(`${friend.serverUrl}|`))) continue;
+      if (account.status()?.user?.id !== forUser) break;
+      if (!friend.serverUrl || !Object.keys(store.joins).some((k) => k.startsWith(`${forUser}|${friend.serverUrl}|`))) continue;
       try {
         const j = await onFriendServer(friend, (c) => c.listJoinRequests());
         for (const r of j?.outgoing || []) {
           if (r.status === 'approved' && r.invite) {
             // Cleared from the server only once joined, so an approval isn't lost.
-            if (await joinApproved(store, friend, r.shareId, r.invite)) await onFriendServer(friend, (c) => c.dismissJoinRequest(r.id)).catch(() => {});
+            if (await joinApproved(store, friend, r.shareId, r.invite, forUser)) await onFriendServer(friend, (c) => c.dismissJoinRequest(r.id)).catch(() => {});
           } else if (r.status === 'pending') {
             joinOutgoing.push({ ...r, friendId: friend.userId });
           }
@@ -1770,10 +1787,11 @@ app.whenReady().then(() => {
     const sid = String(shareId || '').toLowerCase();
     try {
       const store = loadJoinStore();
-      store.joins[`${friend.serverUrl}|${sid}`] = true;
+      const forUser = account.status()?.user?.id;
+      store.joins[joinKey(forUser, friend.serverUrl, sid)] = true;
       saveJoinStore(store);
       const res = await onFriendServer(friend, (c) => c.requestJoinClass(sid));
-      if (res?.status === 'approved' && res.invite) await joinApproved(loadJoinStore(), friend, sid, res.invite);
+      if (res?.status === 'approved' && res.invite) await joinApproved(loadJoinStore(), friend, sid, res.invite, forUser);
       return { ok: true, ...res };
     } catch (err) {
       return { ok: false, message: err.message || 'Could not request to join class.' };
