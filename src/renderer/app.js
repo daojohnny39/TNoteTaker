@@ -2796,6 +2796,9 @@ async function setPrefs(patch) {
     showNotice(`Couldn't save that setting: ${err.message}`);
   }
   renderPrefs();
+  if (['storageMode', 'storageUrl', 'storageKey', 'storageHostEnabled'].some((k) => k in patch)) {
+    loadRemoteOwnerRules();
+  }
 }
 
 for (const input of themeInputs) {
@@ -3039,6 +3042,7 @@ function populateServerDialog(res) {
     const freeText = st.diskTotalBytes ? ` · ${formatDriveBytes(st.diskFreeBytes || 0)} drive free` : '';
     $('remote-summary-meta').textContent = `${policyLabel} · ${usedText}${capText} used${freeText}`;
   }
+  renderStorage();
 }
 
 async function openServerDialog(opener) {
@@ -3073,6 +3077,7 @@ function closeServerDialog() {
   if (back?.isConnected && back.checkVisibility()) back.focus({ preventScroll: true });
 }
 
+let lastServerRefreshAt = 0;
 async function loadRemoteOwnerRules() {
   const discBox = $('remote-account-discovery');
   const acctClaimUrl = login?.user?.claimedServerUrl || '';
@@ -3093,19 +3098,30 @@ async function loadRemoteOwnerRules() {
   const homeBtn = $('home-server-btn');
   const activeUrl = (prefs.storageMode === 'remote' && prefs.storageUrl) || (prefs.storageHostEnabled && storageHostStatus.url);
   if (!activeUrl) {
+    serverConfigCache = null;
     if (box) box.hidden = true;
     if (homeBtn) homeBtn.hidden = true;
+    renderStorage();
     return;
   }
   const res = await window.tnt.getRemoteServerConfig().catch(() => null);
-  if (!res?.ok || res.role !== 'owner' || !res.config) {
+  lastServerRefreshAt = Date.now();
+  if (!res?.ok) {
+    serverConfigCache = null;
     if (box) box.hidden = true;
     if (homeBtn) homeBtn.hidden = true;
+    renderStorage();
     return;
   }
-  if (box) box.hidden = false;
-  if (homeBtn) homeBtn.hidden = false;
-  populateServerDialog(res);
+  serverConfigCache = res;
+  const isOwner = res.role === 'owner' && Boolean(res.config);
+  if (box) box.hidden = !isOwner;
+  if (homeBtn) homeBtn.hidden = !isOwner;
+  if (isOwner) {
+    populateServerDialog(res);
+  } else {
+    renderStorage();
+  }
 }
 
 $('open-server-dialog-btn').addEventListener('click', (e) => openServerDialog(e.currentTarget));
@@ -5488,22 +5504,65 @@ function renderClassHead(here) {
 }
 
 // The storage bar, on the home screen and in Settings → Account.
+function applyMeterState(prefix, { text, left, percent, level, fraction, used }) {
+  const meter = $(`${prefix}-meter`);
+  meter.dataset.level = level;
+  meter.setAttribute('aria-valuenow', String(percent));
+  meter.setAttribute('aria-valuetext', `${text}. ${left}.`);
+  $(`${prefix}-text`).textContent = text;
+  $(`${prefix}-left`).textContent = left;
+  // From empty the first time it shows, so the bar fills up.
+  const width = used > 0 ? `max(4px, ${(Math.min(1, Math.max(0, fraction)) * 100).toFixed(2)}%)` : '0px';
+  const fill = $(`${prefix}-fill`);
+  requestAnimationFrame(() => requestAnimationFrame(() => (fill.style.width = width)));
+}
+
+function remoteHomeStorageSummary() {
+  const activeRemote = (prefs.storageMode === 'remote' && prefs.storageUrl) || (prefs.storageHostEnabled && storageHostStatus.url);
+  const st = serverConfigCache?.storage;
+  const cfg = serverConfigCache?.config;
+  if (!activeRemote || !st) return null;
+  const serverName = cfg?.serverName || 'remote server';
+  const isOwner = serverConfigCache.role === 'owner';
+  if (!isOwner && !cfg?.allowFriendPersonalBackups) {
+    const used = Math.max(0, Number(st.tntUsedBytes) || 0);
+    const free = Math.max(0, Number(st.tntFreeBytes) || 0);
+    const cap = used + free;
+    const fraction = cap > 0 ? Math.min(1, used / cap) : 0;
+    const percent = Math.round(fraction * 100);
+    return {
+      used,
+      fraction,
+      percent,
+      level: percent >= 95 ? 'full' : percent >= 80 ? 'warn' : 'ok',
+      text: `${formatDriveBytes(used)} stored on ${serverName}`,
+      left: cap > 0 ? `${formatDriveBytes(free)} server space free` : `Connected to ${serverName} (shared classes)`,
+    };
+  }
+  const used = Math.max(0, Number(st.tntUsedBytes) || 0);
+  const free = Math.max(0, Number(st.tntFreeBytes) || 0);
+  const cap = st.maxServerStorageBytes > 0
+    ? Math.min(st.maxServerStorageBytes, used + Math.max(0, Number(st.diskFreeBytes) || free))
+    : (st.diskTotalBytes > 0 ? used + free : 0);
+  const fraction = cap > 0 ? Math.min(1, used / cap) : 0;
+  const percent = Math.round(fraction * 100);
+  return {
+    used,
+    fraction,
+    percent,
+    level: percent >= 95 ? 'full' : percent >= 80 ? 'warn' : 'ok',
+    text: cap > 0 ? `${formatDriveBytes(used)} of ${formatDriveBytes(cap)} used` : `${formatDriveBytes(used)} used`,
+    left: cap > 0 ? `${formatDriveBytes(free)} free on ${serverName}` : `Connected to ${serverName}`,
+  };
+}
+
 function renderStorage() {
   const used = library.lectures.filter((l) => !deleting.has(l.id)).reduce((sum, l) => sum + l.size, 0);
   const info = LibraryCore.storage({ used, quota: library.quota, lectures: library.lectures });
-  for (const prefix of ['storage', 'settings-storage']) {
-    const meter = $(`${prefix}-meter`);
-    meter.dataset.level = info.level;
-    meter.setAttribute('aria-valuenow', String(info.percent));
-    meter.setAttribute('aria-valuetext', `${info.text}. ${info.left}.`);
-    $(`${prefix}-text`).textContent = info.text;
-    $(`${prefix}-left`).textContent = info.left;
-    // From empty the first time it shows, so the bar fills up.
-    const width = used > 0 ? `max(4px, ${(info.fraction * 100).toFixed(2)}%)` : '0px';
-    const fill = $(`${prefix}-fill`);
-    requestAnimationFrame(() => requestAnimationFrame(() => (fill.style.width = width)));
-  }
-  $('storage').dataset.level = info.level;
+  applyMeterState('settings-storage', { ...info, used });
+  const homeInfo = remoteHomeStorageSummary() || { ...info, used };
+  applyMeterState('storage', homeInfo);
+  $('storage').dataset.level = homeInfo.level;
 
   const line = $('sync-line');
   const { state, message } = library.sync;
@@ -5538,6 +5597,10 @@ function applyLibrary(next) {
   }
   renderHome();
   renderTitle();
+  if (((prefs.storageMode === 'remote' && prefs.storageUrl) || (prefs.storageHostEnabled && storageHostStatus.url))
+      && Date.now() - lastServerRefreshAt > 15_000) {
+    loadRemoteOwnerRules();
+  }
   if (settled && meta && !meta.copiedTo && meta.changedAt > lecture.changedAt) changedElsewhere(meta);
 }
 
@@ -5699,6 +5762,10 @@ async function moveLectures(ids, classId, { undo = true, keyboard = false, retur
   for (const id of saved) movingTo.set(id, target?.id || null);
   renderHome();
   renderTitle();
+  if (((prefs.storageMode === 'remote' && prefs.storageUrl) || (prefs.storageHostEnabled && storageHostStatus.url))
+      && Date.now() - lastServerRefreshAt > 15_000) {
+    loadRemoteOwnerRules();
+  }
   if (saved.length) {
     let result;
     try {
