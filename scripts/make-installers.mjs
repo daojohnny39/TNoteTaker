@@ -1,47 +1,71 @@
-// Writes scripts/Install-TNoteTaker.cmd from scripts/Setup-TNoteTaker.cmd.
+// Writes Install-TNoteTaker.cmd from Setup-TNoteTaker.cmd and
+// Install-TNoteTaker.sh from Setup-TNoteTaker.sh.
 //
-// They're one script. Setup-TNoteTaker.cmd sets up a contributor (their own branch);
-// Install-TNoteTaker.cmd is the same file with $Role set to 'user', so it installs the
-// latest version (main) for someone who just uses the app. Each has to be one file that
-// people can double-click, so the installer can't load the other one at run time.
+// Each pair is one script. Setup-* sets up a contributor (their own branch);
+// Install-* is the same file with the role set to 'user', so it installs the
+// latest version (main) for someone who just uses the app. Each has to be one
+// file, so the installer can't load the other one at run time.
 //
-//   node scripts/make-installers.mjs           write Install-TNoteTaker.cmd
-//   node scripts/make-installers.mjs --check   fail if it's out of date (npm test runs this)
+//   node scripts/make-installers.mjs           write both Install-* scripts
+//   node scripts/make-installers.mjs --check   fail if either is out of date (npm test runs this)
 
-import { readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const SCRIPTS = path.dirname(fileURLToPath(import.meta.url));
-const SETUP = path.join(SCRIPTS, 'Setup-TNoteTaker.cmd');
-const INSTALL = path.join(SCRIPTS, 'Install-TNoteTaker.cmd');
-const ROLE_LINE = /^\$Role = 'contributor'$/m;
+const PAIRS = [
+  {
+    setup: 'Setup-TNoteTaker.cmd',
+    install: 'Install-TNoteTaker.cmd',
+    rolePattern: /^\$Role = 'contributor'$/m,
+    roleUser: "$Role = 'user'",
+    // Batch files only run correctly with CRLF line endings.
+    format: (text) => text.replace(/\r?\n/g, '\r\n'),
+  },
+  {
+    setup: 'Setup-TNoteTaker.sh',
+    install: 'Install-TNoteTaker.sh',
+    rolePattern: /^ROLE='contributor'$/m,
+    roleUser: "ROLE='user'",
+    format: (text) => text,
+    mode: 0o755,
+  },
+];
 
-// Batch files only run correctly with CRLF line endings.
-const crlf = (text) => text.replace(/\r?\n/g, '\r\n');
-
-function installer() {
-  const setup = readFileSync(SETUP, 'utf8').replace(/\r\n/g, '\n');
-  if ((setup.match(new RegExp(ROLE_LINE.source, 'gm')) || []).length !== 1) {
-    throw new Error(`${path.basename(SETUP)} needs exactly one line: $Role = 'contributor'`);
+function render({ setup, rolePattern, roleUser, format }) {
+  const source = readFileSync(path.join(SCRIPTS, setup), 'utf8').replace(/\r\n/g, '\n');
+  if ((source.match(new RegExp(rolePattern.source, 'gm')) || []).length !== 1) {
+    throw new Error(`${setup} needs exactly one role line matching ${rolePattern}`);
   }
-  return crlf(setup.replace(ROLE_LINE, "$Role = 'user'"));
+  return format(source.replace(rolePattern, roleUser));
 }
 
-const expected = installer();
-if (process.argv.includes('--check')) {
-  let actual = '';
-  try {
-    actual = readFileSync(INSTALL, 'utf8');
-  } catch {
-    // Missing counts as out of date.
+const check = process.argv.includes('--check');
+const outOfDate = [];
+
+for (const pair of PAIRS) {
+  const expected = render(pair);
+  const installPath = path.join(SCRIPTS, pair.install);
+  if (check) {
+    let actual = '';
+    try {
+      actual = readFileSync(installPath, 'utf8');
+    } catch {
+      // Missing counts as out of date.
+    }
+    // Compare without line endings: a checkout's own settings may change them.
+    if (actual.replace(/\r\n/g, '\n') !== expected.replace(/\r\n/g, '\n')) {
+      outOfDate.push(`scripts/${pair.install}`);
+    }
+  } else {
+    writeFileSync(installPath, expected);
+    if (pair.mode) chmodSync(installPath, pair.mode);
+    console.log(`Wrote ${path.relative(process.cwd(), installPath) || installPath}`);
   }
-  // Compare without line endings: a checkout's own settings may change them.
-  if (actual.replace(/\r\n/g, '\n') !== expected.replace(/\r\n/g, '\n')) {
-    console.error('scripts/Install-TNoteTaker.cmd is out of date. Run: node scripts/make-installers.mjs');
-    process.exit(1);
-  }
-} else {
-  writeFileSync(INSTALL, expected);
-  console.log(`Wrote ${path.relative(process.cwd(), INSTALL) || INSTALL}`);
+}
+
+if (check && outOfDate.length) {
+  console.error(`${outOfDate.join(', ')} out of date. Run: node scripts/make-installers.mjs`);
+  process.exit(1);
 }

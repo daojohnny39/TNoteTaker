@@ -5,8 +5,9 @@
 //   npm run setup -- --cpu     force the CPU build (~9 MB, runs on any x64 Windows PC)
 //   npm run setup -- --cuda    force the NVIDIA GPU build (~685 MB, ~60x faster passes)
 //
-// On macOS and Linux it fetches the model and records where whisper-server is;
-// install that yourself first (macOS: `brew install whisper-cpp`).
+// On macOS it fetches the models and records where whisper-server is (`brew install whisper-cpp`).
+// On Linux it uses whisper-server from PATH if present, otherwise downloads the prebuilt
+// Ubuntu CPU build (x64/arm64) into bin/.
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -33,6 +34,16 @@ const WINDOWS_BUILDS = {
     sha256: 'afef0b881c500958921c3f5523b50e59ee2ec9b6f5cbd25b324c51ed308a957a',
   },
 };
+const LINUX_BUILDS = {
+  x64: {
+    asset: 'whisper-bin-ubuntu-x64.tar.gz',
+    sha256: 'a72becf15d7917f990f6313867a52638b82b7f9ef237fb0c980dac56a135781c',
+  },
+  arm64: {
+    asset: 'whisper-bin-ubuntu-arm64.tar.gz',
+    sha256: '6b95ebfc60447df48e70ef00a73bdc3f41679ed2d01ef465827206a2ff325149',
+  },
+};
 
 const MODEL = {
   file: 'ggml-large-v3-turbo-q5_0.bin',
@@ -49,68 +60,96 @@ const VOICE_MODEL = {
 };
 
 async function main() {
-  await setupServer(pickBuild());
+  await setupServer();
   await setupModel(MODEL);
   await setupModel(VOICE_MODEL);
   console.log('\nDone. Start the app with: npm start');
   if (process.platform === 'darwin') console.log('Or install it as a Mac app with: npm run mac-app');
+  if (process.platform === 'linux') console.log('Or add a desktop launcher with: npm run linux-app');
 }
 
-function pickBuild() {
-  if (process.argv.includes('--cpu')) return 'cpu';
-  if (process.argv.includes('--cuda')) return 'cuda';
+function detectNvidiaGpu() {
   try {
     const gpus = execFileSync('nvidia-smi', ['-L'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
     if (/GPU \d/.test(gpus)) {
-      const name = gpus.trim().split('\n')[0].replace(/^GPU \d+: | \(UUID.*$/g, '');
-      console.log(`NVIDIA GPU found (${name}). Using the CUDA build.`);
-      return 'cuda';
+      return gpus.trim().split('\n')[0].replace(/^GPU \d+: | \(UUID.*$/g, '');
     }
   } catch {
     // No NVIDIA driver.
   }
+  return null;
+}
+
+function pickWindowsBuild() {
+  if (process.argv.includes('--cpu')) return 'cpu';
+  if (process.argv.includes('--cuda')) return 'cuda';
+  const gpu = detectNvidiaGpu();
+  if (gpu) {
+    console.log(`NVIDIA GPU found (${gpu}). Using the CUDA build.`);
+    return 'cuda';
+  }
   return 'cpu';
 }
 
-async function setupServer(build) {
-  if (process.platform !== 'win32' || process.arch !== 'x64') {
+async function setupServer() {
+  if (process.platform === 'win32' && process.arch === 'x64') {
+    const build = pickWindowsBuild();
+    const { asset, sha256 } = WINDOWS_BUILDS[build];
+    // Windows' own tar (bsdtar) reads zip files. Use it by full path so Git's GNU tar isn't
+    // picked up. It runs in bin/ and gets bare names: it can't open a path with letters
+    // outside the Windows code page, such as C:\Users\Đào\TNoteTaker.
+    const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+    await installServerArchive({ asset, sha256, build, exeName: 'whisper-server.exe', tar, tarArgs: ['-xf'] });
+    return;
+  }
+
+  if (!process.argv.includes('--cpu')) {
     const exe = findOnPath('whisper-server');
     if (exe) {
-      // An absolute path, so the app finds it even when opened from the Dock without this PATH.
+      // An absolute path, so the app finds it even when opened from a launcher without this PATH.
       await writeManifest(exe, 'system');
       console.log(`Using whisper-server from PATH: ${exe}`);
-    } else if (process.platform === 'darwin') {
-      console.log('whisper-server not found. Install it with: brew install whisper-cpp');
-    } else {
-      console.log('whisper-server not found. Build whisper.cpp (https://github.com/ggml-org/whisper.cpp) and put whisper-server on PATH.');
+      return;
+    }
+  }
+
+  if (process.platform === 'linux' && LINUX_BUILDS[process.arch]) {
+    const { asset, sha256 } = LINUX_BUILDS[process.arch];
+    await installServerArchive({ asset, sha256, build: 'cpu', exeName: 'whisper-server', tar: 'tar', tarArgs: ['-xzf'] });
+    const gpu = detectNvidiaGpu();
+    if (gpu) {
+      console.log(`Note: ${gpu} detected, and this prebuilt Linux build runs on CPU. For GPU speed, build whisper.cpp with CUDA or Vulkan and put whisper-server on PATH.`);
     }
     return;
   }
 
-  const { asset, sha256 } = WINDOWS_BUILDS[build];
+  if (process.platform === 'darwin') {
+    console.log('whisper-server not found. Install it with: brew install whisper-cpp');
+  } else {
+    console.log('whisper-server not found. Build whisper.cpp (https://github.com/ggml-org/whisper.cpp) and put whisper-server on PATH.');
+  }
+}
+
+async function installServerArchive({ asset, sha256, build, exeName, tar, tarArgs }) {
   const dir = path.join(BIN_DIR, `whisper-${WHISPER_TAG}-${build}`);
-  let exe = existsSync(dir) ? await findFile(dir, 'whisper-server.exe') : null;
+  let exe = existsSync(dir) ? await findFile(dir, exeName) : null;
 
   if (!exe) {
     // A fresh clone has no bin/ (it's not in git).
     await mkdir(BIN_DIR, { recursive: true });
-    const zip = path.join(BIN_DIR, asset);
-    await download(`https://github.com/ggml-org/whisper.cpp/releases/download/${WHISPER_TAG}/${asset}`, zip, sha256);
+    const archive = path.join(BIN_DIR, asset);
+    await download(`https://github.com/ggml-org/whisper.cpp/releases/download/${WHISPER_TAG}/${asset}`, archive, sha256);
     // Unpacked under another name, then renamed, so a run stopped part-way never leaves a
     // half-unpacked build that looks finished.
     const part = `${dir}.part`;
     await rm(part, { recursive: true, force: true });
     await mkdir(part, { recursive: true });
-    // Windows' own tar (bsdtar) reads zip files. Use it by full path so Git's GNU tar isn't
-    // picked up. It runs in bin/ and gets bare names: it can't open a path with letters
-    // outside the Windows code page, such as C:\Users\Đào\TNoteTaker.
-    const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
-    execFileSync(tar, ['-xf', asset, '-C', path.basename(part)], { cwd: BIN_DIR, stdio: 'inherit' });
+    execFileSync(tar, [...tarArgs, asset, '-C', path.basename(part)], { cwd: BIN_DIR, stdio: 'inherit' });
     await rm(dir, { recursive: true, force: true });
     await renameWithRetries(part, dir);
-    await rm(zip);
-    exe = await findFile(dir, 'whisper-server.exe');
-    if (!exe) throw new Error(`whisper-server.exe not found in ${asset}`);
+    await rm(archive);
+    exe = await findFile(dir, exeName);
+    if (!exe) throw new Error(`${exeName} not found in ${asset}`);
   }
 
   await writeManifest(path.relative(BIN_DIR, exe), build);

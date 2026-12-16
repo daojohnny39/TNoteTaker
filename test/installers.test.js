@@ -13,16 +13,22 @@ const path = require('node:path');
 const SCRIPTS = path.join(__dirname, '..', 'scripts');
 const INSTALLER = path.join(__dirname, '..', 'installer');
 const WINDOWS_FILES = ['Setup-TNoteTaker.cmd', 'Install-TNoteTaker.cmd'];
+const LINUX_FILES = ['Setup-TNoteTaker.sh', 'Install-TNoteTaker.sh'];
 const MAC_FILE = path.join(SCRIPTS, 'Install-TNoteTaker.command');
+const BASH_FILES = [MAC_FILE, ...LINUX_FILES.map((name) => path.join(SCRIPTS, name))];
 const read = (name) => fs.readFileSync(path.join(SCRIPTS, name), 'utf8');
 
-test('Install-TNoteTaker.cmd is Setup-TNoteTaker.cmd with the user role', () => {
+function diffLines(a, b) {
+  const linesA = read(a).split(/\r?\n/);
+  const linesB = read(b).split(/\r?\n/);
+  return linesA.map((line, i) => [line, linesB[i]]).filter(([x, y]) => x !== y);
+}
+
+test('Install-TNoteTaker.cmd and Install-TNoteTaker.sh match their Setup-* scripts with the user role', () => {
   const result = spawnSync(process.execPath, [path.join(SCRIPTS, 'make-installers.mjs'), '--check'], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
-  const setup = read('Setup-TNoteTaker.cmd').split(/\r?\n/);
-  const install = read('Install-TNoteTaker.cmd').split(/\r?\n/);
-  const differences = setup.map((line, i) => [line, install[i]]).filter(([a, b]) => a !== b);
-  assert.deepEqual(differences, [["$Role = 'contributor'", "$Role = 'user'"]]);
+  assert.deepEqual(diffLines('Setup-TNoteTaker.cmd', 'Install-TNoteTaker.cmd'), [["$Role = 'contributor'", "$Role = 'user'"]]);
+  assert.deepEqual(diffLines('Setup-TNoteTaker.sh', 'Install-TNoteTaker.sh'), [["ROLE='contributor'", "ROLE='user'"]]);
 });
 
 test('the Windows files have CRLF line endings, which batch files need', () => {
@@ -41,24 +47,34 @@ test('the Windows files parse as PowerShell', { skip: process.platform !== 'win3
   }
 });
 
-test('the Mac installer is a bash script with Unix line endings', () => {
-  const text = fs.readFileSync(MAC_FILE, 'utf8');
-  assert.match(text, /^#!\/bin\/bash\n/);
-  assert.ok(!text.includes('\r'), 'a CR makes bash fail on every line');
+test('the Mac and Linux installers are bash scripts with Unix line endings', () => {
+  for (const file of BASH_FILES) {
+    const text = fs.readFileSync(file, 'utf8');
+    assert.match(text, /^#!\/bin\/bash\n/);
+    assert.ok(!text.includes('\r'), `${path.basename(file)} has a CR, which makes bash fail`);
+  }
 });
 
-test('the Mac installer parses', { skip: process.platform === 'win32' }, () => {
-  execFileSync('bash', ['-n', MAC_FILE], { stdio: 'pipe' });
+test('the Mac and Linux installers parse', { skip: process.platform === 'win32' }, () => {
+  for (const file of BASH_FILES) {
+    execFileSync('bash', ['-n', file], { stdio: 'pipe' });
+  }
 });
 
-test('the Mac installer is committed as a program, so a clone can double-click it', (t) => {
-  const result = spawnSync('git', ['ls-files', '--stage', '--', 'scripts/Install-TNoteTaker.command'], {
-    cwd: path.join(__dirname, '..'),
-    encoding: 'utf8',
-  });
-  if (result.status !== 0 || !result.stdout) return t.skip('not in a git clone, or not committed yet');
-  // Windows git doesn't track the executable bit: add it with `git add --chmod=+x`.
-  assert.match(result.stdout, /^100755 /);
+test('the Mac and Linux installers are committed as programs, so a clone can run them directly', (t) => {
+  let checked = 0;
+  for (const file of BASH_FILES) {
+    const rel = path.relative(path.join(__dirname, '..'), file).replace(/\\/g, '/');
+    const result = spawnSync('git', ['ls-files', '--stage', '--', rel], {
+      cwd: path.join(__dirname, '..'),
+      encoding: 'utf8',
+    });
+    if (result.status !== 0 || !result.stdout) continue;
+    checked++;
+    // Windows git doesn't track the executable bit: add it with `git add --chmod=+x`.
+    assert.match(result.stdout, /^100755 /, `${rel} is missing executable mode 100755`);
+  }
+  if (checked === 0) return t.skip('not in a git clone, or not committed yet');
 });
 
 // The installers' windows read "::tnt <kind>" lines from the scripts. Every kind a script

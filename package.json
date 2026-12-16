@@ -6,11 +6,12 @@
   "main": "src/main.js",
   "scripts": {
     "setup": "node scripts/setup.mjs",
-    "start": "electron .",
+    "start": "node scripts/start.mjs",
     "test": "node --test test/*.test.js",
     "check:supabase": "node scripts/check-supabase.js",
     "prepare": "node scripts/use-hooks.js",
     "mac-app": "node scripts/mac-app.mjs",
+    "linux-app": "node scripts/linux-app.mjs",
     "installer": "node scripts/build-installer.mjs"
   },
   "devDependencies": {

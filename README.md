@@ -94,7 +94,22 @@ npm run mac-app
 - **Speed:** on Apple Silicon whisper.cpp uses the GPU (Metal). A 13 s clip took ~1.1 s per pass on an Apple Silicon MacBook.
 - **Signing:** the app is signed only for this Mac (ad hoc, not notarized), which is fine for a copy you build yourself.
 
-Linux: `npm run setup` fetches only the models. Build whisper.cpp yourself and put `whisper-server` on PATH.
+## Run it (Linux)
+
+```
+git clone https://github.com/daojohnny39/TNoteTaker.git
+cd TNoteTaker
+npm install
+npm run setup
+npm run linux-app
+```
+
+- **`whisper-server`:** `npm run setup` uses `whisper-server` from `PATH` if present, or otherwise downloads the prebuilt Ubuntu `x64`/`arm64` CPU build into `bin/` along with the Whisper and voice models. For GPU speed on Linux (CUDA or Vulkan), build `whisper.cpp` (`b5454`) with `-DGGML_CUDA=1` or `-DGGML_VULKAN=1`, put `whisper-server` on `PATH` (for example `~/.local/bin/whisper-server`), and re-run `npm run setup`.
+- **Launcher & `npm start`:** `npm run linux-app` installs `~/.local/bin/tnotetaker` and `~/.local/share/applications/tnotetaker.desktop`, preserving your terminal's `PATH` so desktop launches find user-installed `node`, `git`, and `whisper-server`. `npm start` (`scripts/start.mjs`) automatically disables Chromium's SUID sandbox fallback on distros such as Ubuntu 24.04+ when AppArmor restricts unprivileged user namespaces.
+
+### Setting up a new machine or contributor (Linux)
+
+Run `bash scripts/Install-TNoteTaker.sh` (tracks `main`) or `bash scripts/Setup-TNoteTaker.sh` (creates your `<github-username>-changes` contributor branch). Both install Node.js 22+ under `~/.local` if missing (no `sudo` required), clone/update the repo, run `npm install` and `npm run setup`, and add the desktop launcher. Edit `Setup-TNoteTaker.sh`, then run `node scripts/make-installers.mjs` to update `Install-TNoteTaker.sh`.
 
 ## Using it
 
