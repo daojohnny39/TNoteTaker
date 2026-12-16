@@ -286,16 +286,29 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
   // only this account can read it). Kept out of status(): the window doesn't need it.
   let claimedKey = '';
   // This account's secret for its lectures in classes joined by invite (see
-  // storage.js createRemoteStore), the same on all its computers.
+  // storage.js createRemoteStore), the same on all its computers. Two computers
+  // making one at the same moment can't be ruled out (user_metadata has no
+  // compare-and-set), so a key that gets replaced is kept as an old one: lectures
+  // sent with it stay this account's.
   let writerKey = '';
+  let oldWriterKeys = [];
+  const writerKeyOk = (k) => typeof k === 'string' && k.length >= 32 && k.length <= 256;
 
   function setUser(next) {
     const before = user?.id;
     user = describeUser(next);
     const key = next?.user_metadata?.claimedServerKey;
     claimedKey = user && typeof key === 'string' ? key.trim().slice(0, 256) : '';
+    const previous = before === user?.id ? writerKey : '';
     const writer = next?.user_metadata?.shareWriterKey;
-    writerKey = user && typeof writer === 'string' && writer.length >= 32 ? writer.slice(0, 256) : '';
+    writerKey = user && writerKeyOk(writer) ? writer : '';
+    const old = user && Array.isArray(next?.user_metadata?.shareWriterKeysOld) ? next.user_metadata.shareWriterKeysOld.filter(writerKeyOk) : [];
+    oldWriterKeys = previous ? [...new Set([...old, ...oldWriterKeys])] : old;
+    // Replaced by another computer's: kept, here and (below) in the account.
+    if (previous && writerKey && previous !== writerKey && !oldWriterKeys.includes(previous)) {
+      oldWriterKeys = [...oldWriterKeys, previous];
+      keepOldWriterKey(old, previous);
+    }
     if (!user) recovering = false;
     if (user?.id !== before) notice = '';
   }
@@ -559,6 +572,12 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
     }
   }
 
+  function keepOldWriterKey(saved, key) {
+    if (!client) return;
+    const list = [...new Set([...saved, key])].slice(-4);
+    client.auth.updateUser({ data: { shareWriterKeysOld: list } }).catch(() => {});
+  }
+
   // Makes the writer key once per account: after reading the account again, so a key
   // another computer just made is used rather than replaced.
   let makingWriterKey = null;
@@ -613,7 +632,8 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
   return {
     client,
     claimedServer,
-    writerKey: () => writerKey,
+    // The writer keys, newest first.
+    writerKeys: () => (writerKey ? [writerKey, ...oldWriterKeys.filter((k) => k !== writerKey)].slice(0, 5) : []),
     ensureWriterKey,
     refreshUser,
     setClaimedServer,

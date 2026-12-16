@@ -164,7 +164,7 @@ function createLibrary({
   getStorage = null,
   getAuthor = null,
   getHostInfo = null,
-  getWriterKey = null,
+  getWriterKeys = null,
   onChange,
   timers = globalThis,
 }) {
@@ -209,7 +209,10 @@ function createLibrary({
       // only ever gets their invite, even if the invite points at your server.
       const mine = !cls.shareOwnerId || cls.shareOwnerId === user;
       if (mine && configured?.kind === 'remote' && configured.origin === origin) return configured;
-      const writerKey = typeof getWriterKey === 'function' ? getWriterKey() || '' : '';
+      // A key of its own for each class, made from the account's: a server only ever
+      // sees the one for its class, so it can't use it for the account's lectures elsewhere.
+      const secrets = typeof getWriterKeys === 'function' ? getWriterKeys() || [] : [];
+      const writerKey = secrets.map((secret) => crypto.createHmac('sha256', secret).update(`tnt-writer:${cls.shareId}`).digest('base64url'));
       return Object.assign(createRemoteStore(origin, { token: cls.shareToken, writerKey }), { byInvite: true });
     }
     return configured || null;

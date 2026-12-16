@@ -548,6 +548,8 @@ test('ids saved before they were lowercased are lowercased on load, and a case t
     config: { allowFriendPersonalBackups: true },
   }));
   write('personal/Solo-Id/lectures/p1.json', JSON.stringify({ id: 'p1' }));
+  // Solo's recording from before writers were kept, under the old id's case.
+  write('shared/BIO/lectures/solo-lec.json', JSON.stringify({ id: 'solo-lec', authorId: 'Solo-Id' }));
   const server = createStorageServer({ rootDir: dir });
   try {
     const st = server.state();
@@ -560,6 +562,8 @@ test('ids saved before they were lowercased are lowercased on load, and a case t
     await assert.rejects(() => createRemoteStore(url, { token: 'tnt-usr:twin' }).getMe(), (err) => err.status === 403);
     // Solo keeps their backups under the lowercase id.
     assert.equal((await createRemoteStore(url, { token: 'tnt-usr:solo' }).listPersonalLectures('solo-id')).length, 1);
+    // …and can still change their own older recording.
+    await createRemoteStore(url, { token: 'tnt-usr:solo' }).putSharedLecture('bio', 'solo-lec', { id: 'solo-lec', title: 'Edited' });
   } finally {
     await server.close();
     fs.rmSync(dir, { recursive: true, force: true });
@@ -582,6 +586,36 @@ test('after a reset, the old owner id can’t sign up again, and its classes go 
     assert.equal(server.state().classes.bio.ownerId, 'u-new');
     assert.equal((await createRemoteStore(url, { token: fresh.ownerKey }).createClassInvite('bio')).ok, true);
     await assert.rejects(() => anon.registerUser({ userId: 'u-old' }), (err) => err.status === 403);
+  } finally {
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a replaced writer key still opens its lectures and moves them to the new key; reads send no key', async () => {
+  const dir = tempDir();
+  const server = createStorageServer({ rootDir: dir, ownerKey: 'k-owner', claimedBy: 'owner', secret: 's-3' });
+  try {
+    const { port } = await server.listen(0, '127.0.0.1');
+    const url = `http://127.0.0.1:${port}`;
+    await createRemoteStore(url, { token: 'k-owner' }).putClassInfo('bio', { name: 'Bio' });
+    const invite = createClassToken('s-3', { shareId: 'bio' });
+    const seen = [];
+    const spy = (u, init) => {
+      seen.push([init.method, init.headers['X-TNT-Writer'] || '']);
+      return fetch(u, init);
+    };
+    const oldKey = createRemoteStore(url, { token: invite, writerKey: 'key-made-by-laptop-0123456789', onFetch: spy });
+    await oldKey.putSharedLecture('bio', 'l1', { id: 'l1', title: 'v1' }, Buffer.from('1'));
+    await oldKey.listSharedLectures('bio');
+    assert.ok(seen.filter(([m]) => m === 'GET').every(([, w]) => w === ''), 'no writer key on reads');
+    // Another computer's key won the race; this one sends both, newest first.
+    const both = createRemoteStore(url, { token: invite, writerKey: ['key-made-by-desktop-0123456789', 'key-made-by-laptop-0123456789'] });
+    await both.putSharedLecture('bio', 'l1', { id: 'l1', title: 'v2' });
+    // Now it's under the new key: the new key alone opens it, the old alone doesn't.
+    const newOnly = createRemoteStore(url, { token: invite, writerKey: 'key-made-by-desktop-0123456789' });
+    await newOnly.putSharedLecture('bio', 'l1', { id: 'l1', title: 'v3' });
+    await assert.rejects(() => oldKey.deleteSharedLecture('bio', 'l1'), (err) => err.status === 403);
   } finally {
     await server.close();
     fs.rmSync(dir, { recursive: true, force: true });

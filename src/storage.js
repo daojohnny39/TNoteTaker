@@ -327,8 +327,10 @@ const BODY_TIMEOUT = 5 * 60_000;
 
 // `writerKey` is the app's own secret for its lectures in classes joined by invite:
 // one invite is often shared by a whole class, so the invite alone can't say whose
-// lecture is whose. The server keeps only a hash of it.
+// lecture is whose. The server keeps only a hash of it. It may be a list, newest
+// first: an older key still opens lectures sent with it (and moves them to the newest).
 function createRemoteStore(baseUrl, { token = '', writerKey = '', onFetch = globalThis.fetch } = {}) {
+  const writerKeys = (Array.isArray(writerKey) ? writerKey : [writerKey]).filter(Boolean).slice(0, 5);
   const origin = String(baseUrl || '').trim().replace(/\/+$/, '');
   if (!origin) throw new Error('Remote storage URL is required');
   if (typeof onFetch !== 'function') throw new Error('fetch is unavailable in this runtime');
@@ -337,7 +339,8 @@ function createRemoteStore(baseUrl, { token = '', writerKey = '', onFetch = glob
     const authToken = tokenOverride ?? token;
     const reqHeaders = { ...headers };
     if (authToken) reqHeaders.Authorization = `Bearer ${authToken}`;
-    if (writerKey) reqHeaders['X-TNT-Writer'] = writerKey;
+    // Only with changes: reading needs no writer key.
+    if (writerKeys.length && method !== 'GET') reqHeaders['X-TNT-Writer'] = writerKeys.join(',');
     let body;
     if (json !== undefined) {
       reqHeaders['Content-Type'] = 'application/json';
@@ -369,7 +372,7 @@ function createRemoteStore(baseUrl, { token = '', writerKey = '', onFetch = glob
   return {
     kind: 'remote',
     origin,
-    writerKey,
+    writerKey: writerKeys[0] || '',
 
     async testConnection(tokenOverride) {
       const health = await request('GET', '/v1/health', { tokenOverride });
@@ -851,9 +854,12 @@ function createStorageServer(options = {}) {
     // Invite holders have no account here: who they are is their writer key, or for
     // an app without one, the invite itself.
     const hash = (value) => crypto.createHash('sha256').update(value).digest('base64url');
-    const writer = String(req.headers['x-tnt-writer'] || '');
-    const writerHash = writer.length >= 16 && writer.length <= 256 ? hash(writer) : '';
-    return { ok: true, role: 'classmate', shareId: claims.shareId, tokenHash: hash(bearer), writerHash };
+    const writerHashes = String(req.headers['x-tnt-writer'] || '')
+      .split(',')
+      .slice(0, 5)
+      .filter((key) => key.length >= 16 && key.length <= 256)
+      .map(hash);
+    return { ok: true, role: 'classmate', shareId: claims.shareId, tokenHash: hash(bearer), writerHash: writerHashes[0] || '', writerHashes };
   }
 
   // Who wrote a shared lecture, kept with it on the server so only they (or the
@@ -867,9 +873,12 @@ function createStorageServer(options = {}) {
 
   function mayChangeLecture(existing, auth) {
     if (auth.role === 'owner' || !existing) return true;
-    if (existing.writer) return existing.writer === writerOf(auth);
-    // Saved before writers were recorded: only its registered author.
-    return Boolean(auth.userId && existing.authorId && existing.authorId === auth.userId);
+    if (existing.writer) {
+      return existing.writer === writerOf(auth) || (auth.writerHashes || []).some((h) => existing.writer === `writer:${h}`);
+    }
+    // Saved before writers were recorded: only its registered author (ids were
+    // lowercased since, so an older author id may not be).
+    return Boolean(auth.userId && existing.authorId && String(existing.authorId).toLowerCase() === auth.userId);
   }
 
   const publicLecture = ({ writer, ...meta }) => meta;
@@ -1372,7 +1381,9 @@ function createStorageServer(options = {}) {
             if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return sendJson(res, 400, { error: 'Bad lecture' });
             if (auth.role !== 'owner' && auth.userId) meta.authorId = auth.userId;
             meta.id = id;
-            meta.writer = existing?.writer || writerOf(auth);
+            // Who may change it from now on: kept when the owner edits someone's
+            // lecture; otherwise it's the writer now (an older key moves to the newest).
+            meta.writer = auth.role === 'owner' ? existing?.writer || writerOf(auth) : writerOf(auth);
             await folder.putSharedLecture(shareId, id, meta);
             return sendJson(res, 200, { ok: true });
           }

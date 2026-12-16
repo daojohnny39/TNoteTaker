@@ -1136,7 +1136,7 @@ test('friends link a shared class via remote storage server, see attribution, an
       dataDir: dirB,
       getClient: () => accountB.client,
       getAuthor: () => ({ name: 'Bob' }),
-      getWriterKey: () => 'bob-writer-key-0123456789abcdef',
+      getWriterKeys: () => ['bob-writer-key-0123456789abcdef-secret'],
       timers: timersB,
     });
     libB.start(OTHER);
@@ -1172,6 +1172,12 @@ test('friends link a shared class via remote storage server, see attribution, an
     assert.equal(aliceStatus.lectures.length, 2);
     const bobEntry = aliceStatus.lectures.find((l) => l.id === id(2));
     assert.equal(bobEntry.authorName, 'Bob');
+    // The server only ever got a key made for this class, not Bob's account secret.
+    const crypto = require('node:crypto');
+    const sha = (v) => crypto.createHash('sha256').update(v).digest('base64url');
+    const stored = JSON.parse(fs.readFileSync(path.join(storageDir, 'shared', shared.shareId, 'lectures', `${id(2)}.json`), 'utf8'));
+    const perClass = crypto.createHmac('sha256', 'bob-writer-key-0123456789abcdef-secret').update(`tnt-writer:${shared.shareId}`).digest('base64url');
+    assert.equal(stored.writer, `writer:${sha(perClass)}`);
 
     libA.setPreferredPrimary(id(2), [id(1)]);
     assert.deepEqual(libA.status().preferredPrimary, [id(2)]);
@@ -1232,7 +1238,7 @@ test('shared classes: a join never takes over a same-named class, and shared cop
       dataDir: dirB,
       getClient: () => accountB.client,
       getAuthor: () => ({ name: 'Bob' }),
-      getWriterKey: () => 'bob-writer-key-0123456789abcdef',
+      getWriterKeys: () => ['bob-writer-key-0123456789abcdef-secret'],
       timers: timersB,
     });
     libB.start(OTHER);
