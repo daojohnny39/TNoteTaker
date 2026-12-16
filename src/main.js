@@ -22,6 +22,7 @@ const {
   utilityProcess,
 } = require('electron');
 const { spawn } = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
@@ -32,6 +33,7 @@ const { SYSTEM_PROMPT: NOTES_SYSTEM_PROMPT } = require('./renderer/notes-core');
 const { passWithoutLoops } = require('./renderer/loops');
 const { createDevices } = require('./devices');
 const { createLibrary } = require('./library');
+const { SHARE_POLICIES, createStorageBackend, createStorageServer, suggestServerUrl } = require('./storage');
 const { AFTER_PID, appEnv, macAppBundle, openNewCopy, restartArgs, waitForExit } = require('./relaunch');
 const { collectSpecs } = require('./specs');
 const { createUpdater } = require('./updater');
@@ -62,6 +64,8 @@ const THEMES = ['system', 'light', 'dark'];
 const MAX_SAVE_CHARS = 50_000_000;
 const NOTES_PROVIDERS = ['claude', 'openai', 'antigravity'];
 const NOTE_FONTS = ['playpen', 'shantell', 'inter', 'opendyslexic'];
+const STORAGE_MODES = ['none', 'folder', 'remote'];
+const DEFAULT_STORAGE_PORT = 47832;
 const NOTES_TIMEOUT = 90_000;
 const MAX_NOTES_PROMPT = 40_000;
 
@@ -94,6 +98,8 @@ let ai = null; // AI accounts, created once the app is ready
 let account = null; // the TNoteTaker account, created once the app is ready
 let devices = null; // the account's other computers, created once the app is ready
 let library = null; // saved lectures, created once the app is ready
+let storageServer = null; // built-in long-term storage HTTP host
+let storageHostState = { enabled: false, running: false, url: '', port: DEFAULT_STORAGE_PORT, error: '' };
 let servingBlocker = null; // keeps this computer awake while it runs Whisper for another
 let relaunchArgs = null; // the Mac app's restart after an update, opened in will-quit
 let status = {
@@ -186,6 +192,25 @@ function cleanPrefs(input) {
   if (Number.isFinite(input.transcriptWidth)) out.transcriptWidth = Math.round(Math.min(640, Math.max(240, input.transcriptWidth)));
   // The font notes are written in.
   if (NOTE_FONTS.includes(input.noteFont)) out.noteFont = input.noteFont;
+  // Prefer an available GPU compute device automatically when recording away from a desk.
+  if (typeof input.preferRemoteGpu === 'boolean') out.preferRemoteGpu = input.preferRemoteGpu;
+  // Friendly name shown on lectures shared with classmates.
+  if (typeof input.displayName === 'string') out.displayName = input.displayName.slice(0, 60);
+  // Long-term storage target: none (account only), mounted NAS/folder, or remote storage server.
+  if (STORAGE_MODES.includes(input.storageMode)) out.storageMode = input.storageMode;
+  if (typeof input.storageFolder === 'string' && input.storageFolder.length <= 1024) out.storageFolder = input.storageFolder.trim();
+  if (typeof input.storageUrl === 'string' && input.storageUrl.length <= 512) out.storageUrl = input.storageUrl.trim().replace(/\/+$/, '');
+  if (typeof input.storageKey === 'string' && input.storageKey.length <= 256) out.storageKey = input.storageKey.trim();
+  // Built-in storage server host settings (for a home desktop / NAS-attached machine).
+  if (typeof input.storageHostEnabled === 'boolean') out.storageHostEnabled = input.storageHostEnabled;
+  if (Number.isFinite(Number(input.storageHostPort))) {
+    const port = Math.round(Number(input.storageHostPort));
+    if (port >= 1024 && port <= 65535) out.storageHostPort = port;
+  }
+  if (typeof input.storageHostDir === 'string' && input.storageHostDir.length <= 1024) out.storageHostDir = input.storageHostDir.trim();
+  if (typeof input.storageHostKey === 'string' && input.storageHostKey.length <= 256) out.storageHostKey = input.storageHostKey.trim();
+  if (typeof input.storageHostSecret === 'string' && input.storageHostSecret.length <= 256) out.storageHostSecret = input.storageHostSecret.trim();
+  if (SHARE_POLICIES.includes(input.storageSharePolicy)) out.storageSharePolicy = input.storageSharePolicy;
   return out;
 }
 
@@ -198,12 +223,24 @@ function loadPrefs() {
     engineDevice: '',
     engineDeviceName: '',
     shareEngine: true,
+    preferRemoteGpu: false,
     advancedSettings: false,
     notesEnabled: true,
     notesProvider: '',
     transcriptOpen: true,
     transcriptWidth: 380,
     noteFont: 'playpen',
+    displayName: '',
+    storageMode: 'none',
+    storageFolder: '',
+    storageUrl: '',
+    storageKey: '',
+    storageHostEnabled: false,
+    storageHostPort: DEFAULT_STORAGE_PORT,
+    storageHostDir: '',
+    storageHostKey: '',
+    storageHostSecret: '',
+    storageSharePolicy: 'shared-classes',
   };
   try {
     const saved = cleanPrefs(JSON.parse(fs.readFileSync(prefsFile(), 'utf8')));
@@ -225,16 +262,134 @@ function applyTheme() {
   if (win && !win.isDestroyed()) win.setBackgroundColor(windowBackground());
 }
 
-function setPrefs(patch) {
-  prefs = { ...prefs, ...cleanPrefs(patch) };
-  applyTheme();
-  devices?.update({ sharing: prefs.shareEngine });
+function writePrefsFile() {
   try {
     fs.mkdirSync(path.dirname(prefsFile()), { recursive: true });
     fs.writeFileSync(prefsFile(), JSON.stringify(prefs, null, 2));
   } catch (err) {
     console.error(`Couldn't save preferences: ${err.message}`);
   }
+}
+
+function resolveAuthorName() {
+  const explicit = String(prefs?.displayName || '').trim();
+  if (explicit) return explicit;
+  const user = account?.status()?.user;
+  const metaName = user?.user_metadata?.full_name || user?.user_metadata?.name;
+  if (typeof metaName === 'string' && metaName.trim()) return metaName.trim().slice(0, 60);
+  if (typeof user?.email === 'string' && user.email.includes('@')) return user.email.split('@')[0].slice(0, 60);
+  try {
+    return os.userInfo().username.slice(0, 60) || 'You';
+  } catch {
+    return 'You';
+  }
+}
+
+function activeHostRoot() {
+  return prefs.storageHostDir || prefs.storageFolder || path.join(app.getPath('userData'), 'storage-host');
+}
+
+function storageHostSnapshot() {
+  const allowedShareIds = new Set(
+    (library?.status()?.classes || []).map((c) => c.shareId).filter(Boolean),
+  );
+  return {
+    ...storageHostState,
+    enabled: Boolean(prefs?.storageHostEnabled),
+    port: prefs?.storageHostPort || DEFAULT_STORAGE_PORT,
+    rootDir: prefs ? activeHostRoot() : '',
+    ownerKey: prefs?.storageHostKey || '',
+    secret: prefs?.storageHostSecret || '',
+    sharePolicy: prefs?.storageSharePolicy || 'shared-classes',
+    allowedShareIds,
+  };
+}
+
+async function syncStorageHost() {
+  if (!prefs) return storageHostSnapshot();
+  if (!prefs.storageHostEnabled) {
+    if (storageServer) {
+      await storageServer.close().catch(() => {});
+      storageServer = null;
+    }
+    storageHostState = { enabled: false, running: false, url: '', port: prefs.storageHostPort, error: '' };
+    send('storage:host-status', storageHostSnapshot());
+    return storageHostSnapshot();
+  }
+  let generated = false;
+  if (!prefs.storageHostKey) {
+    prefs.storageHostKey = crypto.randomBytes(18).toString('base64url');
+    generated = true;
+  }
+  if (!prefs.storageHostSecret) {
+    prefs.storageHostSecret = crypto.randomBytes(24).toString('base64url');
+    generated = true;
+  }
+  if (generated) writePrefsFile();
+
+  const rootDir = activeHostRoot();
+  const allowedShareIds = (library?.status()?.classes || []).map((c) => c.shareId).filter(Boolean);
+  const currentPort = storageServer?.address()?.port;
+
+  if (storageServer && currentPort !== prefs.storageHostPort) {
+    await storageServer.close().catch(() => {});
+    storageServer = null;
+  }
+  try {
+    fs.mkdirSync(rootDir, { recursive: true });
+    if (!storageServer) {
+      storageServer = createStorageServer({
+        rootDir,
+        ownerKey: prefs.storageHostKey,
+        secret: prefs.storageHostSecret,
+        sharePolicy: prefs.storageSharePolicy,
+        allowedShareIds,
+      });
+      const addr = await storageServer.listen(prefs.storageHostPort, '0.0.0.0');
+      storageHostState = {
+        enabled: true,
+        running: true,
+        url: suggestServerUrl(addr.port),
+        port: addr.port,
+        error: '',
+      };
+    } else {
+      storageServer.updateConfig({
+        rootDir,
+        ownerKey: prefs.storageHostKey,
+        secret: prefs.storageHostSecret,
+        sharePolicy: prefs.storageSharePolicy,
+        allowedShareIds,
+      });
+      storageHostState = {
+        ...storageHostState,
+        enabled: true,
+        running: true,
+        url: suggestServerUrl(currentPort || prefs.storageHostPort),
+        port: currentPort || prefs.storageHostPort,
+        error: '',
+      };
+    }
+  } catch (err) {
+    storageHostState = { enabled: true, running: false, url: '', port: prefs.storageHostPort, error: err.message };
+  }
+  const snap = storageHostSnapshot();
+  send('storage:host-status', snap);
+  return snap;
+}
+
+function setPrefs(patch) {
+  const prevStorage = prefs
+    ? `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${prefs.storageKey}|${prefs.storageHostEnabled}|${prefs.storageHostDir}`
+    : '';
+  prefs = { ...prefs, ...cleanPrefs(patch) };
+  applyTheme();
+  devices?.update({ sharing: prefs.shareEngine });
+  writePrefsFile();
+  syncStorageHost().then(() => {
+    const nextStorage = `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${prefs.storageKey}|${prefs.storageHostEnabled}|${prefs.storageHostDir}`;
+    if (nextStorage !== prevStorage) library?.refresh();
+  });
   return prefs;
 }
 
@@ -752,6 +907,38 @@ app.whenReady().then(() => {
   ipcMain.handle('library:add-class', (_event, info) => library.addClass(info));
   ipcMain.handle('library:change-class', (_event, { id, changes } = {}) => library.changeClass(id, changes));
   ipcMain.handle('library:delete-class', (_event, id) => library.removeClass(id));
+  ipcMain.handle('library:share-class', (_event, id) => library.shareClass(id));
+  ipcMain.handle('library:class-invite', (_event, id) => library.getClassInvite(id));
+  ipcMain.handle('library:join-class', (_event, invite) => library.joinSharedClass(invite));
+  ipcMain.handle('library:unlink-class', (_event, id) => library.unlinkSharedClass(id));
+  ipcMain.handle('library:set-primary', (_event, { id, siblings } = {}) => library.setPreferredPrimary(id, siblings));
+  ipcMain.handle('storage:pick-folder', async () => {
+    const res = await dialog.showOpenDialog(win || undefined, {
+      title: 'Choose NAS or Long-Term Storage Folder',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths?.[0]) return { ok: false };
+    return { ok: true, path: res.filePaths[0] };
+  });
+  ipcMain.handle('storage:test', async (_event, draft) => {
+    const candidate = draft && typeof draft === 'object' ? { ...prefs, ...cleanPrefs(draft) } : prefs;
+    if (candidate.storageMode === 'none') return { ok: true, mode: 'none', message: 'Account cloud sync only.' };
+    try {
+      const backend = createStorageBackend(candidate);
+      if (!backend) return { ok: false, message: 'Enter a NAS folder path or remote server URL first.' };
+      const result = await backend.testConnection();
+      return { ok: true, ...result };
+    } catch (err) {
+      return { ok: false, message: err.message || 'Could not connect to storage target.' };
+    }
+  });
+  ipcMain.handle('storage:host-status', () => storageHostSnapshot());
+  ipcMain.handle('storage:regenerate-key', async () => {
+    prefs.storageHostKey = crypto.randomBytes(18).toString('base64url');
+    writePrefsFile();
+    await syncStorageHost();
+    return storageHostSnapshot();
+  });
   ipcMain.on('library:closing', (event, request) => {
     try {
       for (const id of Array.isArray(request?.remove) ? request.remove : []) library.remove(id);
@@ -777,8 +964,26 @@ app.whenReady().then(() => {
   library = createLibrary({
     dataDir: path.join(userData, 'lectures'),
     getClient: () => account?.client,
-    onChange: (status) => send('library:status', status),
+    getStorage: () => {
+      const configured = createStorageBackend(prefs);
+      if (configured) return configured;
+      if (prefs?.storageHostEnabled && storageServer) {
+        return createStorageBackend({ storageMode: 'folder', storageFolder: activeHostRoot() });
+      }
+      return null;
+    },
+    getAuthor: () => ({ name: resolveAuthorName() }),
+    getHostInfo: () => storageHostSnapshot(),
+    onChange: (status) => {
+      send('library:status', status);
+      if (storageServer && status?.classes) {
+        storageServer.updateConfig({
+          allowedShareIds: status.classes.map((c) => c.shareId).filter(Boolean),
+        });
+      }
+    },
   });
+  syncStorageHost();
   account = createAccount({
     dataDir: path.join(userData, 'account'),
     configFile: path.join(__dirname, 'account-config.json'),
@@ -821,6 +1026,7 @@ app.on('will-quit', () => {
   ai?.stopAll();
   account?.stop();
   devices?.stop();
+  storageServer?.close();
   if (server) {
     const { proc } = server;
     server = null;

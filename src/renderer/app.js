@@ -1292,18 +1292,29 @@ let prefs = {
   engineDevice: '',
   engineDeviceName: '',
   shareEngine: true,
+  preferRemoteGpu: false,
   advancedSettings: false,
   notesEnabled: true,
   notesProvider: '',
   transcriptOpen: true,
   transcriptWidth: 380,
   noteFont: 'playpen',
+  displayName: '',
+  storageMode: 'none',
+  storageFolder: '',
+  storageUrl: '',
+  storageKey: '',
+  storageHostEnabled: false,
+  storageHostPort: 47832,
+  storageHostDir: '',
+  storageHostKey: '',
+  storageSharePolicy: 'shared-classes',
 };
 
 // Saved lectures (the Lectures section below): the list from the main process,
 // which screen is showing, and the lecture on screen. A lecture's `id` stays
 // null until there's something worth saving.
-let library = { ready: false, lectures: [], used: 0, quota: 50 * 1024 * 1024, sync: { state: 'idle', message: '' } };
+let library = { ready: false, lectures: [], classes: [], preferredPrimary: [], used: 0, quota: 50 * 1024 * 1024, sync: { state: 'idle', message: '' } };
 let currentView = 'home'; // 'home' | 'lecture'
 const newLectureState = () => ({
   id: null,
@@ -1311,6 +1322,8 @@ const newLectureState = () => ({
   classId: null, // the class it's in (it may be gone: then it's in none)
   from: null, // the home screen's place it was opened from (see backPlace())
   recordWhenReady: false, // Record was pressed on a class before the speech model was ready
+  readOnly: false, // opened from another classmate's shared contribution
+  authorName: '',
   created: new Date(),
   dirty: false, // changed since the last save that worked
   timer: null,
@@ -2478,7 +2491,7 @@ window.addEventListener('keydown', (event) => {
     closeSettings();
   } else if (event.key === ',' && (event.metaKey || event.ctrlKey)) {
     event.preventDefault();
-    if (classDialogOpen()) return;
+    if (classDialogOpen() || shareDialogOpen()) return;
     settingsOpen() ? closeSettings() : openSettings();
   }
 });
@@ -2503,14 +2516,67 @@ function applyNoteFont() {
   board.restyle();
 }
 let shownAdvanced = null; // which Settings view is on screen: true for advanced
+let storageHostStatus = { enabled: false, running: false, url: '', port: 47832, error: '', ownerKey: '' };
+
+function renderStoragePrefs() {
+  const mode = prefs.storageMode || 'none';
+  for (const input of document.querySelectorAll('input[name="storage-mode"]')) input.checked = input.value === mode;
+  $('storage-folder-box').hidden = mode !== 'folder';
+  $('storage-remote-box').hidden = mode !== 'remote';
+  if (document.activeElement !== $('display-name-input')) $('display-name-input').value = prefs.displayName || '';
+  if (document.activeElement !== $('storage-folder-input')) $('storage-folder-input').value = prefs.storageFolder || '';
+  if (document.activeElement !== $('storage-url-input')) $('storage-url-input').value = prefs.storageUrl || '';
+  if (document.activeElement !== $('storage-key-input')) $('storage-key-input').value = prefs.storageKey || '';
+
+  const hostOn = Boolean(prefs.storageHostEnabled);
+  $('storage-host-toggle').checked = hostOn;
+  $('storage-host-panel').hidden = !hostOn;
+  if (document.activeElement !== $('storage-host-dir-input')) $('storage-host-dir-input').value = prefs.storageHostDir || '';
+  if (document.activeElement !== $('storage-host-port-input')) $('storage-host-port-input').value = String(prefs.storageHostPort || 47832);
+  $('storage-host-key-input').value = storageHostStatus.ownerKey || prefs.storageHostKey || '';
+  const policy = prefs.storageSharePolicy || 'shared-classes';
+  for (const input of document.querySelectorAll('input[name="storage-policy"]')) input.checked = input.value === policy;
+  renderStorageHostStatus(storageHostStatus);
+}
+
+function renderStorageHostStatus(next) {
+  if (next) storageHostStatus = next;
+  const el = $('storage-host-status');
+  if (!el) return;
+  if (!prefs.storageHostEnabled) {
+    el.textContent = '';
+    el.dataset.kind = '';
+    return;
+  }
+  if (storageHostStatus.running && storageHostStatus.url) {
+    const policyLabel = {
+      'owner-only': 'Only your own devices',
+      'shared-classes': 'Your devices + classmates in shared classes',
+      'anyone-with-key': 'Anyone invited to shared classes',
+    }[prefs.storageSharePolicy || 'shared-classes'] || '';
+    el.textContent = `Listening on ${storageHostStatus.url} · ${policyLabel}`;
+    el.dataset.kind = 'ok';
+  } else if (storageHostStatus.error) {
+    el.textContent = `Server couldn’t start: ${storageHostStatus.error}`;
+    el.dataset.kind = 'warn';
+  } else {
+    el.textContent = 'Starting storage server…';
+    el.dataset.kind = '';
+  }
+  if (storageHostStatus.ownerKey && !$('storage-host-key-input').value) {
+    $('storage-host-key-input').value = storageHostStatus.ownerKey;
+  }
+}
 
 function renderPrefs() {
   for (const input of themeInputs) input.checked = input.value === prefs.theme;
   $('stats-toggle').checked = prefs.showStats;
   $('voices-toggle').checked = prefs.filterVoices !== false;
   $('share-toggle').checked = prefs.shareEngine !== false;
+  $('prefer-gpu-toggle').checked = Boolean(prefs.preferRemoteGpu);
   $('advanced-toggle').checked = advanced();
   $('notes-toggle').checked = prefs.notesEnabled !== false;
+  renderStoragePrefs();
   applyNoteFont();
   applyTranscriptLayout();
   syncNotes();
@@ -2561,6 +2627,65 @@ $('voices-toggle').addEventListener('change', (event) => setPrefs({ filterVoices
 $('share-toggle').addEventListener('change', (event) => {
   setPrefs({ shareEngine: event.target.checked });
   if (!event.target.checked) host.dropAll('Sharing was turned off on that computer.');
+});
+$('prefer-gpu-toggle').addEventListener('change', (event) => {
+  setPrefs({ preferRemoteGpu: event.target.checked }).then(() => syncLink());
+});
+$('display-name-input').addEventListener('change', (event) => {
+  setPrefs({ displayName: event.target.value.trim() }).then(() => window.tnt.refreshLibrary().catch(() => {}));
+});
+$('storage-mode-segmented').addEventListener('change', (event) => {
+  if (event.target.name === 'storage-mode') {
+    $('storage-test-note').textContent = '';
+    setPrefs({ storageMode: event.target.value });
+  }
+});
+$('storage-folder-input').addEventListener('change', (event) => setPrefs({ storageFolder: event.target.value.trim() }));
+$('storage-url-input').addEventListener('change', (event) => setPrefs({ storageUrl: event.target.value.trim() }));
+$('storage-key-input').addEventListener('change', (event) => setPrefs({ storageKey: event.target.value.trim() }));
+$('storage-browse-btn').addEventListener('click', async () => {
+  const res = await window.tnt.pickStorageFolder();
+  if (res?.ok && res.path) setPrefs({ storageMode: 'folder', storageFolder: res.path });
+});
+async function testStorageConnection() {
+  const note = $('storage-test-note');
+  note.textContent = 'Testing connection…';
+  note.dataset.kind = '';
+  const draft = {
+    storageMode: prefs.storageMode,
+    storageFolder: $('storage-folder-input').value.trim(),
+    storageUrl: $('storage-url-input').value.trim(),
+    storageKey: $('storage-key-input').value.trim(),
+  };
+  await setPrefs(draft);
+  const res = await window.tnt.testStorage(draft);
+  if (res.ok) {
+    note.textContent = res.mode === 'remote' ? `Connected to ${res.origin}${res.role ? ` (${res.role})` : ''}.` : `Connected to ${res.root || 'archive folder'}.`;
+    note.dataset.kind = 'ok';
+  } else {
+    note.textContent = res.message || 'Connection failed.';
+    note.dataset.kind = 'warn';
+  }
+}
+$('storage-test-folder-btn').addEventListener('click', testStorageConnection);
+$('storage-test-remote-btn').addEventListener('click', testStorageConnection);
+$('storage-host-toggle').addEventListener('change', (event) => setPrefs({ storageHostEnabled: event.target.checked }));
+$('storage-host-dir-input').addEventListener('change', (event) => setPrefs({ storageHostDir: event.target.value.trim() }));
+$('storage-host-browse-btn').addEventListener('click', async () => {
+  const res = await window.tnt.pickStorageFolder();
+  if (res?.ok && res.path) setPrefs({ storageHostDir: res.path });
+});
+$('storage-host-port-input').addEventListener('change', (event) => {
+  const port = Number(event.target.value);
+  if (Number.isFinite(port) && port >= 1024 && port <= 65535) setPrefs({ storageHostPort: port });
+});
+$('storage-regen-key-btn').addEventListener('click', async () => {
+  const snap = await window.tnt.regenerateStorageKey();
+  prefs.storageHostKey = snap.ownerKey || '';
+  renderStorageHostStatus(snap);
+});
+$('storage-policy-segmented').addEventListener('change', (event) => {
+  if (event.target.name === 'storage-policy') setPrefs({ storageSharePolicy: event.target.value });
 });
 
 // ---------------------------------------------------------------------------
@@ -2971,7 +3096,21 @@ const host = new Remote.RemoteHost({
   },
 });
 
-const pickedDevice = () => (prefs.engineDevice ? devices.devices.find((d) => d.id === prefs.engineDevice) || null : null);
+function pickedDevice() {
+  if (prefs.engineDevice) {
+    const manual = devices.devices.find((d) => d.id === prefs.engineDevice);
+    if (manual?.check?.ok || !prefs.preferRemoteGpu) return manual || null;
+  }
+  if (!prefs.preferRemoteGpu) return null;
+  const usable = devices.devices.filter((d) => d.check?.ok && !d.serving?.length);
+  usable.sort((a, b) => {
+    const aGpu = !/^CPU\b/i.test(a.check?.summary || '');
+    const bGpu = !/^CPU\b/i.test(b.check?.summary || '');
+    if (aGpu !== bGpu) return bGpu ? 1 : -1;
+    return (b.check?.speed || 0) - (a.check?.speed || 0);
+  });
+  return usable[0] || null;
+}
 
 // Whether a pass can run now, here or on the other computer.
 const engineReady = () => status.state === 'ready' || link?.state === 'connected';
@@ -3120,7 +3259,8 @@ function deviceRow({ id, name, tag, tagKind, meta, usable }) {
 
 // The Speech engine section in Settings: which computer runs Whisper.
 function renderEngine() {
-  const picked = prefs.engineDevice || '';
+  const autoTarget = pickedDevice();
+  const picked = prefs.engineDevice || autoTarget?.id || '';
   const remoteUp = link?.state === 'connected';
   const rows = [];
 
@@ -3688,6 +3828,16 @@ function lecturePreview() {
   return transcript.paragraphs.find((p) => p.text && !transcript.isIgnored(p))?.text || '';
 }
 
+function lectureWordCount() {
+  let words = 0;
+  for (const p of transcript.paragraphs) {
+    if (p.kept === false) continue;
+    const text = (p.textEl?.textContent || '').trim();
+    if (text) words += text.split(/\s+/).length;
+  }
+  return words;
+}
+
 function lectureMeta() {
   return {
     id: lecture.id,
@@ -3698,6 +3848,7 @@ function lectureMeta() {
     duration: lectureLength(),
     preview: lecturePreview(),
     noteCount: board.notes.length,
+    wordCount: lectureWordCount(),
   };
 }
 
@@ -3709,7 +3860,7 @@ function lectureData() {
 
 // Called after every change to the lecture on screen.
 function touchLecture() {
-  if (lecture.loading) return;
+  if (lecture.loading || lecture.readOnly) return;
   lecture.dirty = true;
   if (lecture.paused || !signedIn()) return;
   // Not pushed back by more changes, so a lecture in progress saves every few seconds.
@@ -3722,7 +3873,7 @@ function saveLecture() {
   const target = lecture;
   clearTimeout(target.timer);
   target.timer = null;
-  if (!target.dirty || target.paused || !signedIn()) return target.saving;
+  if (target.readOnly || !target.dirty || target.paused || !signedIn()) return target.saving;
   target.dirty = false;
   // A new lecture with nothing in it isn't saved; a saved one emptied out is.
   if (!worthSaving() && !target.id) return target.saving;
@@ -4188,6 +4339,8 @@ async function openLecture(id, { quiet = false } = {}) {
   lecture.title = result.meta?.title || '';
   lecture.classId = movingTo.has(id) ? movingTo.get(id) : result.meta?.classId || null;
   lecture.from = from;
+  lecture.readOnly = Boolean(result.meta?.readOnly);
+  lecture.authorName = result.meta?.authorName || '';
   lecture.changedAt = result.meta?.changedAt || 0;
   lecture.loading = true;
   lecture.adopting = true;
@@ -4295,8 +4448,20 @@ function renderTitle() {
   button.setAttribute('aria-label', `${name}. Rename`);
   renderSaveState();
   renderBack();
+  renderAltButton();
   renderClassButton();
   renderLive();
+}
+
+function renderAltButton() {
+  const button = $('alt-btn');
+  if (!button) return;
+  const session = lecture.id ? sessionByAnyId.get(lecture.id) : null;
+  const count = session?.others?.length || 0;
+  button.hidden = !count;
+  if (!count) return;
+  $('alt-btn-label').textContent = `Other transcriptions (${count})`;
+  button.title = 'See other people’s transcriptions for this class session';
 }
 
 // The back button names where it goes: the lecture's class, or Lectures.
@@ -4319,7 +4484,7 @@ function renderBack() {
 function renderClassButton() {
   const button = $('class-btn');
   const where = lectureClass();
-  button.hidden = !classList().length;
+  button.hidden = !classList().length || lecture.readOnly;
   button.dataset.kind = where ? 'change' : 'add';
   $('class-btn-icon').setAttribute('href', where ? '#i-notebook' : '#i-plus');
   $('class-btn-label').textContent = where ? 'Change class' : 'Add to a class';
@@ -4332,6 +4497,13 @@ function renderSaveState() {
   const el = $('save-state');
   el.hidden = !lecture.id;
   if (!lecture.id) return;
+  if (lecture.readOnly) {
+    el.dataset.kind = '';
+    el.title = `Added by ${lecture.authorName || 'a classmate'} via linked class sharing.`;
+    $('save-icon').setAttribute('href', '#i-users');
+    $('save-text').textContent = `Added by ${lecture.authorName || 'Classmate'}`;
+    return;
+  }
   const meta = library.lectures.find((l) => l.id === lecture.id);
   const { state, message } = library.sync;
   let text = 'Saved';
@@ -4425,12 +4597,20 @@ function el(tag, className, text = '') {
   return node;
 }
 
+let sessionByPrimary = new Map(); // primary lecture id -> { primary, best, others }
+let sessionByAnyId = new Map(); // any lecture id -> session group
+
 function buildCard(id) {
   const card = el('li', 'card');
   card.dataset.id = id;
   const open = el('button', 'card-open');
   open.type = 'button';
-  open.append(el('span', 'card-title'), el('span', 'card-meta'), el('span', 'card-preview'));
+  open.append(el('span', 'card-title'), el('span', 'card-meta'), el('span', 'card-author'), el('span', 'card-preview'));
+  const altBtn = el('button', 'card-alt-btn');
+  altBtn.type = 'button';
+  altBtn.dataset.action = 'alternatives';
+  altBtn.hidden = true;
+  altBtn.append(svgIcon('i-users'), el('span', 'card-alt-label'));
   const foot = el('div', 'card-foot');
   foot.append(el('span', 'card-size'), el('span', 'card-badge'));
   const actions = el('div', 'card-actions');
@@ -4441,7 +4621,7 @@ function buildCard(id) {
     button.append(svgIcon(iconName));
     actions.append(button);
   }
-  card.append(el('div', 'card-class'), open, foot, actions);
+  card.append(el('div', 'card-class'), open, altBtn, foot, actions);
   return card;
 }
 
@@ -4478,19 +4658,34 @@ function fillCardClass(card, meta) {
 }
 
 function fillCard(card, meta) {
-  const [title, metaLine, preview] = card.querySelector('.card-open').children;
+  const [title, metaLine, authorLine, preview] = card.querySelector('.card-open').children;
   if (title.textContent !== meta.title) title.textContent = meta.title;
   const when = LibraryCore.cardMeta(meta);
   if (metaLine.textContent !== when) metaLine.textContent = when;
   if (preview.textContent !== meta.preview) preview.textContent = meta.preview;
   const where = classOf(meta);
+  const isShared = Boolean(where?.shareId || meta.shared || meta.readOnly);
+  const whoText = isShared ? `Added by ${LibraryCore.authorLabel(meta, account?.user?.id || '')}` : '';
+  if (authorLine.textContent !== whoText) {
+    authorLine.replaceChildren(...(whoText ? [svgIcon('i-users'), el('span', '', whoText)] : []));
+  }
+  authorLine.hidden = !whoText;
+  card.classList.toggle('is-readonly', Boolean(meta.readOnly));
+
+  const session = sessionByPrimary.get(meta.id);
+  const altCount = session?.others?.length || 0;
+  const altBtn = card.querySelector('.card-alt-btn');
+  altBtn.hidden = !altCount;
+  if (altCount) {
+    altBtn.querySelector('.card-alt-label').textContent = `See other people’s transcriptions (${altCount})`;
+  }
   // The lecture that's recording (or paused) right now.
   const live = meta.id === lecture.id && mode !== 'idle' ? (inputPaused ? 'paused' : mode === 'file' ? 'file' : 'live') : '';
   const liveWord = { live: 'Recording', paused: 'Paused', file: 'Transcribing' }[live] || '';
   card.classList.toggle('live-card', live === 'live');
   card.querySelector('.card-open').setAttribute(
     'aria-label',
-    `${meta.title}, ${liveWord ? `${liveWord.toLowerCase()} now, ` : ''}${where && homePlace !== where.id ? `${where.name}, ` : ''}${when}`,
+    `${meta.title}, ${liveWord ? `${liveWord.toLowerCase()} now, ` : ''}${whoText ? `${whoText}, ` : ''}${where && homePlace !== where.id ? `${where.name}, ` : ''}${when}`,
   );
   card.querySelector('.card-size').textContent = LibraryCore.formatBytes(meta.size);
   fillCardClass(card, meta);
@@ -4500,7 +4695,7 @@ function fillCard(card, meta) {
   move.title = 'Change class';
   move.setAttribute('aria-label', `Change class of ${meta.title}`);
   move.setAttribute('aria-haspopup', 'dialog');
-  remove.title = 'Delete';
+  remove.title = meta.readOnly ? 'Remove from your list' : 'Delete';
   remove.setAttribute('aria-label', `Delete ${meta.title}`);
   remove.disabled = meta.id === lecture.id && isTranscribing();
   // Only what needs saying: loading, or not on the account.
@@ -4519,6 +4714,10 @@ function fillCard(card, meta) {
     parts = [mark, el('span', '', liveWord)];
     badge.dataset.kind = live;
     badge.title = '';
+  } else if (meta.readOnly) {
+    parts = [svgIcon('i-users'), el('span', '', 'Shared')];
+    badge.dataset.kind = '';
+    badge.title = `Shared from a classmate in ${where?.name || 'this class'}.`;
   } else if (meta.full) {
     parts = [svgIcon('i-cloud-off'), el('span', '', 'Not on your account')];
     badge.dataset.kind = 'warn';
@@ -4572,7 +4771,19 @@ function renderHome({ added = null } = {}) {
   $('classes').hidden = Boolean(searchText) || loading;
   $('all-heading').hidden = !shown.length;
 
-  const groups = LibraryCore.groupLectures(shown);
+  const sharedClassIds = new Set(classes.filter((c) => c.shareId).map((c) => c.id));
+  const sessions = LibraryCore.groupSharedSessions(shown, {
+    preferredIds: library.preferredPrimary || [],
+    sharedClassIds,
+  });
+  sessionByPrimary = new Map(sessions.map((s) => [s.primary.id, s]));
+  sessionByAnyId = new Map();
+  for (const s of sessions) {
+    sessionByAnyId.set(s.primary.id, s);
+    for (const o of s.others) sessionByAnyId.set(o.id, s);
+  }
+  const primaries = sessions.map((s) => s.primary);
+  const groups = LibraryCore.groupLectures(primaries);
   const signature = `${homePlace}|` + groups.map((g) => `${g.label}:${g.lectures.map((l) => l.id).join(',')}`).join('|');
   const list = $('lecture-groups');
   if (signature !== listSignature) {
@@ -4599,9 +4810,9 @@ function renderHome({ added = null } = {}) {
       return section;
     });
     list.replaceChildren(...sections);
-    if (shown.length) cardsEntered = true;
+    if (primaries.length) cardsEntered = true;
   }
-  for (const meta of shown) fillCard(cardEls.get(meta.id), meta);
+  for (const meta of primaries) fillCard(cardEls.get(meta.id), meta);
   if (added) cardEls.get(added)?.classList.add('added');
   // Drop cards of lectures that are gone for good.
   for (const id of cardEls.keys()) if (!all.some((l) => l.id === id) && !deleting.has(id)) cardEls.delete(id);
@@ -4710,10 +4921,14 @@ function fillTile(tile, info, stat) {
   const name = info ? info.name : 'Not in a class';
   const meta = info ? LibraryCore.tileMeta(stat) : stat.count ? plural(stat.count, 'lecture') : 'No lectures';
   const [nameEl, metaEl] = tile.querySelector('.tile-text').children;
-  if (nameEl.textContent !== name) nameEl.textContent = name;
+  if (info?.shareId) {
+    nameEl.replaceChildren(el('span', '', name), el('span', 'tile-shared', 'Shared'));
+  } else if (nameEl.textContent !== name || nameEl.querySelector('.tile-shared')) {
+    nameEl.textContent = name;
+  }
   if (metaEl.textContent !== meta) metaEl.textContent = meta;
   const open = tile.querySelector('.tile-open');
-  open.setAttribute('aria-label', `${name}, ${meta}`);
+  open.setAttribute('aria-label', `${name}${info?.shareId ? ', shared class' : ''}, ${meta}`);
   open.title = info ? `Open ${name}` : 'Open the lectures that aren’t in a class';
   if (!info) return;
   tile.dataset.color = info.color;
@@ -4737,6 +4952,15 @@ function renderClassHead(here) {
   title.title = name;
   const stat = { count: here.length, duration: here.reduce((sum, l) => sum + (Number(l.duration) || 0), 0) };
   $('class-count').textContent = info || stat.count ? LibraryCore.classMeta(stat) : 'No lectures';
+  const sharedPill = $('class-shared-pill');
+  if (info?.shareId) {
+    sharedPill.hidden = false;
+    $('class-shared-text').textContent = info.shareOwnerName && info.shareOwnerId !== (account?.user?.id || '')
+      ? `Linked class · Shared by ${info.shareOwnerName}`
+      : 'Shared class · Synced with classmates';
+  } else {
+    sharedPill.hidden = true;
+  }
   if (!info) return;
   $('class-record').title = `Start recording a new lecture in ${name}`;
   $('class-upload').title = `Transcribe a recording, or open a transcript (.txt), as a lecture in ${name}`;
@@ -4905,6 +5129,7 @@ $('lecture-groups').addEventListener('click', (event) => {
   if (action === 'rename') startCardRename(card.dataset.id);
   else if (action === 'move') moveFor?.anchor === button ? closeMenus() : openMoveMenu(card.dataset.id, button);
   else if (action === 'delete') deleteLecture(card.dataset.id, { keyboard: event.detail === 0 });
+  else if (action === 'alternatives') altAnchor === button ? closeMenus() : openAltMenu(card.dataset.id, button);
   else if (event.target.closest('.card-open')) openLecture(card.dataset.id);
 });
 
@@ -4926,6 +5151,11 @@ $('class-btn').addEventListener('click', () => {
   else openMoveMenu(lecture.id, $('class-btn'), { onScreen: true });
 });
 $('new-class-btn').addEventListener('click', (event) => openClassDialog(event.currentTarget));
+$('join-class-btn').addEventListener('click', (event) => openJoinClassDialog(event.currentTarget));
+$('alt-btn').addEventListener('click', () => {
+  if (!$('alt-menu').hidden && altAnchor === $('alt-btn')) closeMenus();
+  else openAltMenu(lecture.id, $('alt-btn'));
+});
 $('class-more').addEventListener('click', () => ($('class-menu').hidden ? openClassMenu() : closeMenus()));
 
 // --- Moving lectures between classes ----------------------------------------------
@@ -5013,6 +5243,7 @@ async function createClass(name, color) {
 // --- Menus: which class a lecture is in, and a class's own menu -------------------
 
 let moveFor = null; // { id, anchor, onScreen } while the move menu is open
+let altAnchor = null; // anchor button while #alt-menu is open
 let menuReturn = null; // where focus goes when a menu closes
 
 function placePopover(popover, anchor) {
@@ -5035,18 +5266,71 @@ function placePopover(popover, anchor) {
 }
 
 function closeMenus({ focus = true } = {}) {
-  const open = !$('move-menu').hidden || !$('class-menu').hidden;
+  const open = !$('move-menu').hidden || !$('class-menu').hidden || !$('alt-menu').hidden;
   $('move-menu').hidden = true;
   $('class-menu').hidden = true;
+  $('alt-menu').hidden = true;
   $('class-swatches').hidden = true;
   $('class-recolor').setAttribute('aria-expanded', 'false');
   $('class-btn').setAttribute('aria-expanded', 'false');
+  $('alt-btn').setAttribute('aria-expanded', 'false');
   $('class-more').setAttribute('aria-expanded', 'false');
   for (const button of document.querySelectorAll('.card [aria-expanded="true"]')) button.setAttribute('aria-expanded', 'false');
   moveFor = null;
+  altAnchor = null;
   const back = menuReturn;
   menuReturn = null;
   if (open && focus && back?.isConnected && back.checkVisibility()) back.focus({ preventScroll: true });
+}
+
+function openAltMenu(lectureId, anchor) {
+  const session = sessionByAnyId.get(lectureId) || sessionByPrimary.get(lectureId);
+  if (!session) return;
+  closeMenus({ focus: false });
+  altAnchor = anchor;
+  menuReturn = anchor;
+  const allVersions = [session.primary, ...session.others];
+  const selfId = account?.user?.id || '';
+  const allIds = allVersions.map((v) => v.id);
+
+  const items = allVersions.map((entry) => {
+    const row = el('div', `alt-item${entry.id === session.primary.id ? ' is-primary' : ''}`);
+    const head = el('div', 'alt-head');
+    head.append(el('span', 'alt-author', LibraryCore.authorLabel(entry, selfId)));
+    const tagText = entry.id === session.best?.id ? 'Best match' : entry.id === lecture.id ? 'Open now' : '';
+    if (tagText) head.append(el('span', 'alt-tag', tagText));
+    const stats = [
+      LibraryCore.formatDuration(entry.duration) || '',
+      entry.wordCount ? `${entry.wordCount.toLocaleString()} words` : '',
+      entry.noteCount ? plural(entry.noteCount, 'note') : '',
+    ].filter(Boolean).join(' · ') || entry.title;
+    const actions = el('div', 'alt-actions');
+    const openBtn = el('button', 'btn ghost', 'Open');
+    openBtn.type = 'button';
+    openBtn.addEventListener('click', () => {
+      closeMenus({ focus: false });
+      openLecture(entry.id);
+    });
+    actions.append(openBtn);
+    if (entry.id !== session.primary.id) {
+      const pinBtn = el('button', 'btn primary', 'Use as main');
+      pinBtn.type = 'button';
+      pinBtn.addEventListener('click', async () => {
+        closeMenus({ focus: false });
+        await window.tnt.setPrimaryTranscription(entry.id, allIds).catch(() => {});
+        toast(`Now showing ${LibraryCore.authorLabel(entry, selfId)}’s transcription first`);
+      });
+      actions.append(pinBtn);
+    }
+    row.append(head, el('div', 'alt-meta', stats), actions);
+    return row;
+  });
+
+  $('alt-items').replaceChildren(...items);
+  const menu = $('alt-menu');
+  menu.hidden = false;
+  anchor.setAttribute('aria-expanded', 'true');
+  placePopover(menu, anchor);
 }
 
 // The move menu, for lecture `id` (null: the lecture on screen, not saved yet),
@@ -5186,13 +5470,33 @@ function openClassMenu() {
       return swatch;
     }),
   );
+  $('class-share').querySelector('span').textContent = info.shareId ? 'Share invite code' : 'Share with classmates';
+  $('class-unlink').hidden = !info.shareId;
   const menu = $('class-menu');
   menu.hidden = false;
   $('class-more').setAttribute('aria-expanded', 'true');
   placePopover(menu, $('class-more'));
-  $('class-rename').focus({ preventScroll: true });
+  $('class-share').focus({ preventScroll: true });
 }
 
+$('class-share').addEventListener('click', async () => {
+  const id = homePlace;
+  closeMenus({ focus: false });
+  if (!id || id === NO_CLASS) return;
+  const res = await window.tnt.shareClass(id).catch((err) => ({ ok: false, message: err.message }));
+  if (!res?.ok) {
+    toast(res?.message || 'Couldn’t create a class share invite.', { duration: 6000 });
+    return;
+  }
+  openShareInviteDialog(res.invite, $('class-more'));
+});
+$('class-unlink').addEventListener('click', async () => {
+  const info = classById(homePlace);
+  closeMenus({ focus: false });
+  if (!info) return;
+  await window.tnt.unlinkClass(info.id).catch(() => {});
+  toast(`Unlinked ${info.name}. Your own lectures stay saved here.`, { duration: 6000 });
+});
 $('class-rename').addEventListener('click', () => {
   closeMenus({ focus: false });
   startClassRename();
@@ -5260,24 +5564,27 @@ for (const menu of [$('move-menu'), $('class-menu')]) {
 // dialog's blank part).
 window.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape' || event.defaultPrevented) return;
-  if (classDialogOpen()) {
+  if (shareDialogOpen()) {
+    event.preventDefault();
+    closeShareDialog();
+  } else if (classDialogOpen()) {
     event.preventDefault();
     closeClassDialog();
-  } else if (!$('move-menu').hidden || !$('class-menu').hidden) {
+  } else if (!$('move-menu').hidden || !$('class-menu').hidden || !$('alt-menu').hidden) {
     event.preventDefault();
     closeMenus();
   }
 });
 // A click anywhere else closes a menu; so does scrolling or resizing the window.
 document.addEventListener('pointerdown', (event) => {
-  const menu = [$('move-menu'), $('class-menu')].find((m) => !m.hidden);
+  const menu = [$('move-menu'), $('class-menu'), $('alt-menu')].find((m) => !m.hidden);
   if (!menu || menu.contains(event.target)) return;
   if (menuReturn?.contains(event.target)) return; // its button toggles it
   closeMenus({ focus: false });
 }, true);
 window.addEventListener('resize', () => closeMenus({ focus: false }));
 $('home-scroll').addEventListener('scroll', () => {
-  if (!$('move-menu').hidden || !$('class-menu').hidden) closeMenus({ focus: false });
+  if (!$('move-menu').hidden || !$('class-menu').hidden || !$('alt-menu').hidden) closeMenus({ focus: false });
 }, { passive: true });
 
 // --- A class's name, color and deletion ------------------------------------------
@@ -5391,6 +5698,83 @@ $('search').addEventListener('keydown', (event) => {
   $('search').value = '';
   searchText = '';
   renderHome();
+});
+
+let shareDialogReturn = null;
+const shareDialogOpen = () => !$('share-dialog').hidden;
+
+function openShareInviteDialog(invite, opener) {
+  shareDialogReturn = opener || null;
+  $('share-dialog-title').textContent = 'Share class';
+  $('share-mode-invite').hidden = false;
+  $('share-mode-join').hidden = true;
+  $('share-invite-code').value = invite || '';
+  const hasRemoteDrive = prefs.storageHostEnabled && prefs.storageSharePolicy !== 'owner-only';
+  $('share-drive-note').textContent = hasRemoteDrive
+    ? 'Includes your shared remote storage server so classmates can pull and contribute transcriptions directly.'
+    : 'Tip: To let classmates sync through this computer’s drive automatically, turn on Host a storage server in Settings → Shared classes & long-term storage.';
+  $('share-dialog-scrim').hidden = false;
+  $('share-dialog').hidden = false;
+  $('app').inert = true;
+  holdToast('share-dialog', true);
+  $('share-copy-btn').focus();
+}
+
+function openJoinClassDialog(opener) {
+  if (!signedIn() || shareDialogOpen()) return;
+  shareDialogReturn = opener || null;
+  $('share-dialog-title').textContent = 'Join a shared class';
+  $('share-mode-invite').hidden = true;
+  $('share-mode-join').hidden = false;
+  $('join-invite-input').value = '';
+  $('join-problem').textContent = '';
+  $('join-submit-btn').disabled = true;
+  $('share-dialog-scrim').hidden = false;
+  $('share-dialog').hidden = false;
+  $('app').inert = true;
+  holdToast('share-dialog', true);
+  $('join-invite-input').focus();
+}
+
+function closeShareDialog() {
+  if (!shareDialogOpen()) return;
+  $('share-dialog').hidden = true;
+  $('share-dialog-scrim').hidden = true;
+  $('app').inert = !signedIn() || settingsOpen();
+  holdToast('share-dialog', false);
+  const back = shareDialogReturn;
+  shareDialogReturn = null;
+  if (back?.isConnected && back.checkVisibility()) back.focus({ preventScroll: true });
+}
+
+$('share-dialog-close').addEventListener('click', closeShareDialog);
+$('share-dialog-scrim').addEventListener('click', closeShareDialog);
+$('share-done-btn').addEventListener('click', closeShareDialog);
+$('join-cancel-btn').addEventListener('click', closeShareDialog);
+$('share-copy-btn').addEventListener('click', async () => {
+  const code = $('share-invite-code').value;
+  if (!code) return;
+  await navigator.clipboard?.writeText(code).catch(() => {});
+  toast('Copied class invite to clipboard');
+});
+$('join-invite-input').addEventListener('input', () => {
+  $('join-problem').textContent = '';
+  $('join-submit-btn').disabled = !$('join-invite-input').value.trim();
+});
+$('share-mode-join').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const raw = $('join-invite-input').value.trim();
+  if (!raw) return;
+  $('join-submit-btn').disabled = true;
+  const res = await window.tnt.joinClass(raw).catch((err) => ({ ok: false, message: err.message }));
+  if (!res?.ok) {
+    $('join-problem').textContent = res?.message || 'Couldn’t join that shared class.';
+    $('join-submit-btn').disabled = false;
+    return;
+  }
+  closeShareDialog();
+  await openPlace(res.id);
+  toast(res.added ? `Joined ${res.name} (${res.added} shared ${res.added === 1 ? 'lecture' : 'lectures'} added)` : `Linked ${res.name}`, { duration: 6000 });
 });
 
 // --- New class ----------------------------------------------------------------------
@@ -5629,6 +6013,7 @@ window.tnt.onAccount(applyLogin);
 window.tnt.onDevices(applyDevices);
 window.tnt.onSignal(applySignal);
 window.tnt.onLibrary(applyLibrary);
+window.tnt.onStorageHostStatus(renderStorageHostStatus);
 voices = newVoiceFilter();
 (async () => {
   try {
@@ -5642,6 +6027,7 @@ voices = newVoiceFilter();
   applyDevices(await window.tnt.getDevices());
   applyUpdateStatus(await window.tnt.getUpdateStatus());
   applyAccounts(await window.tnt.getAiStatus());
+  renderStorageHostStatus(await window.tnt.storageHostStatus().catch(() => storageHostStatus));
   try {
     startupFile = await window.tnt.getStartupFile();
   } catch (err) {

@@ -30,6 +30,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
 const crypto = require('node:crypto');
+const {
+  createRemoteStore,
+  createClassToken,
+  encodeClassInvite,
+  decodeClassInvite,
+} = require('./storage.js');
 const { promisify } = require('node:util');
 
 const compress = promisify(zlib.brotliCompress);
@@ -77,7 +83,7 @@ const colorOf = (value) => (typeof value === 'string' && COLOR.test(value) ? val
 // What a lecture's card needs, from the renderer. null if it isn't a lecture.
 function cleanMeta(meta) {
   if (!meta || typeof meta !== 'object' || !ID.test(String(meta.id))) return null;
-  return {
+  const out = {
     id: String(meta.id).toLowerCase(),
     title: text(meta.title, MAX_TITLE) || 'Untitled lecture',
     startedAt: isoDate(meta.startedAt) || new Date().toISOString(),
@@ -86,6 +92,11 @@ function cleanMeta(meta) {
     noteCount: Math.floor(number(meta.noteCount)),
     classId: classIdOf(meta.classId),
   };
+  if (Number.isFinite(Number(meta.wordCount))) out.wordCount = Math.floor(number(meta.wordCount));
+  if (typeof meta.sessionKey === 'string' && meta.sessionKey.trim()) {
+    out.sessionKey = text(meta.sessionKey, 80);
+  }
+  return out;
 }
 
 // A row from the account. Without a class_id column (setup.sql not run since
@@ -144,7 +155,15 @@ function writeAtomic(file, data) {
   fs.renameSync(temp, file);
 }
 
-function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
+function createLibrary({
+  dataDir,
+  getClient,
+  getStorage = null,
+  getAuthor = null,
+  getHostInfo = null,
+  onChange,
+  timers = globalThis,
+}) {
   let user = null; // the signed-in account's id
   let folder = null;
   let index = null; // { quota, lectures: { id: meta }, deleted: [id] }
@@ -166,6 +185,40 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
   // --- this computer ---------------------------------------------------------
 
   const bodyFile = (id) => path.join(folder, `${id}.br`);
+  const sharedBodyFile = (id) => path.join(folder, `shared-${id}.br`);
+
+  function authorInfo() {
+    const info = typeof getAuthor === 'function' ? getAuthor() : null;
+    return {
+      id: user || '',
+      name: text(info?.name || '', 80) || 'You',
+    };
+  }
+
+  function storageForClass(cls) {
+    if (!cls?.shareId) return null;
+    const configured = typeof getStorage === 'function' ? getStorage() : null;
+    if (cls.shareUrl && cls.shareToken) {
+      const origin = String(cls.shareUrl).replace(/\/+$/, '');
+      if (configured?.kind === 'remote' && configured.origin === origin) return configured;
+      return createRemoteStore(origin, { token: cls.shareToken });
+    }
+    return configured || null;
+  }
+
+  function cleanSharedEntry(id, entry) {
+    const clean = cleanMeta(entry);
+    if (!clean || clean.id !== id) return null;
+    return {
+      ...clean,
+      size: Math.floor(number(entry.size)),
+      wordCount: Math.floor(number(entry.wordCount)),
+      authorId: String(entry.authorId || ''),
+      authorName: text(entry.authorName || '', 80) || 'Classmate',
+      shareId: String(entry.shareId || ''),
+      sharedUpdatedAt: String(entry.sharedUpdatedAt || entry.updatedAt || ''),
+    };
+  }
 
   function loadIndex() {
     try {
@@ -176,6 +229,7 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
         if (!clean || clean.id !== id) continue;
         lectures[id] = {
           ...clean,
+          wordCount: Math.floor(number(meta.wordCount)),
           size: Math.floor(number(meta.size)),
           rev: Math.floor(number(meta.rev)),
           dirty: meta.dirty === true,
@@ -202,7 +256,17 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
           dirty: info.dirty === true,
           onServer: info.onServer === true,
           serverUpdatedAt: String(info.serverUpdatedAt || ''),
+          shareId: String(info.shareId || ''),
+          shareUrl: String(info.shareUrl || ''),
+          shareToken: String(info.shareToken || ''),
+          shareOwnerId: String(info.shareOwnerId || ''),
+          shareOwnerName: text(info.shareOwnerName || '', 80),
         };
+      }
+      const shared = {};
+      for (const [id, entry] of Object.entries(saved.shared || {})) {
+        const clean = cleanSharedEntry(id, entry);
+        if (clean) shared[id] = clean;
       }
       const ids = (list) => (Array.isArray(list) ? list : []).filter((id) => ID.test(id));
       return {
@@ -211,9 +275,11 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
         deleted: ids(saved.deleted),
         classes,
         deletedClasses: ids(saved.deletedClasses),
+        shared,
+        preferredPrimary: ids(saved.preferredPrimary),
       };
     } catch {
-      return { quota: DEFAULT_QUOTA, lectures: {}, deleted: [], classes: {}, deletedClasses: [] };
+      return { quota: DEFAULT_QUOTA, lectures: {}, deleted: [], classes: {}, deletedClasses: [], shared: {}, preferredPrimary: [] };
     }
   }
 
@@ -233,14 +299,17 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
   // --- what the window sees ----------------------------------------------------
 
   function status() {
-    if (!index) return { ready: false, lectures: [], classes: [], classesSynced: true, used: 0, quota: DEFAULT_QUOTA, sync };
-    const lectures = Object.values(index.lectures).map((m) => ({
+    if (!index) return { ready: false, lectures: [], classes: [], preferredPrimary: [], classesSynced: true, used: 0, quota: DEFAULT_QUOTA, sync };
+    const me = authorInfo();
+    const ownLectures = Object.values(index.lectures).map((m) => ({
       id: m.id,
       title: m.title,
       startedAt: m.startedAt,
       duration: m.duration,
       preview: m.preview,
       noteCount: m.noteCount,
+      wordCount: m.wordCount || 0,
+      sessionKey: m.sessionKey || '',
       // Its class's id, or null. The class may be gone (deleted): then it's in none.
       classId: m.classId || null,
       size: m.size,
@@ -251,18 +320,49 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
       changedAt: m.changedAt || 0,
       // This computer's version went to a lecture of its own (see keepAsCopy()).
       copiedTo: m.copiedTo || null,
+      authorId: me.id,
+      authorName: me.name,
+      shared: Boolean(m.classId && index.classes[m.classId]?.shareId),
+      readOnly: false,
     }));
-    const used = lectures.reduce((sum, m) => sum + m.size, 0);
+    const sharedLectures = Object.values(index.shared || {})
+      .filter((m) => !index.lectures[m.id] && index.classes[m.classId]?.shareId)
+      .map((m) => ({
+        id: m.id,
+        title: m.title,
+        startedAt: m.startedAt,
+        duration: m.duration,
+        preview: m.preview,
+        noteCount: m.noteCount,
+        wordCount: m.wordCount || 0,
+        sessionKey: m.sessionKey || '',
+        classId: m.classId || null,
+        size: m.size || 0,
+        local: false,
+        full: false,
+        changedAt: 0,
+        copiedTo: null,
+        authorId: m.authorId || '',
+        authorName: m.authorName || 'Classmate',
+        shared: true,
+        readOnly: m.authorId !== me.id,
+      }));
+    const used = ownLectures.reduce((sum, m) => sum + m.size, 0);
+    const lectures = [...ownLectures, ...sharedLectures];
     const classes = Object.values(index.classes).map((c) => ({
       id: c.id,
       name: c.name,
       color: c.color,
       createdAt: c.createdAt,
       local: c.dirty || !c.onServer,
+      shareId: c.shareId || '',
+      shareUrl: c.shareUrl || '',
+      shareOwnerId: c.shareOwnerId || '',
+      shareOwnerName: c.shareOwnerName || '',
     }));
     // classesSynced: false while the account's database hasn't got classes, so
     // they (and moves) stay on this computer for now.
-    return { ready: true, lectures, classes, classesSynced: classesOk, used, quota: index.quota, sync };
+    return { ready: true, lectures, classes, preferredPrimary: index.preferredPrimary || [], classesSynced: classesOk, used, quota: index.quota, sync };
   }
 
   let classesShown = true; // the classesSynced the window last heard
@@ -298,6 +398,8 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
       // The class it was started in; after that, only move() changes it, so a
       // save sent before a move can't put it back.
       classId: before ? before.classId || null : clean.classId,
+      wordCount: clean.wordCount ?? before?.wordCount ?? 0,
+      sessionKey: clean.sessionKey || before?.sessionKey || '',
       size: sizeOf(clean.title, clean.preview, packed.length),
       rev: (before?.rev || 0) + 1,
       dirty: true,
@@ -468,6 +570,11 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     const key = String(id).toLowerCase();
     if (!index || !ID.test(key)) return { ok: false };
     if (!index.deletedClasses.includes(key)) index.deletedClasses.push(key);
+    for (const [sid, entry] of Object.entries(index.shared || {})) {
+      if (entry.classId !== key) continue;
+      delete index.shared[sid];
+      try { fs.unlinkSync(sharedBodyFile(sid)); } catch {}
+    }
     delete index.classes[key];
     writeIndex();
     emit();
@@ -477,6 +584,14 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
 
   function remove(id) {
     if (!index || !ID.test(String(id))) return { ok: false };
+    if (index.shared?.[id] && !index.lectures[id]) {
+      delete index.shared[id];
+      try { fs.unlinkSync(sharedBodyFile(id)); } catch {}
+      writeIndex();
+      emit();
+      return { ok: true };
+    }
+    const cls = index.lectures[id]?.classId ? index.classes[index.lectures[id].classId] : null;
     gone.add(id);
     // Deleted from the account too, even if it seems never to have got there:
     // its first upload may be on its way.
@@ -486,68 +601,121 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     writeIndex();
     emit();
     later(0);
+    if (cls?.shareId) {
+      const store = storageForClass(cls);
+      store?.deleteSharedLecture(cls.shareId, id).catch(() => {});
+    }
+    const personal = typeof getStorage === 'function' ? getStorage() : null;
+    if (personal && user) personal.deletePersonalLecture(user, id).catch(() => {});
     return { ok: true };
   }
 
-  // A lecture's body: from this computer, or downloaded from the account.
+  // A lecture's body: from this computer, shared class storage, or the account.
   async function open(id) {
-    const meta = index?.lectures[id];
+    const shared = index?.shared?.[id];
+    const own = index?.lectures?.[id];
+    const meta = own || shared;
     if (!meta) return { ok: false, message: 'That lecture isn’t here anymore.' };
     const forUser = user;
     let packed = null;
     // Which version the body is, taken with it (a refresh may come while it's read).
     let version = '';
-    if (meta.hasBody) {
+    if (!own && shared) {
+      try {
+        packed = fs.readFileSync(sharedBodyFile(id));
+      } catch {
+        packed = null;
+      }
+      if (!packed) {
+        const cls = index.classes[shared.classId];
+        const store = storageForClass(cls);
+        if (!store) return { ok: false, message: 'This shared lecture isn’t cached here and its storage drive isn’t connected.' };
+        try {
+          packed = await store.getSharedLectureBody(cls.shareId, id);
+        } catch (err) {
+          return { ok: false, message: `Couldn’t download this shared lecture: ${err.message}` };
+        }
+        if (user !== forUser || !index) return { ok: false, message: '' };
+        if (!packed) return { ok: false, message: 'This shared lecture wasn’t found on the shared drive.' };
+        try { writeAtomic(sharedBodyFile(id), packed); } catch {}
+      }
+      const card = status().lectures.find((m) => m.id === id) || null;
+      try {
+        const data = JSON.parse((await decompress(packed)).toString('utf8'));
+        return { ok: true, meta: card, data, version: shared.sharedUpdatedAt || '' };
+      } catch {
+        return { ok: false, message: 'This lecture couldn’t be read. It may be damaged.' };
+      }
+    }
+    if (own.hasBody) {
       try {
         packed = fs.readFileSync(bodyFile(id));
-        version = meta.serverUpdatedAt;
+        version = own.serverUpdatedAt;
       } catch {
-        meta.hasBody = false;
+        own.hasBody = false;
       }
     }
     if (!packed) {
       const client = getClient();
-      if (!client || !meta.onServer) return { ok: false, message: 'This lecture isn’t on this computer, and your account can’t be reached right now.' };
-      const ask = (withClasses) => client.from('lectures').select(`${withClasses ? LIST_COLUMNS : OLD_LIST_COLUMNS},body`).eq('id', id).maybeSingle();
-      // Decided by what this request asked for, not by classesOk later: a
-      // list running meanwhile may change that.
-      const withClasses = classesOk;
-      let { data, error } = await ask(withClasses);
-      if (error && withClasses && classify(error) === 'unavailable') {
-        // Maybe the account's database has no class_id yet: asked again without it.
-        const again = await ask(false);
-        if (!again.error && user === forUser && index) {
-          classesOk = false;
-          emit();
-        }
-        ({ data, error } = again);
-      }
-      if (user !== forUser || !index) return { ok: false, message: '' };
-      if (error) {
-        return {
-          ok: false,
-          message: classify(error) === 'offline'
-            ? 'This lecture isn’t on this computer yet. Check your internet connection and try again.'
-            : `Couldn’t download this lecture: ${error.message}`,
-        };
-      }
-      if (!data) {
-        delete index.lectures[id];
-        writeIndex();
-        emit();
-        return { ok: false, message: 'This lecture was deleted on another computer.' };
-      }
-      packed = Buffer.from(String(data.body || ''), 'base64');
-      version = String(data.updated_at || '');
-      const current = index.lectures[id];
-      if (current && !current.dirty) {
+      const personalStore = typeof getStorage === 'function' ? getStorage() : null;
+      if ((!client || !own.onServer) && personalStore && forUser) {
         try {
-          writeAtomic(bodyFile(id), packed);
-          takeRemote(current, fromRow(data), { hasBody: true });
-          writeIndex();
-          emit();
+          packed = await personalStore.getPersonalLectureBody(forUser, id);
+          if (packed && user === forUser && index) {
+            try { writeAtomic(bodyFile(id), packed); own.hasBody = true; writeIndex(); emit(); } catch {}
+          }
         } catch {
-          // It opens anyway; it's downloaded again next time.
+          packed = null;
+        }
+      }
+      if (!packed) {
+        if (!client || !own.onServer) return { ok: false, message: 'This lecture isn’t on this computer, and your account can’t be reached right now.' };
+        const ask = (withClasses) => client.from('lectures').select(`${withClasses ? LIST_COLUMNS : OLD_LIST_COLUMNS},body`).eq('id', id).maybeSingle();
+        // Decided by what this request asked for, not by classesOk later: a
+        // list running meanwhile may change that.
+        const withClasses = classesOk;
+        let { data, error } = await ask(withClasses);
+        if (error && withClasses && classify(error) === 'unavailable') {
+          // Maybe the account's database has no class_id yet: asked again without it.
+          const again = await ask(false);
+          if (!again.error && user === forUser && index) {
+            classesOk = false;
+            emit();
+          }
+          ({ data, error } = again);
+        }
+        if (user !== forUser || !index) return { ok: false, message: '' };
+        if (error && personalStore && forUser) {
+          try { packed = await personalStore.getPersonalLectureBody(forUser, id); } catch { packed = null; }
+        }
+        if (!packed) {
+          if (error) {
+            return {
+              ok: false,
+              message: classify(error) === 'offline'
+                ? 'This lecture isn’t on this computer yet. Check your internet connection and try again.'
+                : `Couldn’t download this lecture: ${error.message}`,
+            };
+          }
+          if (!data) {
+            delete index.lectures[id];
+            writeIndex();
+            emit();
+            return { ok: false, message: 'This lecture was deleted on another computer.' };
+          }
+          packed = Buffer.from(String(data.body || ''), 'base64');
+          version = String(data.updated_at || '');
+          const current = index.lectures[id];
+          if (current && !current.dirty) {
+            try {
+              writeAtomic(bodyFile(id), packed);
+              takeRemote(current, fromRow(data), { hasBody: true });
+              writeIndex();
+              emit();
+            } catch {
+              // It opens anyway; it's downloaded again next time.
+            }
+          }
         }
       }
     }
@@ -893,11 +1061,290 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     return 'ok';
   }
 
+  async function syncOneSharedClass(cls, forUser) {
+    if (!cls?.shareId || !index || user !== forUser) return { added: 0 };
+    const store = storageForClass(cls);
+    if (!store) return { added: 0 };
+    const me = authorInfo();
+    // Ensure class manifest exists on the shared drive (ignore 403 if owner locked).
+    try {
+      const existingInfo = await store.getClassInfo(cls.shareId);
+      if (!existingInfo) {
+        await store.putClassInfo(cls.shareId, {
+          shareId: cls.shareId,
+          name: cls.name,
+          color: cls.color,
+          ownerId: cls.shareOwnerId || me.id,
+          ownerName: cls.shareOwnerName || me.name,
+          updatedAt: new Date().toISOString(),
+        });
+      } else if (existingInfo.name && cls.shareOwnerId && cls.shareOwnerId !== me.id) {
+        cls.name = text(existingInfo.name, MAX_CLASS_NAME) || cls.name;
+      }
+    } catch {
+      // Classmate token may still be allowed to list/put lectures even if manifest exists.
+    }
+    if (user !== forUser || !index) return { added: 0 };
+
+    // Push any local lectures in this class that haven't been synced or changed since last push.
+    const mine = Object.values(index.lectures).filter((m) => m.classId === cls.id && m.hasBody);
+    for (const meta of mine) {
+      if (meta.sharedRev === meta.rev && meta.sharedClassId === cls.id) continue;
+      try {
+        const packed = fs.readFileSync(bodyFile(meta.id));
+        const sharedMeta = {
+          id: meta.id,
+          title: meta.title,
+          startedAt: meta.startedAt,
+          duration: meta.duration,
+          preview: meta.preview,
+          noteCount: meta.noteCount,
+          wordCount: meta.wordCount || 0,
+          sessionKey: meta.sessionKey || '',
+          size: meta.size,
+          authorId: me.id,
+          authorName: me.name,
+          shareId: cls.shareId,
+          updatedAt: new Date().toISOString(),
+        };
+        await store.putSharedLecture(cls.shareId, meta.id, sharedMeta, packed);
+        meta.sharedRev = meta.rev;
+        meta.sharedClassId = cls.id;
+      } catch {
+        // Retry next sync if drive is temporarily offline or blocked by server owner.
+      }
+    }
+
+    // Pull classmates' lectures from the shared drive into `index.shared`.
+    const remoteList = await store.listSharedLectures(cls.shareId);
+    if (user !== forUser || !index) return { added: 0 };
+    const seen = new Set();
+    let added = 0;
+    for (const item of remoteList) {
+      if (!item || !ID.test(String(item.id))) continue;
+      const lid = String(item.id).toLowerCase();
+      seen.add(lid);
+      // Never shadow one of the user's own local lectures with a shared duplicate.
+      if (index.lectures[lid] || gone.has(lid)) continue;
+      const clean = cleanSharedEntry(lid, { ...item, classId: cls.id, shareId: cls.shareId });
+      if (!clean) continue;
+      const prev = index.shared[lid];
+      if (!prev) added++;
+      else if (prev.sharedUpdatedAt && clean.sharedUpdatedAt && prev.sharedUpdatedAt !== clean.sharedUpdatedAt) {
+        try { fs.unlinkSync(sharedBodyFile(lid)); } catch {}
+      }
+      index.shared[lid] = clean;
+    }
+    for (const [sid, entry] of Object.entries(index.shared || {})) {
+      if (entry.shareId !== cls.shareId || seen.has(sid)) continue;
+      delete index.shared[sid];
+      try { fs.unlinkSync(sharedBodyFile(sid)); } catch {}
+    }
+    writeIndex();
+    return { added };
+  }
+
+  async function syncExternalStorage(forUser) {
+    if (!index || user !== forUser) return;
+    const personal = typeof getStorage === 'function' ? getStorage() : null;
+    if (personal) {
+      for (const meta of Object.values(index.lectures)) {
+        if (user !== forUser || !index) return;
+        if (!meta.hasBody || meta.backedUpRev === meta.rev) continue;
+        try {
+          const packed = fs.readFileSync(bodyFile(meta.id));
+          await personal.putPersonalLecture(forUser, meta.id, {
+            id: meta.id,
+            title: meta.title,
+            startedAt: meta.startedAt,
+            duration: meta.duration,
+            preview: meta.preview,
+            noteCount: meta.noteCount,
+            wordCount: meta.wordCount || 0,
+            classId: meta.classId || null,
+            size: meta.size,
+            updatedAt: new Date().toISOString(),
+          }, packed);
+          meta.backedUpRev = meta.rev;
+          writeIndex();
+        } catch {
+          // Leave dirty backup revision for next pass.
+        }
+      }
+    }
+    let changed = false;
+    for (const cls of Object.values(index.classes)) {
+      if (user !== forUser || !index) return;
+      if (!cls.shareId) continue;
+      try {
+        await syncOneSharedClass(cls, forUser);
+        changed = true;
+      } catch {
+        // Ignore transient NAS/remote server offline errors per class.
+      }
+    }
+    if (changed && user === forUser && index) emit();
+  }
+
+  async function shareClass(id) {
+    const key = String(id || '').toLowerCase();
+    const cls = index?.classes[key];
+    if (!cls || !user) return { ok: false, message: 'Sign in and choose a class first.' };
+    const me = authorInfo();
+    const hostInfo = typeof getHostInfo === 'function' ? getHostInfo() : null;
+    const storage = typeof getStorage === 'function' ? getStorage() : null;
+    if (!cls.shareId) cls.shareId = crypto.randomUUID();
+    if (!cls.shareOwnerId) {
+      cls.shareOwnerId = me.id;
+      cls.shareOwnerName = me.name;
+    }
+    if (hostInfo?.enabled && hostInfo.sharePolicy !== 'owner-only' && hostInfo.secret) {
+      cls.shareUrl = String(hostInfo.url || '').replace(/\/+$/, '');
+      cls.shareToken = createClassToken(hostInfo.secret, { shareId: cls.shareId, ownerId: cls.shareOwnerId });
+    } else if (!hostInfo?.enabled && storage?.kind === 'remote') {
+      cls.shareUrl = storage.origin || '';
+    } else if (hostInfo?.sharePolicy === 'owner-only') {
+      cls.shareUrl = '';
+      cls.shareToken = '';
+    }
+    writeIndex();
+    emit();
+    await syncOneSharedClass(cls, user).catch(() => {});
+    emit();
+    const invite = encodeClassInvite({
+      shareId: cls.shareId,
+      name: cls.name,
+      color: cls.color,
+      ownerId: cls.shareOwnerId,
+      ownerName: cls.shareOwnerName,
+      storageUrl: cls.shareUrl,
+      shareToken: cls.shareToken,
+    });
+    return { ok: true, id: cls.id, shareId: cls.shareId, invite };
+  }
+
+  function getClassInvite(id) {
+    const cls = index?.classes[String(id || '').toLowerCase()];
+    if (!cls?.shareId) return { ok: false, message: 'This class is not shared yet.' };
+    const hostInfo = typeof getHostInfo === 'function' ? getHostInfo() : null;
+    let storageUrl = cls.shareUrl || '';
+    let shareToken = cls.shareToken || '';
+    if (hostInfo?.enabled && hostInfo.sharePolicy !== 'owner-only' && hostInfo.secret) {
+      storageUrl = String(hostInfo.url || '').replace(/\/+$/, '');
+      shareToken = createClassToken(hostInfo.secret, { shareId: cls.shareId, ownerId: cls.shareOwnerId || user });
+      cls.shareUrl = storageUrl;
+      cls.shareToken = shareToken;
+      writeIndex();
+    } else if (hostInfo?.sharePolicy === 'owner-only') {
+      storageUrl = '';
+      shareToken = '';
+    }
+    return {
+      ok: true,
+      shareId: cls.shareId,
+      invite: encodeClassInvite({
+        shareId: cls.shareId,
+        name: cls.name,
+        color: cls.color,
+        ownerId: cls.shareOwnerId,
+        ownerName: cls.shareOwnerName,
+        storageUrl,
+        shareToken,
+      }),
+    };
+  }
+
+  async function joinSharedClass(inviteInput) {
+    if (!index || !user) return { ok: false, message: 'Sign in first to join a shared class.' };
+    const parsed = typeof inviteInput === 'string' ? decodeClassInvite(inviteInput) : decodeClassInvite(encodeClassInvite(inviteInput || {}));
+    if (!parsed) return { ok: false, message: 'That invite code doesn’t look valid.' };
+    const storage = typeof getStorage === 'function' ? getStorage() : null;
+    if (!parsed.storageUrl && !storage) {
+      return {
+        ok: false,
+        message: 'Configure a shared NAS folder in Settings → Storage first, or ask the class owner to include a remote server invite.',
+      };
+    }
+
+    // Reuse an existing linked class or same-named class instead of duplicating.
+    let existing = Object.values(index.classes).find((c) => c.shareId === parsed.shareId)
+      || Object.values(index.classes).find((c) => c.name.toLowerCase() === parsed.name.toLowerCase());
+
+    if (!existing) {
+      if (Object.keys(index.classes).length >= MAX_CLASSES) {
+        return { ok: false, message: `You can have up to ${MAX_CLASSES} classes. Delete one you don’t need first.` };
+      }
+      const id = crypto.randomUUID();
+      existing = {
+        id,
+        name: text(parsed.name, MAX_CLASS_NAME) || 'Shared Class',
+        color: colorOf(parsed.color),
+        createdAt: new Date().toISOString(),
+        rev: 1,
+        dirty: true,
+        onServer: false,
+        serverUpdatedAt: '',
+      };
+      index.classes[id] = existing;
+    }
+
+    Object.assign(existing, {
+      shareId: parsed.shareId,
+      shareUrl: parsed.storageUrl || '',
+      shareToken: parsed.shareToken || '',
+      shareOwnerId: parsed.ownerId || '',
+      shareOwnerName: parsed.ownerName || '',
+    });
+    writeIndex();
+    emit();
+    later(0);
+
+    try {
+      const { added } = await syncOneSharedClass(existing, user);
+      emit();
+      return { ok: true, id: existing.id, name: existing.name, added };
+    } catch (err) {
+      return { ok: false, message: `Linked class, but couldn’t reach shared storage: ${err.message}` };
+    }
+  }
+
+  function unlinkSharedClass(id) {
+    const key = String(id || '').toLowerCase();
+    const cls = index?.classes[key];
+    if (!cls) return { ok: false };
+    for (const [sid, entry] of Object.entries(index.shared || {})) {
+      if (entry.classId !== key) continue;
+      delete index.shared[sid];
+      try { fs.unlinkSync(sharedBodyFile(sid)); } catch {}
+    }
+    cls.shareId = '';
+    cls.shareUrl = '';
+    cls.shareToken = '';
+    cls.shareOwnerId = '';
+    cls.shareOwnerName = '';
+    writeIndex();
+    emit();
+    return { ok: true };
+  }
+
+  function setPreferredPrimary(id, siblingIds = []) {
+    if (!index || !ID.test(String(id || ''))) return { ok: false };
+    const cleanId = String(id).toLowerCase();
+    const remove = new Set((siblingIds || []).map((s) => String(s).toLowerCase()));
+    const next = (index.preferredPrimary || []).filter((x) => !remove.has(x) && x !== cleanId);
+    next.push(cleanId);
+    index.preferredPrimary = next;
+    writeIndex();
+    emit();
+    return { ok: true };
+  }
+
   async function runSync() {
     const client = getClient();
     const forUser = user;
     if (!index || !forUser) return;
     if (!client) {
+      await syncExternalStorage(forUser);
       setSync('unavailable');
       return;
     }
@@ -975,12 +1422,14 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
         if (user !== forUser) return;
       }
       if (problem) throw problem;
+      await syncExternalStorage(forUser);
       failures = 0;
       setSync(full ? 'full' : 'synced');
       if (classesShown !== classesOk) emit();
     } catch (err) {
       if (user !== forUser || !index) return;
       const kind = classify(err);
+      await syncExternalStorage(forUser);
       setSync(kind, kind === 'error' ? String(err?.message || err) : '');
       if (kind === 'unavailable') later(UNAVAILABLE_RETRY, { list: true });
       else if (kind !== 'full') later(RETRY_DELAYS[Math.min(failures++, RETRY_DELAYS.length - 1)], { list: true });
@@ -1020,7 +1469,27 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     later(0, { list: true });
   }
 
-  return { start, stop, status, save, saveNow, rename, remove, open, adopted, refresh, move, addClass, changeClass, removeClass };
+  return {
+    start,
+    stop,
+    status,
+    save,
+    saveNow,
+    rename,
+    remove,
+    open,
+    adopted,
+    refresh,
+    move,
+    addClass,
+    changeClass,
+    removeClass,
+    shareClass,
+    getClassInvite,
+    joinSharedClass,
+    unlinkSharedClass,
+    setPreferredPrimary,
+  };
 }
 
 module.exports = { createLibrary, cleanMeta, cleanClass, classify, sizeOf, DEFAULT_QUOTA, MAX_CLASSES };

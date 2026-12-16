@@ -130,7 +130,12 @@ function findAntigravity() {
     if (process.env.LOCALAPPDATA) candidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'antigravity-cli', exe));
     candidates.push(path.join(os.homedir(), '.local', 'bin', exe));
   } else {
-    candidates.push(path.join(os.homedir(), '.local', 'bin', exe), `/usr/local/bin/${exe}`, `/opt/homebrew/bin/${exe}`);
+    candidates.push(
+      path.join(os.homedir(), '.local', 'bin', exe),
+      path.join(os.homedir(), '.antigravity', 'bin', exe),
+      `/opt/homebrew/bin/${exe}`,
+      `/usr/local/bin/${exe}`,
+    );
   }
   for (const bin of candidates) {
     try {
@@ -185,15 +190,20 @@ function parseCodexStatus(output) {
 }
 
 // `agy login --status` exits 0 when signed in, 1 with "not signed in" otherwise.
+// Older `agy` versions (< 1.5.28) reject `login` and fall back to `agy usage`,
+// which exits 0 when signed in or prints "Please sign in" when signed out.
 function parseAntigravityStatus(out) {
   const combined = `${out?.stdout || ''}\n${out?.stderr || ''}`;
   if (out?.code === 0) {
     const email = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/i.exec(combined)?.[0] || '';
     return { signedIn: true, account: email, plan: '', via: '' };
   }
-  if (/\bnot signed in\b/i.test(combined)) return { signedIn: false };
+  if (/\b(?:not signed in|please sign in)\b/i.test(combined)) return { signedIn: false };
   return null;
 }
+
+const isUnsupportedAgyLogin = (out) =>
+  /unexpected argument ["']?login["']?|Prompts are read only from -p\/--print/i.test(`${out?.stdout || ''}\n${out?.stderr || ''}`);
 
 // The sign-in page a login command prints, if it's one the app may open.
 function findSignInUrl(output) {
@@ -370,6 +380,8 @@ function programFor(id, dataDir) {
     // --disable-slash-commands isolate each notes request.
     env: {},
     status: ['login', '--status'],
+    statusFallback: ['usage'],
+    update: ['update'],
     signIn: () => ['login'],
     signInMethods: ['plan'],
     signOut: ['logout'],
@@ -540,8 +552,12 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) 
     let parsed = null;
     let failure = '';
     try {
-      const out = await runToEnd(id, program.status, { timeout: STATUS_TIMEOUT });
+      let out = await runToEnd(id, program.status, { timeout: STATUS_TIMEOUT });
       parsed = program.parseStatus(out);
+      if (!parsed && program.statusFallback && (id !== 'antigravity' || isUnsupportedAgyLogin(out))) {
+        out = await runToEnd(id, program.statusFallback, { timeout: STATUS_TIMEOUT });
+        parsed = program.parseStatus(out);
+      }
       if (!parsed) failure = lastLine(`${out.stdout}\n${out.stderr}`);
     } catch (err) {
       failure = err.timedOut ? 'Checking the sign-in took too long.' : err.message;
@@ -579,29 +595,44 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) 
 
     accountChanging(id);
     const attempt = { proc: null, url: null, cancelled: false };
-    const run = launch(program, program.signIn(method), {
-      input: null,
-      timeout: SIGN_IN_TIMEOUT,
-      onOutput: (output) => {
-        if (!attempt.url) {
-          attempt.url = findSignInUrl(output);
-          if (attempt.url) set(id, { canOpenPage: true });
-        }
-        if (id === 'antigravity' && !accounts[id].needsCode && /paste the authorization code/i.test(output)) {
-          set(id, { needsCode: true });
-        }
-      },
-    });
-    attempt.proc = run.proc;
+    const startAttempt = () => {
+      const started = launch(program, program.signIn(method), {
+        input: null,
+        timeout: SIGN_IN_TIMEOUT,
+        onOutput: (output) => {
+          if (!attempt.url) {
+            attempt.url = findSignInUrl(output);
+            if (attempt.url) set(id, { canOpenPage: true });
+          }
+          if (id === 'antigravity' && !accounts[id].needsCode && /paste the authorization code/i.test(output)) {
+            set(id, { needsCode: true });
+          }
+        },
+      });
+      attempt.proc = started.proc;
+      running.add(started.proc);
+      return started;
+    };
+    const run = startAttempt();
     signIns[id] = attempt;
-    running.add(run.proc);
     set(id, { state: 'signing-in', message: '', canOpenPage: false, needsCode: false, test: { state: 'idle' } });
 
     run.done
       .then(
-        (out) => {
-          if (attempt.cancelled) return '';
-          if (out.code === 0) return '';
+        async (out) => {
+          if (attempt.cancelled || out.code === 0) return '';
+          if (id === 'antigravity' && isUnsupportedAgyLogin(out)) {
+            if (program.update) {
+              const updated = await runToEnd(id, program.update, { timeout: SIGN_IN_TIMEOUT }).catch(() => null);
+              if (!attempt.cancelled && updated?.code === 0) {
+                const retry = startAttempt();
+                const retried = await retry.done.finally(() => running.delete(retry.proc));
+                if (attempt.cancelled || retried.code === 0) return '';
+                return lastLine(`${retried.stdout}\n${retried.stderr}`) || `Sign-in stopped (exit code ${retried.code}).`;
+              }
+            }
+            return 'Antigravity CLI needs an update for sign-in here (v1.5.28+). Run “agy update” in Terminal, or sign in interactively by running “agy”.';
+          }
           return lastLine(`${out.stdout}\n${out.stderr}`) || `Sign-in stopped (exit code ${out.code}).`;
         },
         (err) => (err.timedOut ? 'Sign-in timed out. Try again.' : `Couldn't start sign-in: ${err.message}`),

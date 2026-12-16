@@ -730,5 +730,100 @@ html.to-home::view-transition-new(root) { animation-name: screen-in-back; }
 .class-dialog-foot .btn { height: 44px; padding: 0 20px; border-radius: 10px; font-size: 14px; }
 .class-dialog-foot .btn.primary { font-weight: 600; }
 
+/* Shared classes, classmate attribution, and alternative transcriptions */
+.home-section-actions { display: flex; align-items: center; gap: 8px; }
+.join-class-btn { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.join-class-btn .i { width: 14px; height: 14px; }
+.class-shared-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 6px 0 0;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--chip);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 550;
+}
+.class-shared-pill .i { width: 13px; height: 13px; color: var(--muted); }
+.tile-shared {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--chip);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: middle;
+}
+.card-author {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+.card-author .i { width: 12px; height: 12px; }
+.card-alt-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 8px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: background-color 140ms, border-color 140ms, color 140ms;
+}
+.card-alt-btn:hover { background: var(--hover); border-color: var(--line-strong); color: var(--text); }
+.card-alt-btn .i { width: 13px; height: 13px; }
+.card.is-readonly .card-rename-btn,
+.card.is-readonly .card-move-btn { display: none; }
+
+.alt-menu { width: 320px; max-width: calc(100vw - 24px); padding: 12px; }
+.alt-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  margin-bottom: 6px;
+}
+.alt-item.is-primary { border-color: var(--line-strong); background: var(--fill); }
+.alt-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.alt-author { font-size: 13px; font-weight: 600; color: var(--text); }
+.alt-tag {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--chip);
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+}
+.alt-meta { font-size: 12px; color: var(--muted); }
+.alt-actions { display: flex; gap: 6px; }
+.alt-actions .btn { height: 28px; padding: 0 10px; font-size: 12px; border-radius: 7px; }
+
+.share-code-box {
+  min-height: 76px;
+  padding: 10px 12px;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  line-height: 1.4;
+  resize: none;
+}
+
 @keyframes menu-in { from { opacity: 0; transform: translateY(-4px) scale(0.98); } }
 @keyframes dialog-in { from { opacity: 0; transform: translateY(8px) scale(0.98); } }

@@ -19,6 +19,9 @@ const {
   tileMeta,
   classMeta,
   sameName,
+  authorLabel,
+  transcriptionScore,
+  groupSharedSessions,
   DEFAULT_BYTES_PER_HOUR,
 } = require('../src/renderer/library-core.js');
 
@@ -154,4 +157,62 @@ test('class names match whatever their case and spacing', () => {
   assert.equal(sameName(classes, '  programming   languages ')?.id, 'pl');
   assert.equal(sameName(classes, 'Programming'), null);
   assert.equal(sameName(classes, '   '), null);
+});
+
+test('shared class sessions pick the best transcription and keep alternatives', () => {
+  const bio = 'bio-101';
+  const missed = {
+    id: 'a',
+    classId: bio,
+    authorId: 'u-alex',
+    authorName: 'Alex',
+    startedAt: '2026-12-07T10:02:00Z',
+    duration: 900,
+    wordCount: 1100,
+    noteCount: 5,
+    size: 18_000,
+  };
+  const complete = {
+    id: 'b',
+    classId: bio,
+    authorId: 'u-sam',
+    authorName: 'Sam',
+    startedAt: '2026-12-07T10:00:00Z',
+    duration: 3100,
+    wordCount: 5400,
+    noteCount: 24,
+    size: 92_000,
+    preview: 'Cellular respiration',
+  };
+  const nextDay = {
+    id: 'c',
+    classId: bio,
+    authorId: 'u-alex',
+    authorName: 'Alex',
+    startedAt: '2026-12-09T10:00:00Z',
+    duration: 2800,
+    wordCount: 4100,
+    noteCount: 16,
+  };
+
+  assert.ok(transcriptionScore(complete) > transcriptionScore(missed));
+  assert.equal(authorLabel(complete, 'u-alex'), 'Sam');
+  assert.equal(authorLabel(missed, 'u-alex'), 'You');
+
+  const sessions = groupSharedSessions([missed, complete, nextDay], { sharedClassIds: new Set([bio]) });
+  assert.equal(sessions.length, 2);
+  assert.equal(sessions[0].primary.id, 'c');
+  assert.equal(sessions[0].others.length, 0);
+  assert.equal(sessions[1].primary.id, 'b');
+  assert.equal(sessions[1].best.id, 'b');
+  assert.deepEqual(sessions[1].others.map((o) => o.id), ['a']);
+
+  // A manual override promotes the classmate's version without losing the automatic best reference.
+  const overridden = groupSharedSessions([missed, complete], {
+    sharedClassIds: new Set([bio]),
+    preferredIds: new Set(['a']),
+  });
+  assert.equal(overridden[0].primary.id, 'a');
+  assert.equal(overridden[0].best.id, 'b');
+  assert.deepEqual(overridden[0].others.map((o) => o.id), ['b']);
 });

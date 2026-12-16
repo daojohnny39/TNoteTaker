@@ -70,6 +70,17 @@ contextBridge.exposeInMainWorld('tnt', {
   addClass: (info) => ipcRenderer.invoke('library:add-class', info),
   changeClass: (id, changes) => ipcRenderer.invoke('library:change-class', { id, changes }),
   deleteClass: (id) => ipcRenderer.invoke('library:delete-class', id),
+  shareClass: (id) => ipcRenderer.invoke('library:share-class', id),
+  classInvite: (id) => ipcRenderer.invoke('library:class-invite', id),
+  joinClass: (invite) => ipcRenderer.invoke('library:join-class', invite),
+  unlinkClass: (id) => ipcRenderer.invoke('library:unlink-class', id),
+  setPrimaryTranscription: (id, siblings) => ipcRenderer.invoke('library:set-primary', { id, siblings }),
+  // Long-term NAS / remote storage host settings.
+  pickStorageFolder: () => ipcRenderer.invoke('storage:pick-folder'),
+  testStorage: (draft) => ipcRenderer.invoke('storage:test', draft),
+  storageHostStatus: () => ipcRenderer.invoke('storage:host-status'),
+  regenerateStorageKey: () => ipcRenderer.invoke('storage:regenerate-key'),
+  onStorageHostStatus: (cb) => listen('storage:host-status', cb),
   // The window is closing: saved before it goes, so this one waits for the answer.
   closingLectures: (request) => ipcRenderer.sendSync('library:closing', request),
 });

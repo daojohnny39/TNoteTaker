@@ -1591,3 +1591,23 @@ p.help:empty { display: none; }
   .file-name { display: none; }
   .seek { width: 90px; flex-basis: 90px; }
 }
+
+/* Long-term NAS / remote storage controls inside Settings */
+.field-block { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.storage-sub { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.input-row { display: flex; gap: 6px; align-items: center; }
+.input-row .input { flex: 1; min-width: 0; }
+.storage-host-row { margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.storage-host-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--fill);
+}
+.host-meta-grid { display: grid; grid-template-columns: 92px 1fr; gap: 8px; }
+.storage-test-note[data-kind="ok"] { color: var(--ok-text, var(--text)); }
+.storage-test-note[data-kind="warn"] { color: var(--warn-text); }

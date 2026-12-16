@@ -1088,6 +1088,101 @@ test('a table or column that setup.sql makes but the account lacks reads as not 
   assert.equal(classify({ code: 'PGRST205', message: "Could not find the table 'public.classes' in the schema cache" }), 'unavailable');
 });
 
+test('friends link a shared class via remote storage server, see attribution, and open classmate transcripts', async () => {
+  const { createStorageServer, createRemoteStore } = require('../src/storage.js');
+  const storageDir = tempDir();
+  const ownerKey = 'owner-secret-key';
+  const hmacSecret = 'hmac-secret-key';
+  const server = createStorageServer({
+    rootDir: storageDir,
+    ownerKey,
+    secret: hmacSecret,
+    sharePolicy: 'shared-classes',
+  });
+  const addr = await server.listen(0, '127.0.0.1');
+  const url = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const ownerStore = createRemoteStore(url, { token: ownerKey });
+    const accountA = fakeAccount();
+    const accountB = fakeAccount();
+    const timersA = fakeTimers();
+    const timersB = fakeTimers();
+    const dirA = tempDir();
+    const dirB = tempDir();
+    const sharedBio = id(20);
+
+    const libA = createLibrary({
+      dataDir: dirA,
+      getClient: () => accountA.client,
+      getStorage: () => ownerStore,
+      getAuthor: () => ({ name: 'Alice' }),
+      getHostInfo: () => ({ enabled: true, url, secret: hmacSecret, sharePolicy: 'shared-classes' }),
+      timers: timersA,
+    });
+    libA.start(USER);
+    libA.addClass({ id: sharedBio, name: 'Biology 101', color: 'moss' });
+    await libA.save({
+      meta: { id: id(1), title: 'Mitosis', classId: sharedBio, duration: 3000, wordCount: 4500, noteCount: 15 },
+      data: { notes: 'Mitosis phases', transcript: 'Prophase metaphase anaphase' },
+    });
+
+    const shared = await libA.shareClass(sharedBio);
+    assert.equal(shared.ok, true);
+    assert.ok(shared.invite.startsWith('tnt-class:'));
+
+    // Friend B joins using only the invite (their personal account doesn't use the remote host).
+    const libB = createLibrary({
+      dataDir: dirB,
+      getClient: () => accountB.client,
+      getAuthor: () => ({ name: 'Bob' }),
+      timers: timersB,
+    });
+    libB.start(OTHER);
+    const joined = await libB.joinSharedClass(shared.invite);
+    assert.equal(joined.ok, true);
+    assert.equal(joined.added, 1);
+
+    const bobLectures = libB.status().lectures;
+    assert.equal(bobLectures.length, 1);
+    assert.equal(bobLectures[0].authorName, 'Alice');
+    assert.equal(bobLectures[0].readOnly, true);
+
+    const opened = await libB.open(id(1));
+    assert.equal(opened.ok, true);
+    assert.equal(opened.data.notes, 'Mitosis phases');
+
+    // Bob also records his own shorter take for the same class; wait for Bob's upload to hit the server, then Alice pulls it.
+    await libB.save({
+      meta: { id: id(2), title: 'Mitosis (back row)', classId: joined.id, duration: 900, wordCount: 1100, noteCount: 4 },
+      data: { notes: 'Short summary', transcript: 'Short' },
+    });
+    await timersB.flush();
+    for (let i = 0; i < 40 && (await ownerStore.listSharedLectures(shared.shareId)).length < 2; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    libA.refresh();
+    await timersA.flush();
+    for (let i = 0; i < 40 && libA.status().lectures.length < 2; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const aliceStatus = libA.status();
+    assert.equal(aliceStatus.lectures.length, 2);
+    const bobEntry = aliceStatus.lectures.find((l) => l.id === id(2));
+    assert.equal(bobEntry.authorName, 'Bob');
+
+    libA.setPreferredPrimary(id(2), [id(1)]);
+    assert.deepEqual(libA.status().preferredPrimary, [id(2)]);
+
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  } finally {
+    await server.close();
+    fs.rmSync(storageDir, { recursive: true, force: true });
+  }
+});
+
 // Last, so it sees every query the tests above made.
 test('every query names only tables and columns that supabase/setup.sql makes', () => {
   assert.deepEqual([...strays], []);

@@ -264,6 +264,7 @@ test('reads Antigravity sign-in status, URLs, and headless stream-json events', 
   });
   assert.deepEqual(parseAntigravityStatus({ code: 0, stdout: '', stderr: '' }), { signedIn: true, account: '', plan: '', via: '' });
   assert.deepEqual(parseAntigravityStatus({ code: 1, stdout: '', stderr: 'Error: not signed in\n' }), { signedIn: false });
+  assert.deepEqual(parseAntigravityStatus({ code: 1, stdout: '', stderr: 'Error: Please sign in to view account usage.\n' }), { signedIn: false });
   assert.equal(parseAntigravityStatus({ code: 2, stdout: '', stderr: 'boom\n' }), null);
 
   const googleUrl = 'https://accounts.google.com/o/oauth2/auth?client_id=x&state=y';
@@ -347,4 +348,45 @@ test('streams Antigravity notes and detects manual code prompts during sign-in',
 
   ai.stopAll();
   aiSignIn.stopAll();
+});
+
+test('Antigravity falls back to agy usage when an older CLI rejects login --status', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tnt-ai-old-agy-'));
+  const oldAgySignedIn = {
+    bin: process.execPath,
+    home: path.join(dir, 'home'),
+    workDir: path.join(dir, 'work'),
+    env: {},
+    status: ['-e', 'console.error("Error: unexpected argument \\"login\\".\\nPrompts are read only from -p/--print, -i/--prompt-interactive, or stdin, so this argument would have been ignored."); process.exit(1);'],
+    statusFallback: ['-e', 'console.log("Model quota for alice@example.com: 100%"); process.exit(0);'],
+    signIn: () => ['-e', 'process.exit(1)'],
+    signInMethods: ['plan'],
+    signOut: ['-e', 'process.exit(0)'],
+    complete: () => ['-e', 'process.exit(0)'],
+    parseStatus: (out) => parseAntigravityStatus(out),
+    parseResult: (out) => ({ text: out.stdout, model: '' }),
+  };
+  const aiSignedIn = createAi({ dataDir: dir, openExternal: async () => {}, programs: { antigravity: oldAgySignedIn } });
+  await aiSignedIn.refresh('antigravity');
+  assert.equal(aiSignedIn.status().antigravity.state, 'signed-in');
+  assert.equal(aiSignedIn.status().antigravity.account, 'alice@example.com');
+
+  const oldAgySignedOut = {
+    ...oldAgySignedIn,
+    statusFallback: ['-e', 'console.error("Error: Please sign in to view account usage."); process.exit(1);'],
+    signIn: () => oldAgySignedIn.status,
+  };
+  const aiSignedOut = createAi({ dataDir: dir, openExternal: async () => {}, programs: { antigravity: oldAgySignedOut } });
+  await aiSignedOut.refresh('antigravity');
+  assert.equal(aiSignedOut.status().antigravity.state, 'signed-out');
+
+  aiSignedOut.signIn('antigravity');
+  for (let i = 0; i < 40 && ['signing-in', 'checking'].includes(aiSignedOut.status().antigravity.state); i++) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  await new Promise((r) => setTimeout(r, 10));
+  assert.match(aiSignedOut.status().antigravity.message, /agy update/i);
+
+  aiSignedIn.stopAll();
+  aiSignedOut.stopAll();
 });

@@ -56,6 +56,8 @@
     <symbol id="i-inbox" viewBox="0 0 24 24"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></symbol>
     <symbol id="i-page" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M16 13H8"/><path d="M16 17H8"/><path d="M10 9H8"/></symbol>
     <symbol id="i-grip" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="9" cy="18" r="1.5"/><circle cx="15" cy="6" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="15" cy="18" r="1.5"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+    <symbol id="i-drive" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="13" rx="2"/><path d="M6 17h.01"/><path d="M10 17h.01"/><path d="M2 15v-3.5a2 2 0 0 1 .4-1.2l3.4-4.5A2 2 0 0 1 7.4 5h9.2a2 2 0 0 1 1.6.8l3.4 4.5a2 2 0 0 1 .4 1.2V15"/></symbol>
   </svg>
 
   <!-- Sign-in screen: covers the app until the TNoteTaker account is signed in. -->
@@ -142,6 +144,10 @@
         <button id="update-btn" class="update-pill" hidden>
           <span class="update-mark" aria-hidden="true"></span><span id="update-label"></span>
         </button>
+        <!-- Other classmates' transcriptions for the same class session, when available. -->
+        <button id="alt-btn" class="class-btn lecture-only" aria-haspopup="dialog" aria-expanded="false" aria-controls="alt-menu" hidden>
+          <svg class="i" aria-hidden="true"><use href="#i-users"/></svg><span class="class-btn-label" id="alt-btn-label">Other transcriptions</span>
+        </button>
         <!-- The lecture's class: Change class, or Add to a class if it's in none. -->
         <button id="class-btn" class="class-btn lecture-only" aria-haspopup="dialog" aria-expanded="false" aria-controls="move-menu" hidden>
           <svg class="i" aria-hidden="true"><use id="class-btn-icon" href="#i-notebook"/></svg><span class="class-btn-label" id="class-btn-label">Change class</span>
@@ -201,6 +207,9 @@
               <input class="class-title-input" id="class-title-input" type="text" maxlength="60" spellcheck="false"
                      autocomplete="off" aria-label="Class name" hidden>
               <p class="class-count" id="class-count"></p>
+              <p class="class-shared-pill" id="class-shared-pill" hidden>
+                <svg class="i" aria-hidden="true"><use href="#i-users"/></svg><span id="class-shared-text"></span>
+              </p>
               <p class="class-help none-only">Lectures that aren’t in a class. New lecture starts one here.</p>
             </div>
             <div class="class-actions class-only">
@@ -224,9 +233,14 @@
           <section class="classes main-only" id="classes" aria-labelledby="classes-heading">
             <div class="home-section-head">
               <h2 class="home-section-title" id="classes-heading">Classes</h2>
-              <button class="btn new-class-btn" id="new-class-btn" type="button">
-                <svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>New class
-              </button>
+              <div class="home-section-actions">
+                <button class="btn ghost join-class-btn" id="join-class-btn" type="button">
+                  <svg class="i" aria-hidden="true"><use href="#i-users"/></svg>Join shared class
+                </button>
+                <button class="btn new-class-btn" id="new-class-btn" type="button">
+                  <svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>New class
+                </button>
+              </div>
             </div>
             <ul class="class-tiles" id="class-tiles" aria-labelledby="classes-heading"></ul>
             <button class="link-btn show-classes" id="show-classes" type="button" hidden></button>
@@ -458,8 +472,22 @@
     </form>
   </div>
 
+  <!-- Other people's transcriptions for the same class session. -->
+  <div class="popover alt-menu" id="alt-menu" role="dialog" aria-labelledby="alt-label" hidden>
+    <p class="menu-label" id="alt-label">Other transcriptions for this session</p>
+    <div class="menu-items" id="alt-items" role="group" aria-labelledby="alt-label"></div>
+    <p class="menu-help">The most complete transcription leads automatically. Open any version to read it, or set one as main.</p>
+  </div>
+
   <!-- A class's menu, from … on its screen. -->
   <div class="popover class-menu" id="class-menu" role="menu" aria-label="Class" hidden>
+    <button class="menu-item" id="class-share" type="button" role="menuitem">
+      <svg class="i" aria-hidden="true"><use href="#i-users"/></svg><span>Share with classmates</span>
+    </button>
+    <button class="menu-item" id="class-unlink" type="button" role="menuitem" hidden>
+      <svg class="i" aria-hidden="true"><use href="#i-x"/></svg><span>Unlink shared class</span>
+    </button>
+    <div class="menu-sep" aria-hidden="true"></div>
     <button class="menu-item" id="class-rename" type="button" role="menuitem">
       <svg class="i" aria-hidden="true"><use href="#i-pen"/></svg><span>Rename</span>
     </button>
@@ -505,6 +533,45 @@
         <span class="pick-count" id="pick-count" aria-live="polite"></span>
         <button class="btn ghost" id="class-cancel" type="button">Cancel</button>
         <button class="btn primary" id="class-create" type="submit" disabled>Create class</button>
+      </footer>
+    </form>
+  </section>
+
+  <!-- Share or join a linked class (with optional remote drive invite). -->
+  <div class="modal-scrim" id="share-dialog-scrim" hidden></div>
+  <section class="class-dialog share-dialog" id="share-dialog" role="dialog" aria-modal="true" aria-labelledby="share-dialog-title" hidden>
+    <header class="class-dialog-head">
+      <h2 class="class-dialog-title" id="share-dialog-title">Share class</h2>
+      <button class="icon-btn" id="share-dialog-close" type="button" title="Close (Esc)" aria-label="Close">
+        <svg class="i" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </header>
+    <div id="share-mode-invite" hidden>
+      <p class="pick-help" id="share-invite-help">
+        Send this class invite to a classmate. Any recordings you both add appear in the linked class with who added them, and the best transcription is picked automatically.
+      </p>
+      <label class="field">
+        <span class="field-label">Class invite code</span>
+        <textarea class="input field-input share-code-box" id="share-invite-code" rows="3" readonly spellcheck="false"></textarea>
+      </label>
+      <p class="help" id="share-drive-note"></p>
+      <footer class="class-dialog-foot">
+        <button class="btn ghost" id="share-done-btn" type="button">Done</button>
+        <button class="btn primary" id="share-copy-btn" type="button">Copy invite</button>
+      </footer>
+    </div>
+    <form id="share-mode-join" novalidate hidden>
+      <p class="pick-help">
+        Paste a class invite code from a classmate (or connect to the same shared NAS folder in Settings → Storage).
+      </p>
+      <label class="field">
+        <span class="field-label">Class invite code</span>
+        <textarea class="input field-input share-code-box" id="join-invite-input" rows="3" placeholder="tnt-class:..." spellcheck="false"></textarea>
+      </label>
+      <p class="field-problem" id="join-problem" role="status"></p>
+      <footer class="class-dialog-foot">
+        <button class="btn ghost" id="join-cancel-btn" type="button">Cancel</button>
+        <button class="btn primary" id="join-submit-btn" type="submit" disabled>Link class</button>
       </footer>
     </form>
   </section>
@@ -604,6 +671,13 @@
           </span>
           <input type="checkbox" id="share-toggle" class="switch" role="switch">
         </label>
+        <label class="row share-row">
+          <span>
+            <span class="label">Prefer fastest remote GPU when available</span>
+            <span class="help">Automatically offload Whisper from your classroom laptop to your fastest online desktop GPU, and fall back locally if it’s offline.</span>
+          </span>
+          <input type="checkbox" id="prefer-gpu-toggle" class="switch" role="switch">
+        </label>
         <dl class="facts adv-only">
           <dt>Model</dt><dd id="about-model">Unknown</dd>
           <dt>This computer</dt><dd id="about-backend">Starting…</dd>
@@ -647,6 +721,84 @@
             <label><input type="radio" name="notes-provider" value="claude"><span>Claude</span></label>
             <label><input type="radio" name="notes-provider" value="openai"><span>ChatGPT</span></label>
             <label><input type="radio" name="notes-provider" value="antigravity"><span>Antigravity</span></label>
+          </div>
+        </div>
+      </section>
+
+      <section class="group" id="storage-group" aria-labelledby="storage-heading">
+        <h3 id="storage-heading">Shared classes &amp; long-term storage</h3>
+        <div class="field-block">
+          <label class="label" for="display-name-input">Your name in shared classes</label>
+          <input class="input" id="display-name-input" type="text" maxlength="60" placeholder="Your name (shown on shared lectures)" autocomplete="off">
+        </div>
+
+        <div class="adv-only">
+          <h4>Long-term archive destination</h4>
+          <p class="help">
+            Keep a long-term copy of every lecture on a mounted NAS folder or a dedicated storage server, separate from your recording device.
+          </p>
+          <div class="segmented" id="storage-mode-segmented" role="radiogroup" aria-label="Long-term storage destination">
+            <span class="seg-thumb" aria-hidden="true"></span>
+            <label><input type="radio" name="storage-mode" value="none"><span>Account only</span></label>
+            <label><input type="radio" name="storage-mode" value="folder"><span>NAS / Folder</span></label>
+            <label><input type="radio" name="storage-mode" value="remote"><span>Remote Server</span></label>
+          </div>
+
+          <div class="storage-sub" id="storage-folder-box" hidden>
+            <label class="label" for="storage-folder-input">NAS or local archive folder</label>
+            <div class="input-row">
+              <input class="input" id="storage-folder-input" type="text" placeholder="/mnt/nas/tnote-archive" spellcheck="false" autocomplete="off">
+              <button class="btn" id="storage-browse-btn" type="button">Browse…</button>
+              <button class="btn" id="storage-test-folder-btn" type="button">Test</button>
+            </div>
+          </div>
+
+          <div class="storage-sub" id="storage-remote-box" hidden>
+            <label class="label" for="storage-url-input">Remote storage server URL</label>
+            <input class="input" id="storage-url-input" type="url" placeholder="http://home-desktop.local:47832" spellcheck="false" autocomplete="off">
+            <label class="label" for="storage-key-input">Access key</label>
+            <div class="input-row">
+              <input class="input" id="storage-key-input" type="password" placeholder="Owner or access key" autocomplete="off">
+              <button class="btn" id="storage-test-remote-btn" type="button">Test</button>
+            </div>
+          </div>
+          <p class="help storage-test-note" id="storage-test-note" role="status"></p>
+
+          <label class="row storage-host-row">
+            <span>
+              <span class="label">Host a storage server on this computer</span>
+              <span class="help">Turn this always-on desktop or NAS machine into a remote long-term drive for your other devices and classmates.</span>
+            </span>
+            <input type="checkbox" id="storage-host-toggle" class="switch" role="switch">
+          </label>
+
+          <div class="storage-host-panel" id="storage-host-panel" hidden>
+            <label class="label" for="storage-host-dir-input">Hosted folder</label>
+            <div class="input-row">
+              <input class="input" id="storage-host-dir-input" type="text" placeholder="Default app storage folder (or pick a NAS mount)" spellcheck="false" autocomplete="off">
+              <button class="btn" id="storage-host-browse-btn" type="button">Browse…</button>
+            </div>
+            <div class="host-meta-grid">
+              <div>
+                <label class="label" for="storage-host-port-input">Port</label>
+                <input class="input" id="storage-host-port-input" type="number" min="1024" max="65535" value="47832">
+              </div>
+              <div>
+                <label class="label" for="storage-host-key-input">Owner key</label>
+                <div class="input-row">
+                  <input class="input" id="storage-host-key-input" type="text" readonly>
+                  <button class="btn" id="storage-regen-key-btn" type="button" title="Generate a new owner key">New</button>
+                </div>
+              </div>
+            </div>
+            <label class="label">Who can store &amp; read on this drive</label>
+            <div class="segmented" id="storage-policy-segmented" role="radiogroup" aria-label="Remote drive sharing policy">
+              <span class="seg-thumb" aria-hidden="true"></span>
+              <label><input type="radio" name="storage-policy" value="owner-only"><span>Only me</span></label>
+              <label><input type="radio" name="storage-policy" value="shared-classes"><span>Shared classes</span></label>
+              <label><input type="radio" name="storage-policy" value="anyone-with-key"><span>Anyone invited</span></label>
+            </div>
+            <p class="help" id="storage-host-status"></p>
           </div>
         </div>
       </section>
