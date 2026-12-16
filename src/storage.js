@@ -541,9 +541,25 @@ function defaultServerConfig(options = {}) {
     allowFriendSharedClasses: options.allowFriendSharedClasses !== false,
     allowFriendPersonalBackups: Boolean(options.allowFriendPersonalBackups),
     maxStoragePerFriendBytes: Math.max(0, Number(options.maxStoragePerFriendBytes) || 0),
+    maxServerStorageBytes: Math.max(0, Number(options.maxServerStorageBytes) || 0),
     requireJoinApproval: options.requireJoinApproval !== false,
     requireFriendApproval: options.requireFriendApproval !== false,
   };
+}
+
+async function filesystemStats(targetDir) {
+  if (typeof fs.promises.statfs === 'function') {
+    try {
+      const st = await fs.promises.statfs(targetDir);
+      const bsize = Number(st.bsize || st.frsize || 4096);
+      const total = Math.max(0, Number(st.blocks || 0) * bsize);
+      const free = Math.max(0, Number(st.bavail ?? st.bfree ?? 0) * bsize);
+      if (total > 0) return { diskTotalBytes: total, diskFreeBytes: free };
+    } catch {
+      // Fall back to df below.
+    }
+  }
+  return { diskTotalBytes: 0, diskFreeBytes: 0 };
 }
 
 async function folderBytes(dir) {
@@ -628,6 +644,45 @@ function createStorageServer(options = {}) {
   }
 
   let state = loadInitialState();
+
+  async function getStorageStats() {
+    await fs.promises.mkdir(folder.root, { recursive: true }).catch(() => {});
+    const [tntUsedBytes, fsStats] = await Promise.all([
+      folderBytes(folder.root),
+      filesystemStats(folder.root),
+    ]);
+    const diskTotalBytes = fsStats.diskTotalBytes;
+    const diskFreeBytes = fsStats.diskFreeBytes;
+    const otherAppsBytes = diskTotalBytes > 0
+      ? Math.max(0, diskTotalBytes - diskFreeBytes - tntUsedBytes)
+      : 0;
+    const limit = Math.max(0, Number(state.config.maxServerStorageBytes) || 0);
+    const tntFreeBytes = limit > 0
+      ? Math.min(Math.max(0, limit - tntUsedBytes), diskFreeBytes > 0 ? diskFreeBytes : Math.max(0, limit - tntUsedBytes))
+      : diskFreeBytes;
+    return {
+      rootDir: folder.root,
+      diskTotalBytes,
+      otherAppsBytes,
+      tntUsedBytes,
+      tntFreeBytes,
+      diskFreeBytes,
+      maxServerStorageBytes: limit,
+    };
+  }
+
+  async function checkTotalQuota(targetFile, incomingBytes) {
+    const prev = (await fs.promises.stat(targetFile).catch(() => null))?.size || 0;
+    const delta = Math.max(0, incomingBytes - prev);
+    const limit = Math.max(0, Number(state.config.maxServerStorageBytes) || 0);
+    if (limit > 0) {
+      const used = await folderBytes(folder.root);
+      if (used + delta > limit) {
+        return { ok: false, error: 'TNoteTaker server storage limit reached.' };
+      }
+    }
+    return { ok: true };
+  }
 
   function areFriends(a, b) {
     if (!a || !b || a === b) return false;
@@ -802,6 +857,7 @@ function createStorageServer(options = {}) {
             ownerKey: state.ownerKey,
             user: sanitizeUser(state.users[state.claimedBy]),
             config: state.config,
+            storage: await getStorageStats(),
           });
         }
         if (parts[2] === 'config') {
@@ -812,6 +868,7 @@ function createStorageServer(options = {}) {
               config: state.config,
               claimed: Boolean(state.claimedBy),
               role: auth.role,
+              storage: await getStorageStats(),
               stats: {
                 users: Object.keys(state.users).length,
                 classes: Object.keys(state.classes).length,
@@ -837,8 +894,11 @@ function createStorageServer(options = {}) {
             if (Number.isFinite(Number(patch.maxStoragePerFriendBytes))) {
               state.config.maxStoragePerFriendBytes = Math.max(0, Math.round(Number(patch.maxStoragePerFriendBytes)));
             }
+            if (Number.isFinite(Number(patch.maxServerStorageBytes))) {
+              state.config.maxServerStorageBytes = Math.max(0, Math.round(Number(patch.maxServerStorageBytes)));
+            }
             persistStateSync();
-            return sendJson(res, 200, { ok: true, config: state.config });
+            return sendJson(res, 200, { ok: true, config: state.config, storage: await getStorageStats() });
           }
         }
         if (parts[2] === 'rotate-key' && req.method === 'POST') {
@@ -1236,7 +1296,10 @@ function createStorageServer(options = {}) {
               }
             }
             const buf = await readBody(req, MAX_BODY_BYTES);
-            await atomicWrite(path.join(folder.root, 'shared', shareId, 'lectures', `${id}.br`), buf);
+            const targetFile = path.join(folder.root, 'shared', shareId, 'lectures', `${id}.br`);
+            const quota = await checkTotalQuota(targetFile, buf.length);
+            if (!quota.ok) return sendJson(res, 413, { error: quota.error });
+            await atomicWrite(targetFile, buf);
             return sendJson(res, 200, { ok: true, size: buf.length });
           }
         }
@@ -1274,13 +1337,17 @@ function createStorageServer(options = {}) {
           }
           if (req.method === 'PUT') {
             const buf = await readBody(req, MAX_BODY_BYTES);
+            const targetFile = path.join(folder.root, 'personal', scope, 'lectures', `${id}.br`);
+            const quota = await checkTotalQuota(targetFile, buf.length);
+            if (!quota.ok) return sendJson(res, 413, { error: quota.error });
             if (auth.role !== 'owner' && state.config.maxStoragePerFriendBytes > 0) {
+              const prev = (await fs.promises.stat(targetFile).catch(() => null))?.size || 0;
               const used = await folderBytes(path.join(folder.root, 'personal', scope));
-              if (used + buf.length > state.config.maxStoragePerFriendBytes) {
+              if (used + Math.max(0, buf.length - prev) > state.config.maxStoragePerFriendBytes) {
                 return sendJson(res, 413, { error: 'Friend personal backup quota exceeded on this server.' });
               }
             }
-            await atomicWrite(path.join(folder.root, 'personal', scope, 'lectures', `${id}.br`), buf);
+            await atomicWrite(targetFile, buf);
             return sendJson(res, 200, { ok: true, size: buf.length });
           }
         }

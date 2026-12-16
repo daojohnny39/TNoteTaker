@@ -349,6 +349,23 @@ test('pre-owned host gives owner a friend code and restricts friends to adding o
     }, Buffer.from('friend-audio'));
     const list = await owner.listSharedLectures('shared-bio');
     assert.equal(list.length, 2);
+
+    // Server reports disk & TNoteTaker storage metrics and enforces maxServerStorageBytes.
+    const cfgBefore = await owner.getServerConfig();
+    assert.equal(typeof cfgBefore.storage.tntUsedBytes, 'number');
+    assert.equal(typeof cfgBefore.storage.diskTotalBytes, 'number');
+    assert.equal(typeof cfgBefore.storage.diskFreeBytes, 'number');
+    assert.equal(typeof cfgBefore.storage.otherAppsBytes, 'number');
+    assert.equal(typeof cfgBefore.storage.tntFreeBytes, 'number');
+
+    const capped = await owner.updateServerConfig({ maxServerStorageBytes: cfgBefore.storage.tntUsedBytes + 10 });
+    assert.equal(capped.config.maxServerStorageBytes, cfgBefore.storage.tntUsedBytes + 10);
+    assert.ok(capped.storage.tntFreeBytes <= 10);
+
+    await assert.rejects(
+      () => owner.putSharedLecture('shared-bio', 'owner-lec-too-big', { id: 'owner-lec-too-big', title: 'Big' }, Buffer.alloc(200, 1)),
+      (err) => err.status === 413,
+    );
   } finally {
     await srv.close();
     fs.rmSync(dir, { recursive: true, force: true });

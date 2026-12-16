@@ -1273,12 +1273,12 @@ app.whenReady().then(() => {
       const res = await client.getServerConfig();
       if (res?.role !== 'owner' && prefs.storageUrl) {
         const unlocked = await tryAccountOwnerUnlock(prefs.storageUrl);
-        if (unlocked) return { ok: true, role: 'owner', config: unlocked.config };
+        if (unlocked) return { ok: true, role: 'owner', config: unlocked.config, storage: unlocked.storage };
       }
       return { ok: true, ...res };
     } catch (err) {
       const unlocked = await tryAccountOwnerUnlock(client.origin);
-      if (unlocked) return { ok: true, role: 'owner', config: unlocked.config };
+      if (unlocked) return { ok: true, role: 'owner', config: unlocked.config, storage: unlocked.storage };
       return { ok: false, message: err.message || 'Could not load server settings.' };
     }
   });

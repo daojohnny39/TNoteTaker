@@ -186,7 +186,10 @@
             </div>
             <div class="storage" id="storage">
               <div class="storage-line">
-                <span class="storage-label" id="storage-label">Storage</span>
+                <span class="storage-label-group">
+                  <span class="storage-label" id="storage-label">Storage</span>
+                  <button type="button" class="link-btn server-manage-link" id="home-server-btn" hidden>Manage server</button>
+                </span>
                 <span class="storage-text" id="storage-text"></span>
               </div>
               <div class="meter" id="storage-meter" role="meter" aria-labelledby="storage-label" aria-valuemin="0"
@@ -656,6 +659,123 @@
     </div>
   </section>
 
+  <!-- Full Remote Server & Drive Storage configuration modal (opened from Home or Settings). -->
+  <div class="modal-scrim" id="server-dialog-scrim" hidden></div>
+  <section class="class-dialog server-dialog" id="server-dialog" role="dialog" aria-modal="true" aria-labelledby="server-dialog-title" hidden>
+    <header class="class-dialog-head">
+      <div class="server-title-wrap">
+        <h2 class="class-dialog-title" id="server-dialog-title">Remote Server</h2>
+        <span class="server-badge" id="server-dialog-badge">Owner</span>
+      </div>
+      <div class="server-head-actions">
+        <button class="btn" id="server-dialog-refresh" type="button">Refresh</button>
+        <button class="icon-btn" id="server-dialog-close" type="button" title="Close (Esc)" aria-label="Close">
+          <svg class="i" aria-hidden="true"><use href="#i-x"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="server-dialog-body">
+      <div class="drive-card">
+        <div class="drive-card-head">
+          <div>
+            <span class="field-label">Server storage &amp; drive usage</span>
+            <p class="help" id="srv-drive-path"></p>
+          </div>
+          <span class="drive-limit-pill" id="srv-limit-badge">Unlimited</span>
+        </div>
+
+        <div class="drive-bar" aria-label="Server drive breakdown">
+          <span class="drive-seg drive-seg-tnt" id="srv-seg-tnt"></span>
+          <span class="drive-seg drive-seg-alloc" id="srv-seg-alloc"></span>
+          <span class="drive-seg drive-seg-other" id="srv-seg-other"></span>
+        </div>
+
+        <div class="drive-stats">
+          <div class="drive-stat drive-stat-3">
+            <span class="drive-stat-label"><i class="drive-swatch swatch-total" aria-hidden="true"></i>Total drive space</span>
+            <strong class="drive-stat-val" id="srv-stat-disk-total">—</strong>
+          </div>
+          <div class="drive-stat drive-stat-3">
+            <span class="drive-stat-label"><i class="drive-swatch swatch-other" aria-hidden="true"></i>Other apps</span>
+            <strong class="drive-stat-val" id="srv-stat-other">—</strong>
+          </div>
+          <div class="drive-stat drive-stat-3">
+            <span class="drive-stat-label"><i class="drive-swatch swatch-free" aria-hidden="true"></i>Drive free space</span>
+            <strong class="drive-stat-val" id="srv-stat-disk-free">—</strong>
+          </div>
+          <div class="drive-stat drive-stat-2">
+            <span class="drive-stat-label"><i class="drive-swatch swatch-tnt" aria-hidden="true"></i>TNoteTaker usage</span>
+            <strong class="drive-stat-val" id="srv-stat-tnt-used">—</strong>
+          </div>
+          <div class="drive-stat drive-stat-2">
+            <span class="drive-stat-label"><i class="drive-swatch swatch-alloc" aria-hidden="true"></i>TNoteTaker free space</span>
+            <strong class="drive-stat-val" id="srv-stat-tnt-free">—</strong>
+          </div>
+        </div>
+
+        <div class="drive-limit-box">
+          <div class="drive-limit-head">
+            <label class="field-label" for="srv-limit-gb">TNoteTaker storage limit (GB)</label>
+            <span class="help" id="srv-limit-hint">0 = all available drive space</span>
+          </div>
+          <div class="drive-limit-controls">
+            <input class="drive-slider" id="srv-limit-slider" type="range" min="0" max="500" step="1" value="0" aria-label="TNoteTaker storage limit">
+            <div class="drive-gb-wrap">
+              <input class="input drive-gb-input" id="srv-limit-gb" type="number" min="0" step="0.5" value="0">
+              <span class="drive-gb-unit">GB</span>
+            </div>
+          </div>
+          <div class="drive-presets" id="srv-limit-presets">
+            <button class="btn drive-preset-btn" type="button" data-gb="0">Unlimited</button>
+            <button class="btn drive-preset-btn" type="button" data-gb="25">25 GB</button>
+            <button class="btn drive-preset-btn" type="button" data-gb="50">50 GB</button>
+            <button class="btn drive-preset-btn" type="button" data-gb="100">100 GB</button>
+            <button class="btn drive-preset-btn" type="button" data-gb="250">250 GB</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="server-rules-section">
+        <div class="field">
+          <label class="field-label" for="remote-cfg-name">Server name</label>
+          <input class="input" id="remote-cfg-name" type="text" maxlength="80" autocomplete="off">
+        </div>
+        <div class="field">
+          <label class="field-label">Who can store &amp; access shared classes</label>
+          <p class="help">“Shared classes only” lets approved friends add recordings solely to classes you share with them.</p>
+          <div class="segmented compact" id="remote-cfg-policy" role="radiogroup" aria-label="Remote server share policy">
+            <span class="seg-thumb" aria-hidden="true"></span>
+            <label><input type="radio" name="remote-cfg-policy" value="owner-only"><span>Only me</span></label>
+            <label><input type="radio" name="remote-cfg-policy" value="shared-classes"><span>Shared classes only</span></label>
+            <label><input type="radio" name="remote-cfg-policy" value="anyone-with-key"><span>Anyone invited</span></label>
+          </div>
+        </div>
+        <div class="server-switches">
+          <label class="row"><span><span class="label">Allow friends to register</span></span><input type="checkbox" id="remote-cfg-reg" class="switch" role="switch"></label>
+          <label class="row"><span><span class="label">Allow friends in shared classes</span></span><input type="checkbox" id="remote-cfg-shared" class="switch" role="switch"></label>
+          <label class="row"><span><span class="label">Allow friends’ personal backups</span></span><input type="checkbox" id="remote-cfg-personal" class="switch" role="switch"></label>
+          <label class="row"><span><span class="label">Require approval for class joins</span></span><input type="checkbox" id="remote-cfg-join-approval" class="switch" role="switch"></label>
+          <label class="row"><span><span class="label">Require approval for friend requests</span></span><input type="checkbox" id="remote-cfg-friend-approval" class="switch" role="switch"></label>
+        </div>
+        <div class="host-meta-grid server-friend-quota-row">
+          <div>
+            <label class="label" for="remote-cfg-quota-mb">Per-friend backup quota (MB, 0 = unlimited)</label>
+            <input class="input" id="remote-cfg-quota-mb" type="number" min="0" value="0">
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <footer class="server-dialog-foot">
+      <p class="help" id="remote-cfg-note" role="status"></p>
+      <div class="server-foot-btns">
+        <button class="btn ghost" id="server-dialog-cancel" type="button">Cancel</button>
+        <button class="btn primary" id="remote-cfg-save-btn" type="button">Save changes</button>
+      </div>
+    </footer>
+  </section>
+
   <div class="drop-overlay" id="drop-overlay" aria-hidden="true">
     <div class="drop-box"><svg class="i" aria-hidden="true"><use href="#i-file"/></svg><span id="drop-text">Drop a recording or a transcript</span></div>
   </div>
@@ -863,32 +983,14 @@
               </div>
               <p class="help" id="remote-claim-note" role="status"></p>
             </div>
-            <div class="storage-host-panel" id="remote-owner-rules" hidden>
-              <span class="label">Server owner rules</span>
-              <label class="label" for="remote-cfg-name">Server name</label>
-              <input class="input" id="remote-cfg-name" type="text" maxlength="80" autocomplete="off">
-              <label class="label">Who can store &amp; access shared classes</label>
-              <p class="help">“Shared classes only” lets approved friends add recordings solely to classes you share with them.</p>
-              <div class="segmented compact" id="remote-cfg-policy" role="radiogroup" aria-label="Remote server share policy">
-                <span class="seg-thumb" aria-hidden="true"></span>
-                <label><input type="radio" name="remote-cfg-policy" value="owner-only"><span>Only me</span></label>
-                <label><input type="radio" name="remote-cfg-policy" value="shared-classes"><span>Shared classes only</span></label>
-                <label><input type="radio" name="remote-cfg-policy" value="anyone-with-key"><span>Anyone invited</span></label>
-              </div>
-              <label class="row"><span><span class="label">Allow friends to register</span></span><input type="checkbox" id="remote-cfg-reg" class="switch" role="switch"></label>
-              <label class="row"><span><span class="label">Allow friends in shared classes</span></span><input type="checkbox" id="remote-cfg-shared" class="switch" role="switch"></label>
-              <label class="row"><span><span class="label">Allow friends’ personal backups</span></span><input type="checkbox" id="remote-cfg-personal" class="switch" role="switch"></label>
-              <label class="row"><span><span class="label">Require approval for friend class joins</span></span><input type="checkbox" id="remote-cfg-join-approval" class="switch" role="switch"></label>
-              <div class="host-meta-grid">
+            <div class="storage-host-panel server-summary-card" id="remote-owner-rules" hidden>
+              <div class="server-summary-head">
                 <div>
-                  <label class="label" for="remote-cfg-quota-mb">Friend quota (MB)</label>
-                  <input class="input" id="remote-cfg-quota-mb" type="number" min="0" value="0" title="0 = unlimited">
+                  <span class="label" id="remote-summary-title">Remote server owner</span>
+                  <span class="help" id="remote-summary-meta"></span>
                 </div>
-                <div style="justify-content: flex-end;">
-                  <button class="btn primary" id="remote-cfg-save-btn" type="button">Save rules</button>
-                </div>
+                <button class="btn primary" id="open-server-dialog-btn" type="button">Manage server…</button>
               </div>
-              <p class="help" id="remote-cfg-note" role="status"></p>
             </div>
           </div>
           <p class="help storage-test-note" id="storage-test-note" role="status"></p>

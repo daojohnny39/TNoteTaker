@@ -2956,6 +2956,123 @@ $('remote-connect-account-btn').addEventListener('click', () => {
 });
 $('remote-auth-account-btn').addEventListener('click', () => connectWithAccount());
 
+function formatDriveBytes(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n >= 1024 ** 4) return `${(n / 1024 ** 4).toFixed(2).replace(/\.?0+$/, '')} TB`;
+  if (n >= 1024 ** 3) {
+    const gb = n / 1024 ** 3;
+    return `${gb >= 100 ? Math.round(gb) : gb.toFixed(1).replace(/\.0$/, '')} GB`;
+  }
+  return LibraryCore.formatBytes(n);
+}
+
+let serverConfigCache = null;
+let serverDialogReturn = null;
+const serverDialogOpen = () => !$('server-dialog').hidden;
+
+function renderDriveBreakdown() {
+  const st = serverConfigCache?.storage || {};
+  const total = Math.max(0, Number(st.diskTotalBytes) || 0);
+  const used = Math.max(0, Number(st.tntUsedBytes) || 0);
+  const diskFree = Math.max(0, Number(st.diskFreeBytes) || 0);
+  const other = Math.max(0, Number(st.otherAppsBytes) || 0);
+
+  const rawGb = Math.max(0, Number($('srv-limit-gb').value) || 0);
+  const limitBytes = rawGb > 0 ? Math.round(rawGb * (1024 ** 3)) : 0;
+  const tntFree = limitBytes > 0
+    ? Math.min(Math.max(0, limitBytes - used), diskFree > 0 ? diskFree : Math.max(0, limitBytes - used))
+    : diskFree;
+
+  $('srv-drive-path').textContent = st.rootDir || '';
+  $('srv-limit-badge').textContent = limitBytes > 0 ? `${formatDriveBytes(limitBytes)} cap` : 'Unlimited';
+  $('srv-stat-disk-total').textContent = total ? formatDriveBytes(total) : 'Unavailable';
+  $('srv-stat-other').textContent = total ? formatDriveBytes(other) : 'Unavailable';
+  $('srv-stat-tnt-used').textContent = formatDriveBytes(used);
+  $('srv-stat-tnt-free').textContent = (limitBytes === 0 && !total) ? 'Unlimited' : formatDriveBytes(tntFree);
+  $('srv-stat-disk-free').textContent = total ? formatDriveBytes(diskFree) : 'Unavailable';
+
+  const maxGb = total ? Math.max(10, Math.ceil((used + diskFree) / (1024 ** 3))) : 500;
+  const slider = $('srv-limit-slider');
+  slider.max = String(maxGb);
+  slider.value = String(Math.min(maxGb, Math.round(rawGb)));
+
+  const denom = total || Math.max(1, used + tntFree + other);
+  const tntPct = Math.min(100, (used / denom) * 100);
+  const otherPct = Math.min(100 - tntPct, (other / denom) * 100);
+  const allocPct = Math.min(100 - tntPct - otherPct, (tntFree / denom) * 100);
+  $('srv-seg-tnt').style.width = `${tntPct.toFixed(2)}%`;
+  $('srv-seg-other').style.width = `${otherPct.toFixed(2)}%`;
+  $('srv-seg-alloc').style.width = `${allocPct.toFixed(2)}%`;
+
+  for (const btn of document.querySelectorAll('#srv-limit-presets .drive-preset-btn')) {
+    const presetGb = Number(btn.dataset.gb || 0);
+    btn.classList.toggle('is-active', rawGb === 0 ? presetGb === 0 : presetGb > 0 && Math.abs(rawGb - presetGb) < 0.05);
+  }
+}
+
+function populateServerDialog(res) {
+  if (!res?.ok || !res.config) return;
+  serverConfigCache = res;
+  const cfg = res.config;
+  const st = res.storage || {};
+  $('server-dialog-badge').textContent = res.claimed ? 'Claimed · Owner' : 'Owner';
+  $('remote-cfg-name').value = cfg.serverName || '';
+  for (const input of document.querySelectorAll('input[name="remote-cfg-policy"]')) {
+    input.checked = input.value === cfg.sharePolicy;
+  }
+  $('remote-cfg-reg').checked = cfg.allowFriendRegistration !== false;
+  $('remote-cfg-shared').checked = cfg.allowFriendSharedClasses !== false;
+  $('remote-cfg-personal').checked = Boolean(cfg.allowFriendPersonalBackups);
+  $('remote-cfg-join-approval').checked = cfg.requireJoinApproval !== false;
+  $('remote-cfg-friend-approval').checked = cfg.requireFriendApproval !== false;
+  $('remote-cfg-quota-mb').value = String(cfg.maxStoragePerFriendBytes ? Math.round(cfg.maxStoragePerFriendBytes / (1024 * 1024)) : 0);
+  const limitGb = cfg.maxServerStorageBytes ? +(cfg.maxServerStorageBytes / (1024 ** 3)).toFixed(2) : 0;
+  $('srv-limit-gb').value = String(limitGb);
+  $('remote-cfg-note').textContent = `${res.stats?.users || 1} member(s) · ${res.stats?.friendships || 0} friendship(s) · ${res.stats?.classes || 0} class(es)`;
+  $('remote-cfg-note').dataset.kind = '';
+  renderDriveBreakdown();
+  if ($('remote-summary-title')) {
+    $('remote-summary-title').textContent = cfg.serverName || 'Remote server owner';
+    const policyLabel = { 'owner-only': 'Only me', 'shared-classes': 'Shared classes only', 'anyone-with-key': 'Anyone invited' }[cfg.sharePolicy] || cfg.sharePolicy;
+    const usedText = formatDriveBytes(st.tntUsedBytes || 0);
+    const capText = cfg.maxServerStorageBytes ? ` / ${formatDriveBytes(cfg.maxServerStorageBytes)}` : '';
+    const freeText = st.diskTotalBytes ? ` · ${formatDriveBytes(st.diskFreeBytes || 0)} drive free` : '';
+    $('remote-summary-meta').textContent = `${policyLabel} · ${usedText}${capText} used${freeText}`;
+  }
+}
+
+async function openServerDialog(opener) {
+  if (!signedIn() || serverDialogOpen()) return;
+  closeMenus({ focus: false });
+  serverDialogReturn = opener || null;
+  $('server-dialog-scrim').hidden = false;
+  $('server-dialog').hidden = false;
+  $('app').inert = true;
+  if (settingsOpen()) $('settings').inert = true;
+  holdToast('server-dialog', true);
+  $('remote-cfg-note').textContent = 'Loading server stats…';
+  const res = await window.tnt.getRemoteServerConfig().catch((err) => ({ ok: false, message: err.message }));
+  if (res?.ok && res.role === 'owner') {
+    populateServerDialog(res);
+  } else {
+    $('remote-cfg-note').textContent = res?.message || 'Could not load remote server settings.';
+    $('remote-cfg-note').dataset.kind = 'warn';
+  }
+  $('server-dialog-close').focus();
+}
+
+function closeServerDialog() {
+  if (!serverDialogOpen()) return;
+  $('server-dialog').hidden = true;
+  $('server-dialog-scrim').hidden = true;
+  $('settings').inert = false;
+  $('app').inert = !signedIn() || settingsOpen();
+  holdToast('server-dialog', false);
+  const back = serverDialogReturn;
+  serverDialogReturn = null;
+  if (back?.isConnected && back.checkVisibility()) back.focus({ preventScroll: true });
+}
+
 async function loadRemoteOwnerRules() {
   const discBox = $('remote-account-discovery');
   const acctClaimUrl = login?.user?.claimedServerUrl || '';
@@ -2973,37 +3090,60 @@ async function loadRemoteOwnerRules() {
     }
   }
   const box = $('remote-owner-rules');
-  if (!box) return;
+  const homeBtn = $('home-server-btn');
   const activeUrl = (prefs.storageMode === 'remote' && prefs.storageUrl) || (prefs.storageHostEnabled && storageHostStatus.url);
   if (!activeUrl) {
-    box.hidden = true;
+    if (box) box.hidden = true;
+    if (homeBtn) homeBtn.hidden = true;
     return;
   }
   const res = await window.tnt.getRemoteServerConfig().catch(() => null);
   if (!res?.ok || res.role !== 'owner' || !res.config) {
-    box.hidden = true;
+    if (box) box.hidden = true;
+    if (homeBtn) homeBtn.hidden = true;
     return;
   }
-  const cfg = res.config;
-  box.hidden = false;
-  $('remote-cfg-name').value = cfg.serverName || '';
-  for (const input of document.querySelectorAll('input[name="remote-cfg-policy"]')) {
-    input.checked = input.value === cfg.sharePolicy;
-  }
-  $('remote-cfg-reg').checked = cfg.allowFriendRegistration !== false;
-  $('remote-cfg-shared').checked = cfg.allowFriendSharedClasses !== false;
-  $('remote-cfg-personal').checked = Boolean(cfg.allowFriendPersonalBackups);
-  $('remote-cfg-join-approval').checked = cfg.requireJoinApproval !== false;
-  $('remote-cfg-quota-mb').value = String(cfg.maxStoragePerFriendBytes ? Math.round(cfg.maxStoragePerFriendBytes / (1024 * 1024)) : 0);
-  $('remote-cfg-note').textContent = `${res.stats?.users || 1} member(s) · ${res.stats?.friendships || 0} friendship(s) · ${res.stats?.classes || 0} class(es)`;
+  if (box) box.hidden = false;
+  if (homeBtn) homeBtn.hidden = false;
+  populateServerDialog(res);
 }
+
+$('open-server-dialog-btn').addEventListener('click', (e) => openServerDialog(e.currentTarget));
+$('home-server-btn').addEventListener('click', (e) => openServerDialog(e.currentTarget));
+$('server-dialog-close').addEventListener('click', closeServerDialog);
+$('server-dialog-cancel').addEventListener('click', closeServerDialog);
+$('server-dialog-scrim').addEventListener('click', closeServerDialog);
+$('server-dialog-refresh').addEventListener('click', async () => {
+  $('remote-cfg-note').textContent = 'Refreshing drive metrics…';
+  $('remote-cfg-note').dataset.kind = '';
+  const res = await window.tnt.getRemoteServerConfig().catch((err) => ({ ok: false, message: err.message }));
+  if (res?.ok && res.role === 'owner') populateServerDialog(res);
+  else {
+    $('remote-cfg-note').textContent = res?.message || 'Could not refresh server metrics.';
+    $('remote-cfg-note').dataset.kind = 'warn';
+  }
+});
+$('srv-limit-slider').addEventListener('input', () => {
+  $('srv-limit-gb').value = $('srv-limit-slider').value;
+  renderDriveBreakdown();
+});
+$('srv-limit-gb').addEventListener('input', () => {
+  renderDriveBreakdown();
+});
+$('srv-limit-presets').addEventListener('click', (event) => {
+  const btn = event.target.closest('.drive-preset-btn');
+  if (!btn) return;
+  $('srv-limit-gb').value = btn.dataset.gb || '0';
+  renderDriveBreakdown();
+});
 
 $('remote-cfg-save-btn').addEventListener('click', async () => {
   const note = $('remote-cfg-note');
-  note.textContent = 'Saving server rules…';
+  note.textContent = 'Saving server settings…';
   note.dataset.kind = '';
   const policy = document.querySelector('input[name="remote-cfg-policy"]:checked')?.value || 'shared-classes';
   const mb = Math.max(0, Number($('remote-cfg-quota-mb').value) || 0);
+  const limitGb = Math.max(0, Number($('srv-limit-gb').value) || 0);
   const res = await window.tnt.updateRemoteServerConfig({
     serverName: $('remote-cfg-name').value.trim(),
     sharePolicy: policy,
@@ -3011,11 +3151,23 @@ $('remote-cfg-save-btn').addEventListener('click', async () => {
     allowFriendSharedClasses: $('remote-cfg-shared').checked,
     allowFriendPersonalBackups: $('remote-cfg-personal').checked,
     requireJoinApproval: $('remote-cfg-join-approval').checked,
+    requireFriendApproval: $('remote-cfg-friend-approval').checked,
     maxStoragePerFriendBytes: Math.round(mb * 1024 * 1024),
+    maxServerStorageBytes: limitGb > 0 ? Math.round(limitGb * (1024 ** 3)) : 0,
   }).catch((err) => ({ ok: false, message: err.message }));
   if (res?.ok) {
-    note.textContent = 'Saved remote server rules.';
+    if (res.config) {
+      populateServerDialog({
+        ...(serverConfigCache || {}),
+        ok: true,
+        role: 'owner',
+        config: res.config,
+        storage: res.storage || serverConfigCache?.storage,
+      });
+    }
+    note.textContent = 'Saved remote server settings.';
     note.dataset.kind = 'ok';
+    toast('Saved remote server settings');
   } else {
     note.textContent = res?.message || 'Could not save server rules.';
     note.dataset.kind = 'warn';
@@ -5948,7 +6100,10 @@ for (const menu of [$('move-menu'), $('class-menu')]) {
 // dialog's blank part).
 window.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape' || event.defaultPrevented) return;
-  if (friendsDialogOpen()) {
+  if (serverDialogOpen()) {
+    event.preventDefault();
+    closeServerDialog();
+  } else if (friendsDialogOpen()) {
     event.preventDefault();
     closeFriendsDialog();
   } else if (shareDialogOpen()) {
@@ -6683,6 +6838,7 @@ voices = newVoiceFilter();
   applyUpdateStatus(await window.tnt.getUpdateStatus());
   applyAccounts(await window.tnt.getAiStatus());
   renderStorageHostStatus(await window.tnt.storageHostStatus().catch(() => storageHostStatus));
+  loadRemoteOwnerRules();
   try {
     startupFile = await window.tnt.getStartupFile();
   } catch (err) {
