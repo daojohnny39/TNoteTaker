@@ -840,31 +840,52 @@ html.to-home::view-transition-new(root) { animation-name: screen-in-back; }
 
 .class-hidden-row { margin-bottom: 18px; }
 .friends-dialog { width: min(520px, calc(100vw - 32px)); max-height: 86vh; overflow-y: auto; }
+.friends-status { margin: -6px 0 18px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.friends-status:empty { display: none; }
 .friends-card {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 12px;
   padding: 12px 14px;
-  margin-bottom: 16px;
+  margin-bottom: 18px;
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: 11px;
   background: var(--sunken);
 }
-.friends-code-line { display: flex; align-items: center; gap: 10px; }
+.friends-code-line { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.friends-code-line .field-label { margin: 0; white-space: nowrap; }
 .friend-code-pill {
-  padding: 3px 9px;
+  padding: 4px 10px;
   border-radius: 7px;
   background: var(--surface);
   border: 1px solid var(--line);
-  font: 13px var(--mono);
-  font-weight: 600;
+  color: var(--text);
+  font: 600 13px var(--mono);
+  letter-spacing: 0.02em;
 }
-.friends-card-actions { display: flex; gap: 6px; }
-.friends-add-form { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
-.friends-subhead { margin: 16px 0 8px; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
-.friends-subhead-row { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; }
+.friends-card-actions { display: flex; gap: 6px; flex: none; }
+.friends-card-actions .btn { height: 32px; padding: 0 11px; font-size: 12.5px; color: var(--text); }
+.friends-add-form { display: flex; flex-direction: column; gap: 7px; margin-bottom: 16px; }
+.friends-add-form .field-label { margin: 0; }
+.friends-add-form .input-row { gap: 8px; }
+.friends-add-form .input {
+  height: 38px;
+  padding: 0 12px;
+  border-color: var(--line-strong);
+  border-radius: 9px;
+  background: var(--surface);
+  font: inherit;
+  font-size: 13.5px;
+}
+.friends-add-form .input::placeholder { color: var(--muted); }
+.friends-add-form .btn { height: 38px; padding: 0 16px; border-radius: 9px; font-weight: 600; }
+@media (max-width: 480px) {
+  .friends-card { flex-wrap: wrap; }
+}
+.friends-subhead { margin: 18px 0 8px; font-size: 11.5px; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.friends-subhead-row { display: flex; align-items: center; justify-content: space-between; margin-top: 16px; }
+.friends-subhead-row .friends-subhead { margin: 0; }
 .friends-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
 .friends-list:empty { display: none; }
 .friend-row {

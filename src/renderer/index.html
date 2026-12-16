@@ -580,7 +580,7 @@
       </p>
       <label class="field">
         <span class="field-label">Class invite code</span>
-        <textarea class="input field-input share-code-box" id="join-invite-input" rows="3" placeholder="tnt-class:..." spellcheck="false"></textarea>
+        <textarea class="input field-input share-code-box" id="join-invite-input" rows="3" placeholder="Paste invite code here" spellcheck="false"></textarea>
       </label>
       <p class="field-problem" id="join-problem" role="status"></p>
       <footer class="class-dialog-foot">
@@ -599,23 +599,23 @@
         <svg class="i" aria-hidden="true"><use href="#i-x"/></svg>
       </button>
     </header>
-    <div id="friends-status-msg" class="help" role="status"></div>
+    <p id="friends-status-msg" class="friends-status" role="status"></p>
     <div id="friends-content">
-      <div class="friends-card">
+      <div class="friends-card" id="friends-identity-card" hidden>
         <div class="friends-code-line">
-          <span class="field-label">Your friend code</span>
+          <span class="field-label">Friend code</span>
           <code class="friend-code-pill" id="my-friend-code">—</code>
         </div>
         <div class="friends-card-actions">
           <button class="btn" id="copy-friend-code-btn" type="button">Copy code</button>
-          <button class="btn" id="copy-friend-card-btn" type="button">Copy friend card</button>
+          <button class="btn" id="copy-friend-card-btn" type="button">Copy card</button>
         </div>
       </div>
 
       <form class="friends-add-form" id="friend-add-form" novalidate>
         <label class="field-label" for="friend-add-input">Add a friend</label>
         <div class="input-row">
-          <input class="input" id="friend-add-input" type="text" placeholder="Friend code (FR-XXXX-XXXX) or tnt-friend:..." spellcheck="false" autocomplete="off">
+          <input class="input" id="friend-add-input" type="text" placeholder="Friend code or invite card" spellcheck="false" autocomplete="off">
           <button class="btn primary" id="friend-add-btn" type="submit">Add friend</button>
         </div>
       </form>
@@ -633,7 +633,7 @@
 
       <div id="friends-approved-wrap">
         <h3 class="friends-subhead">Friends</h3>
-        <p class="help" id="friends-empty-help">Add a friend to see what non-hidden classes they are in and request to join.</p>
+        <p class="help" id="friends-empty-help">Add a friend to see their non-hidden classes and request to join.</p>
         <ul class="friends-list" id="friends-list"></ul>
       </div>
 

@@ -1831,17 +1831,47 @@ async function openTranscript(name, text, { classId = null } = {}) {
 // Transcript actions: copy, save, clear (with undo).
 
 let copyTimer = null;
+function execCommandCopy(str) {
+  const active = document.activeElement;
+  const ta = document.createElement('textarea');
+  ta.value = str;
+  ta.setAttribute('readonly', '');
+  ta.className = 'sr-only';
+  document.body.appendChild(ta);
+  ta.select();
+  ta.setSelectionRange(0, str.length);
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } finally {
+    ta.remove();
+    if (active && active.isConnected) active.focus({ preventScroll: true });
+  }
+  return ok;
+}
+
 async function writeClipboard(text) {
   const str = String(text ?? '');
+  if (!str) throw new Error('Nothing to copy');
+  if (window.tnt?.copyText) {
+    try {
+      const res = await window.tnt.copyText(str);
+      if (res !== false && res?.ok !== false) return;
+    } catch {
+      // Fall through to web clipboard and selection copy fallbacks.
+    }
+  }
   try {
-    if (window.tnt?.copyText) {
-      await window.tnt.copyText(str);
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(str);
       return;
     }
   } catch {
-    // Fall through to web clipboard API.
+    // Fall through to legacy selection copy.
   }
-  await navigator.clipboard.writeText(str);
+  if (!execCommandCopy(str)) {
+    throw new Error('Clipboard write failed');
+  }
 }
 
 copyBtn.addEventListener('click', async () => {
@@ -6179,12 +6209,15 @@ async function refreshFriendsDialog() {
     content.hidden = true;
     return;
   }
-  statusMsg.textContent = res.connected
-    ? 'Friends can each use their own server — share your friend card to connect across servers.'
-    : 'You don’t have a storage server configured yet. Paste a friend’s tnt-friend:... card to connect to theirs.';
-  content.hidden = false;
   lastFriendCard = res.friendCard || '';
-  $('my-friend-code').textContent = res.me?.friendCode || (res.origin ? '—' : 'Local user');
+  const myCode = res.me?.friendCode || '';
+  statusMsg.textContent = myCode
+    ? 'Share your friend code on this server, or copy your invite card to connect across servers.'
+    : 'No remote server configured yet. Paste a friend’s invite card below, or set up a server in Settings to share yours.';
+  content.hidden = false;
+  $('friends-identity-card').hidden = !myCode;
+  $('my-friend-code').textContent = myCode || '—';
+  $('copy-friend-code-btn').disabled = !myCode;
   $('copy-friend-card-btn').disabled = !lastFriendCard;
 
   const incoming = res.incoming || [];

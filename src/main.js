@@ -874,22 +874,26 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
-  // The only permission the window gets is the microphone. macOS also asks the
-  // user once, the first time the app opens the mic.
+  // The window only needs microphone access (for lecture capture) and sanitized
+  // clipboard writes (for renderer Copy fallbacks).
+  const allowedPermissions = new Set(['media', 'clipboard-sanitized-write']);
   session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
-    if (permission !== 'media') callback(false);
-    else if (process.platform === 'darwin') systemPreferences.askForMediaAccess('microphone').then(callback, () => callback(false));
-    else callback(true);
+    if (!allowedPermissions.has(permission)) callback(false);
+    else if (permission === 'media' && process.platform === 'darwin') {
+      systemPreferences.askForMediaAccess('microphone').then(callback, () => callback(false));
+    } else callback(true);
   });
-  session.defaultSession.setPermissionCheckHandler((_wc, permission) => permission === 'media');
+  session.defaultSession.setPermissionCheckHandler((_wc, permission) => allowedPermissions.has(permission));
 
   ipcMain.handle('whisper:status', () => status);
   ipcMain.handle('whisper:transcribe', (_event, request) => transcribe(request));
   ipcMain.handle('voice:print', (_event, pcm) => voicePrint(pcm));
   ipcMain.handle('app:startup-file', () => readStartupFile());
-  ipcMain.handle('app:copy-text', (_event, text) => {
-    clipboard.writeText(String(text ?? ''));
-    return true;
+  ipcMain.handle('app:copy-text', async (_event, text) => {
+    const str = String(text ?? '');
+    if (!str) return { ok: false, message: 'Nothing to copy' };
+    await Promise.resolve(clipboard.writeText(str));
+    return { ok: true };
   });
   ipcMain.handle('update:status', () => updater.status());
   ipcMain.handle('update:check', () => checkForUpdates());
