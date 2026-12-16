@@ -235,8 +235,11 @@
             <div class="home-section-head">
               <h2 class="home-section-title" id="classes-heading">Classes</h2>
               <div class="home-section-actions">
+                <button class="btn join-class-btn" id="friends-btn" type="button">
+                  <svg class="i" aria-hidden="true"><use href="#i-users"/></svg>Friends
+                </button>
                 <button class="btn join-class-btn" id="join-class-btn" type="button">
-                  <svg class="i" aria-hidden="true"><use href="#i-users"/></svg>Join shared class
+                  <svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>Join by code
                 </button>
                 <button class="btn new-class-btn" id="new-class-btn" type="button">
                   <svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>New class
@@ -485,6 +488,9 @@
     <button class="menu-item" id="class-share" type="button" role="menuitem">
       <svg class="i" aria-hidden="true"><use href="#i-users"/></svg><span>Share with classmates</span>
     </button>
+    <button class="menu-item" id="class-toggle-hidden" type="button" role="menuitem">
+      <svg class="i" aria-hidden="true"><use href="#i-alert"/></svg><span>Hide from friends</span>
+    </button>
     <button class="menu-item" id="class-unlink" type="button" role="menuitem" hidden>
       <svg class="i" aria-hidden="true"><use href="#i-x"/></svg><span>Unlink shared class</span>
     </button>
@@ -523,6 +529,13 @@
         <span class="field-label" id="class-color-label">Color</span>
         <div class="swatches" id="class-colors" role="radiogroup" aria-labelledby="class-color-label"></div>
       </div>
+      <label class="row class-hidden-row">
+        <span>
+          <span class="label">Hide from friends’ class list</span>
+          <span class="help">Never shown when friends browse your classes. Joining requires an invite code.</span>
+        </span>
+        <input type="checkbox" id="class-hidden-toggle" class="switch" role="switch">
+      </label>
       <div class="pick" id="class-pick">
         <div class="pick-head">
           <span class="field-label" id="pick-label">Add lectures to it</span><span class="optional-chip">Optional</span>
@@ -575,6 +588,64 @@
         <button class="btn primary" id="join-submit-btn" type="submit" disabled>Link class</button>
       </footer>
     </form>
+  </section>
+
+  <!-- Friends, incoming requests, and browsing friends' visible class names. -->
+  <div class="modal-scrim" id="friends-dialog-scrim" hidden></div>
+  <section class="class-dialog friends-dialog" id="friends-dialog" role="dialog" aria-modal="true" aria-labelledby="friends-dialog-title" hidden>
+    <header class="class-dialog-head">
+      <h2 class="class-dialog-title" id="friends-dialog-title">Friends &amp; Classes</h2>
+      <button class="icon-btn" id="friends-dialog-close" type="button" title="Close (Esc)" aria-label="Close">
+        <svg class="i" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </header>
+    <div id="friends-status-msg" class="help" role="status"></div>
+    <div id="friends-content">
+      <div class="friends-card">
+        <div class="friends-code-line">
+          <span class="field-label">Your friend code</span>
+          <code class="friend-code-pill" id="my-friend-code">—</code>
+        </div>
+        <div class="friends-card-actions">
+          <button class="btn" id="copy-friend-code-btn" type="button">Copy code</button>
+          <button class="btn" id="copy-friend-card-btn" type="button">Copy friend card</button>
+        </div>
+      </div>
+
+      <form class="friends-add-form" id="friend-add-form" novalidate>
+        <label class="field-label" for="friend-add-input">Add a friend</label>
+        <div class="input-row">
+          <input class="input" id="friend-add-input" type="text" placeholder="Friend code (FR-XXXX-XXXX) or tnt-friend:..." spellcheck="false" autocomplete="off">
+          <button class="btn primary" id="friend-add-btn" type="submit">Add friend</button>
+        </div>
+      </form>
+      <p class="field-problem" id="friends-problem" role="status"></p>
+
+      <div id="friends-incoming-wrap" hidden>
+        <h3 class="friends-subhead">Friend requests</h3>
+        <ul class="friends-list" id="friends-incoming-list"></ul>
+      </div>
+
+      <div id="join-incoming-wrap" hidden>
+        <h3 class="friends-subhead">Class join requests</h3>
+        <ul class="friends-list" id="join-incoming-list"></ul>
+      </div>
+
+      <div id="friends-approved-wrap">
+        <h3 class="friends-subhead">Friends</h3>
+        <p class="help" id="friends-empty-help">Add a friend to see what non-hidden classes they are in and request to join.</p>
+        <ul class="friends-list" id="friends-list"></ul>
+      </div>
+
+      <div id="friend-classes-wrap" hidden>
+        <div class="friends-subhead-row">
+          <h3 class="friends-subhead" id="friend-classes-heading">Classes</h3>
+          <button class="link-btn" id="friend-classes-close" type="button">Hide</button>
+        </div>
+        <p class="help">Only non-hidden classes are shown. Lecture notes remain private unless joined and approved.</p>
+        <ul class="friends-list" id="friend-classes-list"></ul>
+      </div>
+    </div>
   </section>
 
   <div class="drop-overlay" id="drop-overlay" aria-hidden="true">
@@ -756,11 +827,51 @@
 
           <div class="storage-sub" id="storage-remote-box" hidden>
             <label class="label" for="storage-url-input">Remote storage server URL</label>
-            <input class="input" id="storage-url-input" type="url" placeholder="http://home-desktop.local:47832" spellcheck="false" autocomplete="off">
-            <label class="label" for="storage-key-input">Access key</label>
+            <input class="input" id="storage-url-input" type="url" placeholder="http://192.168.1.116:47832" spellcheck="false" autocomplete="off">
+            <label class="label" for="storage-key-input">Access key (owner key or member token)</label>
             <div class="input-row">
               <input class="input" id="storage-key-input" type="password" placeholder="Owner or access key" autocomplete="off">
               <button class="btn" id="storage-test-remote-btn" type="button">Test</button>
+            </div>
+            <div class="input-row">
+              <button class="btn" id="remote-claim-toggle" type="button">Claim new Ubuntu server…</button>
+              <button class="btn" id="remote-register-friend-btn" type="button">Connect as friend</button>
+            </div>
+            <div class="storage-host-panel" id="remote-claim-box" hidden>
+              <label class="label" for="remote-claim-code-input">One-time Claim Code (from your Ubuntu server terminal)</label>
+              <input class="input" id="remote-claim-code-input" type="text" placeholder="TNT-CLAIM-XXXX-XXXX-XXXX" spellcheck="false" autocomplete="off">
+              <label class="label" for="remote-claim-name-input">Server name (optional)</label>
+              <div class="input-row">
+                <input class="input" id="remote-claim-name-input" type="text" placeholder="Ubuntu Home Server" autocomplete="off">
+                <button class="btn primary" id="remote-claim-submit-btn" type="button">Claim server</button>
+              </div>
+              <p class="help" id="remote-claim-note" role="status"></p>
+            </div>
+            <div class="storage-host-panel" id="remote-owner-rules" hidden>
+              <span class="label">Server owner rules</span>
+              <label class="label" for="remote-cfg-name">Server name</label>
+              <input class="input" id="remote-cfg-name" type="text" maxlength="80" autocomplete="off">
+              <label class="label">Who can store &amp; access shared classes</label>
+              <div class="segmented compact" id="remote-cfg-policy" role="radiogroup" aria-label="Remote server share policy">
+                <span class="seg-thumb" aria-hidden="true"></span>
+                <label><input type="radio" name="remote-cfg-policy" value="owner-only"><span>Only me</span></label>
+                <label><input type="radio" name="remote-cfg-policy" value="shared-classes"><span>Shared classes</span></label>
+                <label><input type="radio" name="remote-cfg-policy" value="anyone-with-key"><span>Anyone invited</span></label>
+              </div>
+              <label class="row"><span><span class="label">Allow friends to register</span></span><input type="checkbox" id="remote-cfg-reg" class="switch" role="switch"></label>
+              <label class="row"><span><span class="label">Allow friends in shared classes</span></span><input type="checkbox" id="remote-cfg-shared" class="switch" role="switch"></label>
+              <label class="row"><span><span class="label">Allow friends’ personal backups</span></span><input type="checkbox" id="remote-cfg-personal" class="switch" role="switch"></label>
+              <label class="row"><span><span class="label">Require approval for friend class joins</span></span><input type="checkbox" id="remote-cfg-join-approval" class="switch" role="switch"></label>
+              <div class="host-meta-grid">
+                <div>
+                  <label class="label" for="remote-cfg-quota-mb">Friend quota (MB)</label>
+                  <input class="input" id="remote-cfg-quota-mb" type="number" min="0" value="0" title="0 = unlimited">
+                </div>
+                <div style="justify-content: flex-end;">
+                  <button class="btn primary" id="remote-cfg-save-btn" type="button">Save rules</button>
+                </div>
+              </div>
+              <p class="help" id="remote-cfg-note" role="status"></p>
             </div>
           </div>
           <p class="help storage-test-note" id="storage-test-note" role="status"></p>

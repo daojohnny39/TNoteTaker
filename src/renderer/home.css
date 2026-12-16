@@ -838,5 +838,48 @@ html.to-home::view-transition-new(root) { animation-name: screen-in-back; }
   resize: none;
 }
 
+.class-hidden-row { margin-bottom: 18px; }
+.friends-dialog { width: min(520px, calc(100vw - 32px)); max-height: 86vh; overflow-y: auto; }
+.friends-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 14px;
+  margin-bottom: 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--sunken);
+}
+.friends-code-line { display: flex; align-items: center; gap: 10px; }
+.friend-code-pill {
+  padding: 3px 9px;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  font: 13px var(--mono);
+  font-weight: 600;
+}
+.friends-card-actions { display: flex; gap: 6px; }
+.friends-add-form { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+.friends-subhead { margin: 16px 0 8px; font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.friends-subhead-row { display: flex; align-items: center; justify-content: space-between; margin-top: 12px; }
+.friends-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.friends-list:empty { display: none; }
+.friend-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  background: var(--surface);
+}
+.friend-row + .friend-row { border-top: 1px solid var(--line); }
+.friend-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.friend-name { font-weight: 600; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.friend-sub { color: var(--muted); font-size: 12px; font-family: var(--mono); }
+.friend-actions { display: flex; gap: 6px; flex: none; }
+
 @keyframes menu-in { from { opacity: 0; transform: translateY(-4px) scale(0.98); } }
 @keyframes dialog-in { from { opacity: 0; transform: translateY(8px) scale(0.98); } }

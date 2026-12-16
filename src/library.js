@@ -126,6 +126,7 @@ function cleanClass(info) {
     name,
     color: colorOf(info.color),
     createdAt: isoDate(info.createdAt) || new Date().toISOString(),
+    hidden: Boolean(info.hidden),
   };
 }
 
@@ -261,6 +262,7 @@ function createLibrary({
           shareToken: String(info.shareToken || ''),
           shareOwnerId: String(info.shareOwnerId || ''),
           shareOwnerName: text(info.shareOwnerName || '', 80),
+          hidden: Boolean(info.hidden),
         };
       }
       const shared = {};
@@ -359,6 +361,7 @@ function createLibrary({
       shareUrl: c.shareUrl || '',
       shareOwnerId: c.shareOwnerId || '',
       shareOwnerName: c.shareOwnerName || '',
+      hidden: Boolean(c.hidden),
     }));
     // classesSynced: false while the account's database hasn't got classes, so
     // they (and moves) stay on this computer for now.
@@ -549,15 +552,18 @@ function createLibrary({
     return { ok: true, id: clean.id };
   }
 
-  // Renames a class or changes its color ({ name, color }; either may be left out).
+  // Renames a class, changes its color, or toggles hidden visibility ({ name, color, hidden }).
   function changeClass(id, changes) {
     const info = index?.classes[String(id).toLowerCase()];
     if (!info || !changes || typeof changes !== 'object') return { ok: false };
     const name = changes.name === undefined ? info.name : text(changes.name, MAX_CLASS_NAME);
     const color = changes.color === undefined ? info.color : colorOf(changes.color);
+    const hidden = changes.hidden === undefined ? Boolean(info.hidden) : Boolean(changes.hidden);
     if (!name) return { ok: false };
-    if (name === info.name && color === info.color) return { ok: true };
-    Object.assign(info, { name, color, dirty: true });
+    if (name === info.name && color === info.color && hidden === Boolean(info.hidden)) return { ok: true };
+    const visChanged = hidden !== Boolean(info.hidden);
+    Object.assign(info, { name, color, hidden, dirty: true });
+    if (visChanged || name !== info.name || color !== info.color) info.classMetaDirty = true;
     info.rev++;
     writeIndex();
     emit();
@@ -1066,18 +1072,21 @@ function createLibrary({
     const store = storageForClass(cls);
     if (!store) return { added: 0 };
     const me = authorInfo();
-    // Ensure class manifest exists on the shared drive (ignore 403 if owner locked).
+    // Ensure class manifest exists & push visibility/name/color updates when owner edited them.
     try {
       const existingInfo = await store.getClassInfo(cls.shareId);
-      if (!existingInfo) {
+      const isOwner = !cls.shareOwnerId || cls.shareOwnerId === me.id;
+      if (!existingInfo || (isOwner && (cls.classMetaDirty || existingInfo.hidden !== Boolean(cls.hidden)))) {
         await store.putClassInfo(cls.shareId, {
           shareId: cls.shareId,
           name: cls.name,
           color: cls.color,
+          hidden: Boolean(cls.hidden),
           ownerId: cls.shareOwnerId || me.id,
           ownerName: cls.shareOwnerName || me.name,
           updatedAt: new Date().toISOString(),
         });
+        cls.classMetaDirty = false;
       } else if (existingInfo.name && cls.shareOwnerId && cls.shareOwnerId !== me.id) {
         cls.name = text(existingInfo.name, MAX_CLASS_NAME) || cls.name;
       }
@@ -1173,8 +1182,33 @@ function createLibrary({
       }
     }
     let changed = false;
+    const me = authorInfo();
     for (const cls of Object.values(index.classes)) {
       if (user !== forUser || !index) return;
+      // On a remote server, publish non-shared class headers too (with `hidden` respected) so
+      // approved friends can see what classes you take and request to join (contents stay gated!).
+      if (!cls.shareId && personal?.kind === 'remote') {
+        const keyId = cls.id;
+        if (!cls.publishedDir || cls.classMetaDirty) {
+          try {
+            await personal.putClassInfo(keyId, {
+              shareId: keyId,
+              name: cls.name,
+              color: cls.color,
+              hidden: Boolean(cls.hidden),
+              ownerId: me.id,
+              ownerName: me.name,
+              updatedAt: new Date().toISOString(),
+            });
+            cls.publishedDir = true;
+            cls.classMetaDirty = false;
+            writeIndex();
+          } catch {
+            // Best-effort directory header publish.
+          }
+        }
+        continue;
+      }
       if (!cls.shareId) continue;
       try {
         await syncOneSharedClass(cls, forUser);
@@ -1186,14 +1220,16 @@ function createLibrary({
     if (changed && user === forUser && index) emit();
   }
 
-  async function shareClass(id) {
+  async function shareClass(id, options = {}) {
     const key = String(id || '').toLowerCase();
     const cls = index?.classes[key];
     if (!cls || !user) return { ok: false, message: 'Sign in and choose a class first.' };
     const me = authorInfo();
     const hostInfo = typeof getHostInfo === 'function' ? getHostInfo() : null;
     const storage = typeof getStorage === 'function' ? getStorage() : null;
-    if (!cls.shareId) cls.shareId = crypto.randomUUID();
+    if (options.hidden !== undefined) cls.hidden = Boolean(options.hidden);
+    if (!cls.shareId) cls.shareId = cls.publishedDir ? cls.id : crypto.randomUUID();
+    cls.classMetaDirty = true;
     if (!cls.shareOwnerId) {
       cls.shareOwnerId = me.id;
       cls.shareOwnerName = me.name;
@@ -1469,6 +1505,22 @@ function createLibrary({
     later(0, { list: true });
   }
 
+  async function ensureClassSharedByShareId(shareId) {
+    if (!index || !user) return false;
+    const cls = Object.values(index.classes).find((c) => c.shareId === shareId || c.id === shareId);
+    if (!cls) return false;
+    if (!cls.shareId) {
+      cls.shareId = shareId;
+      cls.shareOwnerId = user;
+      cls.shareOwnerName = authorInfo().name;
+      writeIndex();
+      emit();
+    }
+    await syncOneSharedClass(cls, user).catch(() => {});
+    emit();
+    return true;
+  }
+
   return {
     start,
     stop,
@@ -1488,6 +1540,7 @@ function createLibrary({
     getClassInvite,
     joinSharedClass,
     unlinkSharedClass,
+    ensureClassSharedByShareId,
     setPreferredPrimary,
   };
 }

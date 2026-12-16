@@ -2362,6 +2362,7 @@ function openSettings(section) {
     refreshAccounts();
     renderLoginSettings();
     renderEngine();
+    loadRemoteOwnerRules();
   }
   if (section) $(section).scrollIntoView({ block: 'start', behavior: scrollBehavior() });
 }
@@ -2642,7 +2643,7 @@ window.addEventListener('keydown', (event) => {
     closeSettings();
   } else if (event.key === ',' && (event.metaKey || event.ctrlKey)) {
     event.preventDefault();
-    if (classDialogOpen() || shareDialogOpen()) return;
+    if (classDialogOpen() || shareDialogOpen() || friendsDialogOpen()) return;
     settingsOpen() ? closeSettings() : openSettings();
   }
 });
@@ -2822,6 +2823,115 @@ async function testStorageConnection() {
 $('storage-test-folder-btn').addEventListener('click', testStorageConnection);
 $('storage-test-remote-btn').addEventListener('click', testStorageConnection);
 $('storage-host-toggle').addEventListener('change', (event) => setPrefs({ storageHostEnabled: event.target.checked }));
+$('storage-host-toggle').addEventListener('change', (event) => setPrefs({ storageHostEnabled: event.target.checked }));
+$('remote-claim-toggle').addEventListener('click', () => {
+  $('remote-claim-box').hidden = !$('remote-claim-box').hidden;
+  $('remote-claim-note').textContent = '';
+  if (!$('remote-claim-box').hidden) $('remote-claim-code-input').focus();
+});
+$('remote-claim-submit-btn').addEventListener('click', async () => {
+  const url = $('storage-url-input').value.trim();
+  const claimCode = $('remote-claim-code-input').value.trim();
+  const serverName = $('remote-claim-name-input').value.trim();
+  const note = $('remote-claim-note');
+  if (!url || !claimCode) {
+    note.textContent = 'Enter both the server URL and one-time Claim Code.';
+    note.dataset.kind = 'warn';
+    return;
+  }
+  note.textContent = 'Claiming server…';
+  note.dataset.kind = '';
+  const res = await window.tnt.claimRemoteServer({ url, claimCode, serverName }).catch((err) => ({ ok: false, message: err.message }));
+  if (!res?.ok) {
+    note.textContent = res?.message || 'Claim failed.';
+    note.dataset.kind = 'warn';
+    return;
+  }
+  prefs.storageMode = 'remote';
+  prefs.storageUrl = url.replace(/\/+$/, '');
+  prefs.storageKey = res.ownerKey || '';
+  renderStoragePrefs();
+  $('remote-claim-box').hidden = true;
+  $('remote-claim-code-input').value = '';
+  $('storage-test-note').textContent = `Claimed server as owner (${res.user?.friendCode || 'ready'}).`;
+  $('storage-test-note').dataset.kind = 'ok';
+  loadRemoteOwnerRules();
+});
+$('remote-register-friend-btn').addEventListener('click', async () => {
+  const url = $('storage-url-input').value.trim();
+  const note = $('storage-test-note');
+  if (!url) {
+    note.textContent = 'Enter the remote storage server URL first.';
+    note.dataset.kind = 'warn';
+    return;
+  }
+  note.textContent = 'Connecting as friend…';
+  note.dataset.kind = '';
+  const res = await window.tnt.registerFriendAccount(url).catch((err) => ({ ok: false, message: err.message }));
+  if (!res?.ok) {
+    note.textContent = res?.message || 'Could not register on server.';
+    note.dataset.kind = 'warn';
+    return;
+  }
+  prefs.storageMode = 'remote';
+  prefs.storageUrl = url.replace(/\/+$/, '');
+  prefs.storageKey = res.token || '';
+  renderStoragePrefs();
+  note.textContent = `Connected to server · Friend code: ${res.user?.friendCode || ''}`;
+  note.dataset.kind = 'ok';
+  loadRemoteOwnerRules();
+});
+
+async function loadRemoteOwnerRules() {
+  const box = $('remote-owner-rules');
+  if (!box) return;
+  const activeUrl = (prefs.storageMode === 'remote' && prefs.storageUrl) || (prefs.storageHostEnabled && storageHostStatus.url);
+  if (!activeUrl) {
+    box.hidden = true;
+    return;
+  }
+  const res = await window.tnt.getRemoteServerConfig().catch(() => null);
+  if (!res?.ok || res.role !== 'owner' || !res.config) {
+    box.hidden = true;
+    return;
+  }
+  const cfg = res.config;
+  box.hidden = false;
+  $('remote-cfg-name').value = cfg.serverName || '';
+  for (const input of document.querySelectorAll('input[name="remote-cfg-policy"]')) {
+    input.checked = input.value === cfg.sharePolicy;
+  }
+  $('remote-cfg-reg').checked = cfg.allowFriendRegistration !== false;
+  $('remote-cfg-shared').checked = cfg.allowFriendSharedClasses !== false;
+  $('remote-cfg-personal').checked = Boolean(cfg.allowFriendPersonalBackups);
+  $('remote-cfg-join-approval').checked = cfg.requireJoinApproval !== false;
+  $('remote-cfg-quota-mb').value = String(cfg.maxStoragePerFriendBytes ? Math.round(cfg.maxStoragePerFriendBytes / (1024 * 1024)) : 0);
+  $('remote-cfg-note').textContent = `${res.stats?.users || 1} member(s) · ${res.stats?.friendships || 0} friendship(s) · ${res.stats?.classes || 0} class(es)`;
+}
+
+$('remote-cfg-save-btn').addEventListener('click', async () => {
+  const note = $('remote-cfg-note');
+  note.textContent = 'Saving server rules…';
+  note.dataset.kind = '';
+  const policy = document.querySelector('input[name="remote-cfg-policy"]:checked')?.value || 'shared-classes';
+  const mb = Math.max(0, Number($('remote-cfg-quota-mb').value) || 0);
+  const res = await window.tnt.updateRemoteServerConfig({
+    serverName: $('remote-cfg-name').value.trim(),
+    sharePolicy: policy,
+    allowFriendRegistration: $('remote-cfg-reg').checked,
+    allowFriendSharedClasses: $('remote-cfg-shared').checked,
+    allowFriendPersonalBackups: $('remote-cfg-personal').checked,
+    requireJoinApproval: $('remote-cfg-join-approval').checked,
+    maxStoragePerFriendBytes: Math.round(mb * 1024 * 1024),
+  }).catch((err) => ({ ok: false, message: err.message }));
+  if (res?.ok) {
+    note.textContent = 'Saved remote server rules.';
+    note.dataset.kind = 'ok';
+  } else {
+    note.textContent = res?.message || 'Could not save server rules.';
+    note.dataset.kind = 'warn';
+  }
+});
 $('storage-host-dir-input').addEventListener('change', (event) => setPrefs({ storageHostDir: event.target.value.trim() }));
 $('storage-host-browse-btn').addEventListener('click', async () => {
   const res = await window.tnt.pickStorageFolder();
@@ -5073,8 +5183,9 @@ function fillTile(tile, info, stat) {
   const name = info ? info.name : 'Not in a class';
   const meta = info ? LibraryCore.tileMeta(stat) : stat.count ? plural(stat.count, 'lecture') : 'No lectures';
   const [nameEl, metaEl] = tile.querySelector('.tile-text').children;
-  if (info?.shareId) {
-    nameEl.replaceChildren(el('span', 'tile-name-text', name), el('span', 'tile-shared', 'Shared'));
+  if (info?.shareId || info?.hidden) {
+    const badge = info.hidden ? 'Hidden' : 'Shared';
+    nameEl.replaceChildren(el('span', 'tile-name-text', name), el('span', 'tile-shared', badge));
   } else if (nameEl.textContent !== name || nameEl.querySelector('.tile-shared')) {
     nameEl.textContent = name;
   }
@@ -5105,7 +5216,12 @@ function renderClassHead(here) {
   const stat = { count: here.length, duration: here.reduce((sum, l) => sum + (Number(l.duration) || 0), 0) };
   $('class-count').textContent = info || stat.count ? LibraryCore.classMeta(stat) : 'No lectures';
   const sharedPill = $('class-shared-pill');
-  if (info?.shareId) {
+  if (info?.hidden) {
+    sharedPill.hidden = false;
+    $('class-shared-text').textContent = info.shareId
+      ? 'Hidden class · Invite code only'
+      : 'Hidden from friends’ class list';
+  } else if (info?.shareId) {
     sharedPill.hidden = false;
     $('class-shared-text').textContent = info.shareOwnerName && info.shareOwnerId !== (login.user?.id || '')
       ? `Linked class · Shared by ${info.shareOwnerName}`
@@ -5303,6 +5419,7 @@ $('class-btn').addEventListener('click', () => {
   else openMoveMenu(lecture.id, $('class-btn'), { onScreen: true });
 });
 $('new-class-btn').addEventListener('click', (event) => openClassDialog(event.currentTarget));
+$('friends-btn').addEventListener('click', (event) => openFriendsDialog(event.currentTarget));
 $('join-class-btn').addEventListener('click', (event) => openJoinClassDialog(event.currentTarget));
 $('alt-btn').addEventListener('click', () => {
   if (!$('alt-menu').hidden && altAnchor === $('alt-btn')) closeMenus();
@@ -5372,8 +5489,8 @@ async function moveLectures(ids, classId, { undo = true, keyboard = false, retur
 const titleOf = (id) => library.lectures.find((l) => l.id === id)?.title || (id === lecture.id ? lectureTitle() : 'this lecture');
 
 // Makes a class. Resolves to its id, or null (the toast says why).
-async function createClass(name, color) {
-  const info = { id: crypto.randomUUID(), name, color, createdAt: new Date().toISOString() };
+async function createClass(name, color, hidden = false) {
+  const info = { id: crypto.randomUUID(), name, color, hidden: Boolean(hidden), createdAt: new Date().toISOString() };
   let result;
   try {
     result = await window.tnt.addClass(info);
@@ -5623,6 +5740,7 @@ function openClassMenu() {
     }),
   );
   $('class-share').querySelector('span').textContent = info.shareId ? 'Share invite code' : 'Share with classmates';
+  $('class-toggle-hidden').querySelector('span').textContent = info.hidden ? 'Show in friends’ class list' : 'Hide from friends';
   $('class-unlink').hidden = !info.shareId;
   const menu = $('class-menu');
   menu.hidden = false;
@@ -5641,6 +5759,19 @@ $('class-share').addEventListener('click', async () => {
     return;
   }
   openShareInviteDialog(res.invite, $('class-more'));
+});
+$('class-toggle-hidden').addEventListener('click', async () => {
+  const info = classById(homePlace);
+  closeMenus({ focus: false });
+  if (!info) return;
+  const nextHidden = !info.hidden;
+  await window.tnt.changeClass(info.id, { hidden: nextHidden }).catch(() => {});
+  toast(
+    nextHidden
+      ? `${info.name} is now hidden from friends’ class lists (invite code required).`
+      : `${info.name} can now appear in your friends’ class list.`,
+    { duration: 6000 },
+  );
 });
 $('class-unlink').addEventListener('click', async () => {
   const info = classById(homePlace);
@@ -5716,7 +5847,10 @@ for (const menu of [$('move-menu'), $('class-menu')]) {
 // dialog's blank part).
 window.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape' || event.defaultPrevented) return;
-  if (shareDialogOpen()) {
+  if (friendsDialogOpen()) {
+    event.preventDefault();
+    closeFriendsDialog();
+  } else if (shareDialogOpen()) {
     event.preventDefault();
     closeShareDialog();
   } else if (classDialogOpen()) {
@@ -5861,10 +5995,13 @@ function openShareInviteDialog(invite, opener) {
   $('share-mode-invite').hidden = false;
   $('share-mode-join').hidden = true;
   $('share-invite-code').value = invite || '';
-  const hasRemoteDrive = prefs.storageHostEnabled && prefs.storageSharePolicy !== 'owner-only';
-  $('share-drive-note').textContent = hasRemoteDrive
-    ? 'Includes your shared remote storage server so classmates can pull and contribute transcriptions directly.'
-    : 'Tip: To let classmates sync through this computer’s drive automatically, turn on Host a storage server in Settings → Shared classes & long-term storage.';
+  const info = classById(homePlace);
+  const hasRemoteDrive = (prefs.storageHostEnabled && prefs.storageSharePolicy !== 'owner-only') || (prefs.storageMode === 'remote' && prefs.storageUrl);
+  $('share-drive-note').textContent = info?.hidden
+    ? 'Hidden class: never appears in friends’ class lists. Only classmates with this invite code can join (without needing to be friends).'
+    : hasRemoteDrive
+      ? 'Includes your shared remote storage server so anyone with this code can join and contribute even without adding you as a friend.'
+      : 'Tip: To let classmates sync through a shared server without manual setup, configure a Remote Server in Settings → Storage.';
   $('share-dialog-scrim').hidden = false;
   $('share-dialog').hidden = false;
   $('app').inert = true;
@@ -5929,6 +6066,222 @@ $('share-mode-join').addEventListener('submit', async (event) => {
   toast(res.added ? `Joined ${res.name} (${res.added} shared ${res.added === 1 ? 'lecture' : 'lectures'} added)` : `Linked ${res.name}`, { duration: 6000 });
 });
 
+let friendsDialogReturn = null;
+let lastFriendCard = '';
+let selectedFriend = null;
+const friendsDialogOpen = () => !$('friends-dialog').hidden;
+
+async function openFriendsDialog(opener) {
+  if (!signedIn() || friendsDialogOpen()) return;
+  closeMenus({ focus: false });
+  friendsDialogReturn = opener || null;
+  selectedFriend = null;
+  $('friend-classes-wrap').hidden = true;
+  $('friends-problem').textContent = '';
+  $('friend-add-input').value = '';
+  $('friends-dialog-scrim').hidden = false;
+  $('friends-dialog').hidden = false;
+  $('app').inert = true;
+  holdToast('friends-dialog', true);
+  $('friend-add-input').focus();
+  await refreshFriendsDialog();
+}
+
+function closeFriendsDialog() {
+  if (!friendsDialogOpen()) return;
+  $('friends-dialog').hidden = true;
+  $('friends-dialog-scrim').hidden = true;
+  $('app').inert = !signedIn() || settingsOpen();
+  holdToast('friends-dialog', false);
+  const back = friendsDialogReturn;
+  friendsDialogReturn = null;
+  if (back?.isConnected && back.checkVisibility()) back.focus({ preventScroll: true });
+}
+
+async function refreshFriendsDialog() {
+  const statusMsg = $('friends-status-msg');
+  const content = $('friends-content');
+  statusMsg.textContent = 'Connecting to remote server…';
+  const res = await window.tnt.friendsStatus().catch((err) => ({ ok: false, message: err.message }));
+  if (!res?.ok || !res.connected) {
+    statusMsg.textContent = res?.message || 'Connect to a remote storage server in Settings first.';
+    content.hidden = true;
+    return;
+  }
+  statusMsg.textContent = '';
+  content.hidden = false;
+  lastFriendCard = res.friendCard || '';
+  $('my-friend-code').textContent = res.me?.friendCode || '—';
+  $('copy-friend-card-btn').disabled = !lastFriendCard;
+
+  const incoming = res.incoming || [];
+  $('friends-incoming-wrap').hidden = !incoming.length;
+  $('friends-incoming-list').replaceChildren(
+    ...incoming.map((req) => {
+      const li = el('li', 'friend-row');
+      const main = el('div', 'friend-main');
+      main.append(el('span', 'friend-name', req.displayName || 'Student'), el('span', 'friend-sub', req.friendCode || ''));
+      const actions = el('div', 'friend-actions');
+      const approve = el('button', 'btn primary', 'Approve');
+      approve.type = 'button';
+      approve.addEventListener('click', async () => {
+        await window.tnt.respondFriend(req.id, 'approve').catch(() => {});
+        await refreshFriendsDialog();
+      });
+      const decline = el('button', 'btn', 'Decline');
+      decline.type = 'button';
+      decline.addEventListener('click', async () => {
+        await window.tnt.respondFriend(req.id, 'decline').catch(() => {});
+        await refreshFriendsDialog();
+      });
+      actions.append(approve, decline);
+      li.append(main, actions);
+      return li;
+    }),
+  );
+
+  const joinIncoming = res.joinIncoming || [];
+  $('join-incoming-wrap').hidden = !joinIncoming.length;
+  $('join-incoming-list').replaceChildren(
+    ...joinIncoming.map((req) => {
+      const li = el('li', 'friend-row');
+      const main = el('div', 'friend-main');
+      main.append(el('span', 'friend-name', `${req.fromName} → ${req.className}`));
+      const actions = el('div', 'friend-actions');
+      const approve = el('button', 'btn primary', 'Approve');
+      approve.type = 'button';
+      approve.addEventListener('click', async () => {
+        await window.tnt.respondJoinFriendClass(req.id, 'approve').catch(() => {});
+        await refreshFriendsDialog();
+      });
+      const decline = el('button', 'btn', 'Decline');
+      decline.type = 'button';
+      decline.addEventListener('click', async () => {
+        await window.tnt.respondJoinFriendClass(req.id, 'decline').catch(() => {});
+        await refreshFriendsDialog();
+      });
+      actions.append(approve, decline);
+      li.append(main, actions);
+      return li;
+    }),
+  );
+
+  const friends = res.friends || [];
+  $('friends-empty-help').hidden = friends.length > 0;
+  $('friends-list').replaceChildren(
+    ...friends.map((f) => {
+      const li = el('li', 'friend-row');
+      const main = el('div', 'friend-main');
+      main.append(el('span', 'friend-name', f.displayName || 'Friend'), el('span', 'friend-sub', f.friendCode || ''));
+      const actions = el('div', 'friend-actions');
+      const viewBtn = el('button', 'btn', 'View classes');
+      viewBtn.type = 'button';
+      viewBtn.addEventListener('click', () => loadFriendClasses(f));
+      const removeBtn = el('button', 'btn ghost', 'Remove');
+      removeBtn.type = 'button';
+      removeBtn.addEventListener('click', async () => {
+        await window.tnt.removeFriend(f.userId).catch(() => {});
+        if (selectedFriend?.userId === f.userId) $('friend-classes-wrap').hidden = true;
+        await refreshFriendsDialog();
+      });
+      actions.append(viewBtn, removeBtn);
+      li.append(main, actions);
+      return li;
+    }),
+  );
+  if (selectedFriend && friends.some((f) => f.userId === selectedFriend.userId)) {
+    await loadFriendClasses(selectedFriend);
+  }
+}
+
+async function loadFriendClasses(friend) {
+  selectedFriend = friend;
+  const wrap = $('friend-classes-wrap');
+  wrap.hidden = false;
+  $('friend-classes-heading').textContent = `${friend.displayName}’s classes`;
+  const list = $('friend-classes-list');
+  list.replaceChildren();
+  const res = await window.tnt.friendClasses(friend.userId).catch((err) => ({ ok: false, classes: [], message: err.message }));
+  if (!res?.ok) {
+    $('friends-problem').textContent = res?.message || 'Couldn’t load friend classes.';
+    return;
+  }
+  const classes = res.classes || [];
+  if (!classes.length) {
+    const empty = el('li', 'friend-row');
+    empty.append(el('span', 'friend-sub', 'No visible classes yet.'));
+    list.replaceChildren(empty);
+    return;
+  }
+  list.replaceChildren(
+    ...classes.map((c) => {
+      const li = el('li', 'friend-row');
+      const main = el('div', 'friend-main');
+      const dot = el('span', 'class-dot');
+      dot.dataset.color = c.color || 'clay';
+      main.append(dot, el('span', 'friend-name', c.name));
+      const actions = el('div', 'friend-actions');
+      const btn = el('button', `btn ${c.alreadyMember || c.requestStatus === 'pending' ? '' : 'primary'}`);
+      btn.type = 'button';
+      if (c.alreadyMember) {
+        btn.textContent = 'Joined';
+        btn.disabled = true;
+      } else if (c.requestStatus === 'pending') {
+        btn.textContent = 'Requested';
+        btn.disabled = true;
+      } else {
+        btn.textContent = 'Request to join';
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          const r = await window.tnt.requestJoinFriendClass(c.shareId).catch((err) => ({ ok: false, message: err.message }));
+          if (!r?.ok) {
+            $('friends-problem').textContent = r?.message || 'Request failed.';
+            btn.disabled = false;
+            return;
+          }
+          btn.textContent = r.status === 'approved' ? 'Joined' : 'Requested';
+          toast(r.status === 'approved' ? `Joined ${c.name}` : `Requested to join ${c.name}`);
+        });
+      }
+      actions.append(btn);
+      li.append(main, actions);
+      return li;
+    }),
+  );
+}
+
+$('friends-dialog-close').addEventListener('click', closeFriendsDialog);
+$('friends-dialog-scrim').addEventListener('click', closeFriendsDialog);
+$('friend-classes-close').addEventListener('click', () => {
+  selectedFriend = null;
+  $('friend-classes-wrap').hidden = true;
+});
+$('copy-friend-code-btn').addEventListener('click', async () => {
+  const code = $('my-friend-code').textContent;
+  if (!code || code === '—') return;
+  await navigator.clipboard?.writeText(code).catch(() => {});
+  toast('Copied your friend code');
+});
+$('copy-friend-card-btn').addEventListener('click', async () => {
+  if (!lastFriendCard) return;
+  await navigator.clipboard?.writeText(lastFriendCard).catch(() => {});
+  toast('Copied shareable friend card');
+});
+$('friend-add-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const input = $('friend-add-input').value.trim();
+  if (!input) return;
+  $('friends-problem').textContent = '';
+  const res = await window.tnt.requestFriend(input).catch((err) => ({ ok: false, message: err.message }));
+  if (!res?.ok) {
+    $('friends-problem').textContent = res?.message || 'Could not add friend.';
+    return;
+  }
+  $('friend-add-input').value = '';
+  toast('Friend request sent');
+  await refreshFriendsDialog();
+});
+
 // --- New class ----------------------------------------------------------------------
 
 let classDialogReturn = null; // the button that opened the dialog
@@ -5944,6 +6297,7 @@ function openClassDialog(opener) {
   classDialogReturn = opener || null;
   $('class-name').value = '';
   $('class-name-problem').textContent = '';
+  $('class-hidden-toggle').checked = false;
   const picked = LibraryCore.nextColor(classList());
   $('class-colors').replaceChildren(
     ...LibraryCore.CLASS_COLORS.map((color) => {
@@ -6027,9 +6381,10 @@ $('class-form').addEventListener('submit', async (event) => {
   if ($('class-create').disabled) return;
   const name = $('class-name').value.replace(/\s+/g, ' ').trim().slice(0, LibraryCore.MAX_CLASS_NAME);
   const color = $('class-colors').querySelector('input:checked')?.value || LibraryCore.nextColor(classList());
+  const hidden = $('class-hidden-toggle').checked;
   const ticked = [...$('pick-list').querySelectorAll('input:checked')].map((b) => b.value);
   $('class-create').disabled = true;
-  const id = await createClass(name, color);
+  const id = await createClass(name, color, hidden);
   if (!id) {
     renderClassDialog();
     return;

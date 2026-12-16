@@ -81,6 +81,19 @@ contextBridge.exposeInMainWorld('tnt', {
   storageHostStatus: () => ipcRenderer.invoke('storage:host-status'),
   regenerateStorageKey: () => ipcRenderer.invoke('storage:regenerate-key'),
   onStorageHostStatus: (callback) => ipcRenderer.on('storage:host-status', (_event, status) => callback(status)),
+  // Remote Ubuntu server claiming, owner rules, friends, and class join requests.
+  remoteServerStatus: (url) => ipcRenderer.invoke('storage:server-status', url),
+  claimRemoteServer: (opts) => ipcRenderer.invoke('storage:claim-server', opts),
+  registerFriendAccount: (url) => ipcRenderer.invoke('storage:register-friend', url),
+  getRemoteServerConfig: () => ipcRenderer.invoke('storage:server-config'),
+  updateRemoteServerConfig: (patch) => ipcRenderer.invoke('storage:update-server-config', patch),
+  friendsStatus: () => ipcRenderer.invoke('friends:status'),
+  requestFriend: (input) => ipcRenderer.invoke('friends:request', input),
+  respondFriend: (id, action) => ipcRenderer.invoke('friends:respond', { id, action }),
+  removeFriend: (id) => ipcRenderer.invoke('friends:remove', id),
+  friendClasses: (friendId) => ipcRenderer.invoke('friends:classes', friendId),
+  requestJoinFriendClass: (shareId) => ipcRenderer.invoke('friends:request-join', shareId),
+  respondJoinFriendClass: (reqId, action) => ipcRenderer.invoke('friends:respond-join', { reqId, action }),
   // The window is closing: saved before it goes, so this one waits for the answer.
   closingLectures: (request) => ipcRenderer.sendSync('library:closing', request),
 });

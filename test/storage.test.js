@@ -123,3 +123,84 @@ test('remote storage server enforces owner-only vs shared-classes permissions', 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('unclaimed headless server supports claim, owner rules, friends, hidden classes, and invite codes', async () => {
+  const dir = tempDir();
+  const server = createStorageServer({ rootDir: dir });
+  try {
+    const addr = await server.listen(0, '127.0.0.1');
+    const url = `http://127.0.0.1:${addr.port}`;
+    const anon = createRemoteStore(url);
+
+    // 1. Starts unclaimed and rejects wrong claim codes; claims once cleanly.
+    const status0 = await anon.serverStatus();
+    assert.equal(status0.claimed, false);
+    const claimCode = server.state().claimCode;
+    assert.ok(claimCode.startsWith('TNT-CLAIM-'));
+    await assert.rejects(() => anon.claimServer({ claimCode: 'WRONG', ownerId: 'u-jack' }), (err) => err.status === 403);
+
+    const claimed = await anon.claimServer({ claimCode, ownerId: 'u-jack', ownerName: 'Jack', serverName: 'Ubuntu Box' });
+    assert.equal(claimed.ok, true);
+    assert.ok(claimed.ownerKey);
+    assert.equal(claimed.config.serverName, 'Ubuntu Box');
+    await assert.rejects(() => anon.claimServer({ claimCode, ownerId: 'u-jack' }), (err) => err.status === 409);
+
+    const owner = createRemoteStore(url, { token: claimed.ownerKey });
+
+    // 2. Owner publishes one visible class and one hidden class with lecture contents.
+    const body = Buffer.from('secret-class-notes');
+    await owner.putClassInfo('vis-class', { shareId: 'vis-class', name: 'Biology 101', color: 'moss', hidden: false, ownerId: 'u-jack', ownerName: 'Jack' });
+    await owner.putSharedLecture('vis-class', 'lec-1', { id: 'lec-1', title: 'Mitosis', authorId: 'u-jack', authorName: 'Jack' }, body);
+
+    await owner.putClassInfo('hid-class', { shareId: 'hid-class', name: 'Secret Research', color: 'clay', hidden: true, ownerId: 'u-jack', ownerName: 'Jack' });
+    await owner.putSharedLecture('hid-class', 'lec-2', { id: 'lec-2', title: 'Hidden Topic', authorId: 'u-jack', authorName: 'Jack' }, body);
+
+    // 3. Friend registers -> non-owners cannot change server rules.
+    const samReg = await anon.registerUser({ userId: 'u-sam', displayName: 'Sam' });
+    const sam = createRemoteStore(url, { token: samReg.token });
+    await assert.rejects(() => sam.updateServerConfig({ sharePolicy: 'owner-only' }), (err) => err.status === 403);
+
+    // 4. Before friend approval, Sam cannot see Jack's class list or lecture contents.
+    await assert.rejects(() => sam.getFriendClasses('u-jack'), (err) => err.status === 403);
+    await assert.rejects(() => sam.listSharedLectures('vis-class'), (err) => err.status === 403);
+
+    // 5. Sam sends friend request -> still blocked until Jack approves.
+    const fr = await sam.requestFriend({ friendCode: claimed.user.friendCode });
+    assert.equal(fr.friendship.status, 'pending');
+    await assert.rejects(() => sam.getFriendClasses('u-jack'), (err) => err.status === 403);
+
+    // 6. Jack approves friend -> Sam sees ONLY visible class names (NOT contents, and NEVER hidden classes).
+    await owner.respondFriend(fr.friendship.id, 'approve');
+    const jackClasses = await sam.getFriendClasses('u-jack');
+    assert.deepEqual(jackClasses.classes.map((c) => [c.shareId, c.name]), [['vis-class', 'Biology 101']]);
+    await assert.rejects(() => sam.listSharedLectures('vis-class'), (err) => err.status === 403);
+
+    // 7. Hidden classes cannot be requested via friend directory — require invite code.
+    await assert.rejects(() => sam.requestJoinClass('hid-class'), (err) => err.status === 403);
+
+    // 8. Sam requests to join Biology 101 -> pending until Jack approves -> then Sam accesses lectures.
+    const jr = await sam.requestJoinClass('vis-class');
+    assert.equal(jr.status, 'pending');
+    await assert.rejects(() => sam.listSharedLectures('vis-class'), (err) => err.status === 403);
+
+    const ownerJoins = await owner.listJoinRequests();
+    assert.equal(ownerJoins.incoming.length, 1);
+    const approvedJoin = await owner.respondJoinRequest(ownerJoins.incoming[0].id, 'approve');
+    assert.ok(approvedJoin.request.invite.startsWith('tnt-class:'));
+    assert.equal((await sam.listSharedLectures('vis-class')).length, 1);
+
+    // 9. A stranger who is NOT friends can join a hidden class using only its invite token.
+    const hiddenToken = createClassToken(server.state().secret, { shareId: 'hid-class', ownerId: 'u-jack' });
+    const stranger = createRemoteStore(url, { token: hiddenToken });
+    assert.equal((await stranger.listSharedLectures('hid-class')).length, 1);
+
+    // 10. Owner enables friend personal backups with a tight quota and verifies enforcement.
+    await assert.rejects(() => sam.putPersonalLecture('u-sam', 'p1', { id: 'p1' }, Buffer.from('tiny')), (err) => err.status === 403);
+    await owner.updateServerConfig({ allowFriendPersonalBackups: true, maxStoragePerFriendBytes: 10 });
+    await sam.putPersonalLecture('u-sam', 'p1', { id: 'p1' }, Buffer.from('small'));
+    await assert.rejects(() => sam.putPersonalLecture('u-sam', 'p2', { id: 'p2' }, Buffer.from('way-too-large-for-quota')), (err) => err.status === 413);
+  } finally {
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
