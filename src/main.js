@@ -11,6 +11,7 @@
 const {
   app,
   BrowserWindow,
+  clipboard,
   dialog,
   ipcMain,
   nativeTheme,
@@ -886,6 +887,10 @@ app.whenReady().then(() => {
   ipcMain.handle('whisper:transcribe', (_event, request) => transcribe(request));
   ipcMain.handle('voice:print', (_event, pcm) => voicePrint(pcm));
   ipcMain.handle('app:startup-file', () => readStartupFile());
+  ipcMain.handle('app:copy-text', (_event, text) => {
+    clipboard.writeText(String(text ?? ''));
+    return true;
+  });
   ipcMain.handle('update:status', () => updater.status());
   ipcMain.handle('update:check', () => checkForUpdates());
   ipcMain.handle('update:install', () => installUpdate());

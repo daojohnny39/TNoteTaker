@@ -1831,9 +1831,22 @@ async function openTranscript(name, text, { classId = null } = {}) {
 // Transcript actions: copy, save, clear (with undo).
 
 let copyTimer = null;
+async function writeClipboard(text) {
+  const str = String(text ?? '');
+  try {
+    if (window.tnt?.copyText) {
+      await window.tnt.copyText(str);
+      return;
+    }
+  } catch {
+    // Fall through to web clipboard API.
+  }
+  await navigator.clipboard.writeText(str);
+}
+
 copyBtn.addEventListener('click', async () => {
   try {
-    await navigator.clipboard.writeText(transcript.plainText());
+    await writeClipboard(transcript.plainText());
   } catch (err) {
     showNotice(`Couldn't copy the transcript: ${err.message}`);
     return;
@@ -3938,7 +3951,7 @@ let copyNotesTimer = null;
 $('copy-notes-btn').addEventListener('click', async () => {
   const button = $('copy-notes-btn');
   try {
-    await navigator.clipboard.writeText(board.plainText());
+    await writeClipboard(board.plainText());
   } catch (err) {
     showNotice(`Couldn't copy the notes: ${err.message}`);
     return;
@@ -6097,8 +6110,12 @@ $('join-cancel-btn').addEventListener('click', closeShareDialog);
 $('share-copy-btn').addEventListener('click', async () => {
   const code = $('share-invite-code').value;
   if (!code) return;
-  await navigator.clipboard?.writeText(code).catch(() => {});
-  toast('Copied class invite to clipboard');
+  try {
+    await writeClipboard(code);
+    toast('Copied class invite to clipboard');
+  } catch (err) {
+    toast(`Couldn’t copy class invite: ${err.message}`, { duration: 6000 });
+  }
 });
 $('join-invite-input').addEventListener('input', () => {
   $('join-problem').textContent = '';
@@ -6315,14 +6332,22 @@ $('friend-classes-close').addEventListener('click', () => {
 });
 $('copy-friend-code-btn').addEventListener('click', async () => {
   const code = $('my-friend-code').textContent;
-  if (!code || code === '—') return;
-  await navigator.clipboard?.writeText(code).catch(() => {});
-  toast('Copied your friend code');
+  if (!code || code === '—' || code === 'Local user') return;
+  try {
+    await writeClipboard(code);
+    toast('Copied your friend code');
+  } catch (err) {
+    toast(`Couldn’t copy friend code: ${err.message}`, { duration: 6000 });
+  }
 });
 $('copy-friend-card-btn').addEventListener('click', async () => {
   if (!lastFriendCard) return;
-  await navigator.clipboard?.writeText(lastFriendCard).catch(() => {});
-  toast('Copied shareable friend card');
+  try {
+    await writeClipboard(lastFriendCard);
+    toast('Copied shareable friend card');
+  } catch (err) {
+    toast(`Couldn’t copy friend card: ${err.message}`, { duration: 6000 });
+  }
 });
 $('friend-add-form').addEventListener('submit', async (event) => {
   event.preventDefault();
