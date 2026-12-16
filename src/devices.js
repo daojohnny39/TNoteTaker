@@ -68,6 +68,8 @@ function describe(meta) {
     link: meta.link,
     sharing: meta.sharing === true,
     serving: Array.isArray(meta.serving) ? meta.serving.map((name) => text(name, 80)).slice(0, 8) : [],
+    claimedServerUrl: text(meta.claimedServerUrl, 300),
+    claimedServerName: text(meta.claimedServerName, 80),
     engine: { state: text(meta.engine?.state, 20), backend: text(meta.engine?.backend, 80) },
     specs: {
       cpu: text(specs.cpu, 120),

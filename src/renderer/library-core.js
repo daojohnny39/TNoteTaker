@@ -183,6 +183,105 @@
     return (key && classes.find((c) => c.name.toLowerCase() === key)) || null;
   }
 
+  // Who recorded or shared a lecture, relative to the current signed-in user.
+  function authorLabel(lecture, selfId = '') {
+    const authorId = lecture?.authorId || '';
+    if (!authorId || (selfId && authorId === selfId)) return 'You';
+    return String(lecture?.authorName || '').trim() || 'Classmate';
+  }
+
+  // Heuristic quality score so the richest, most complete transcription leads when
+  // multiple classmates recorded the same class session.
+  function transcriptionScore(lecture) {
+    if (!lecture) return 0;
+    const duration = Math.max(0, Number(lecture.duration) || 0);
+    const words = Math.max(0, Number(lecture.wordCount) || 0);
+    const notes = Math.max(0, Number(lecture.noteCount) || 0);
+    const size = Math.max(0, Number(lecture.size) || 0);
+    return (
+      Math.min(duration, 4 * 3600) * 1.0 +
+      Math.min(words, 25_000) * 0.4 +
+      Math.min(notes, 200) * 20 +
+      Math.min(size, 500_000) * 0.002 +
+      (lecture.preview ? 30 : 0)
+    );
+  }
+
+  // Collapse recordings from the same class session across different classmates into
+  // `{ primary, best, others }`. The card shown is the one in `pinnedIds` (the lecture
+  // recording now), else the one picked in `preferredIds`, else your own (`selfId`),
+  // else the best transcription: a classmate's never hides yours unless you say so.
+  function groupSharedSessions(lectures, options = {}) {
+    const {
+      preferredIds = null,
+      pinnedIds = null,
+      selfId = '',
+      windowMs = 45 * 60 * 1000,
+      sharedClassIds = null,
+    } = options;
+    const pinned = pinnedIds instanceof Set ? pinnedIds : new Set(pinnedIds || []);
+    const preferred = preferredIds instanceof Set ? preferredIds : new Set(preferredIds || []);
+    const byClass = new Map();
+    const standalone = [];
+
+    for (const lecture of lectures) {
+      if (!lecture?.classId || (sharedClassIds && !sharedClassIds.has(lecture.classId))) {
+        standalone.push(lecture);
+        continue;
+      }
+      if (!byClass.has(lecture.classId)) byClass.set(lecture.classId, []);
+      byClass.get(lecture.classId).push(lecture);
+    }
+
+    const clusters = [];
+    for (const list of byClass.values()) {
+      const sorted = [...list].sort((a, b) => timeOf(a) - timeOf(b));
+      const open = [];
+      for (const lecture of sorted) {
+        const t = timeOf(lecture);
+        const author = lecture.authorId || 'self';
+        const explicit = String(lecture.sessionKey || '').trim();
+        let target = null;
+        for (const group of open) {
+          if (explicit && group.sessionKey && group.sessionKey === explicit) {
+            target = group;
+            break;
+          }
+          if (t && group.lastTime && Math.abs(t - group.lastTime) <= windowMs && !group.authors.has(author)) {
+            target = group;
+            break;
+          }
+        }
+        if (!target) {
+          target = { items: [], authors: new Set(), sessionKey: explicit, lastTime: t };
+          open.push(target);
+        }
+        target.items.push(lecture);
+        target.authors.add(author);
+        if (t) target.lastTime = Math.max(target.lastTime, t);
+      }
+      clusters.push(...open.map((g) => g.items));
+    }
+
+    for (const lecture of standalone) clusters.push([lecture]);
+
+    return clusters
+      .map((items) => {
+        const ranked = [...items].sort(
+          (a, b) => transcriptionScore(b) - transcriptionScore(a) || timeOf(b) - timeOf(a),
+        );
+        const best = ranked[0];
+        const own = (item) => Boolean(selfId) && item.authorId === selfId;
+        const chosen = ranked.find((item) => pinned.has(item.id))
+          || ranked.find((item) => preferred.has(item.id))
+          || ranked.find(own)
+          || best;
+        const others = ranked.filter((item) => item.id !== chosen.id);
+        return { primary: chosen, best, others, count: ranked.length };
+      })
+      .sort((a, b) => timeOf(b.primary) - timeOf(a.primary));
+  }
+
   const api = {
     formatBytes,
     formatDuration,
@@ -200,6 +299,9 @@
     tileMeta,
     classMeta,
     sameName,
+    authorLabel,
+    transcriptionScore,
+    groupSharedSessions,
     plural,
     DEFAULT_BYTES_PER_HOUR,
   };

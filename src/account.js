@@ -229,16 +229,23 @@ function checkPassword(password) {
 function describeUser(user) {
   if (!user?.id) return null;
   const provider = user.app_metadata?.provider === 'google' ? 'google' : 'email';
-  return { id: user.id, email: user.email || '', provider };
+  const meta = user.user_metadata && typeof user.user_metadata === 'object' ? user.user_metadata : {};
+  const claimedServerUrl = typeof meta.claimedServerUrl === 'string' ? meta.claimedServerUrl.trim().replace(/\/+$/, '') : '';
+  const claimedServerName = typeof meta.claimedServerName === 'string' ? meta.claimedServerName.trim().slice(0, 80) : '';
+  // The name from Google (or one set on the account), for classmates to see.
+  const rawName = typeof meta.full_name === 'string' ? meta.full_name : typeof meta.name === 'string' ? meta.name : '';
+  const name = rawName.trim().slice(0, 60);
+  return { id: user.id, email: user.email || '', provider, name, claimedServerUrl, claimedServerName };
 }
 
 // `onChange(status)` hears about every change. `openExternal(url)` opens the
 // browser; `focusApp()` brings the window back once the browser is done.
-function createAccount({ dataDir, configFile, safeStorage, openExternal, focusApp, onChange }) {
+// `makeClient` is supabase-js's createClient; tests pass a stand-in.
+function createAccount({ dataDir, configFile, safeStorage, openExternal, focusApp, onChange, makeClient = createClient }) {
   const config = loadConfig(configFile);
   const store = createStore(path.join(dataDir, 'session.bin'), safeStorage);
   const client = config
-    ? createClient(config.url, config.key, {
+    ? makeClient(config.url, config.key, {
         auth: {
           flowType: 'pkce',
           storage: store,
@@ -276,9 +283,46 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
 
   const emit = () => onChange(status());
 
+  // The owner key of the storage server this account claimed (user_metadata, so
+  // only this account can read it). Kept out of status(): the window doesn't need it.
+  let claimedKey = '';
+  // This account's secret for its lectures in classes joined by invite (see
+  // storage.js createRemoteStore), the same on all its computers. Two computers
+  // making one at the same moment can't be ruled out (user_metadata has no
+  // compare-and-set), so a key that gets replaced is kept as an old one: lectures
+  // sent with it stay this account's.
+  let writerKey = '';
+  let oldWriterKeys = [];
+  const writerKeyOk = (k) => typeof k === 'string' && k.length >= 32 && k.length <= 256;
+  // Every writer key this computer has used, per account, kept apart from the
+  // session so signing out doesn't lose them: a lecture sent with one stays
+  // openable even if another computer's key replaced it unseen.
+  const keyStore = createStore(path.join(dataDir, 'writer-keys.bin'), safeStorage);
+  let usedKeys = {}; // user id → keys this computer used, oldest first
+  let sentOld = ''; // the old-key list last sent to the account
+
   function setUser(next) {
     const before = user?.id;
     user = describeUser(next);
+    const key = next?.user_metadata?.claimedServerKey;
+    claimedKey = user && typeof key === 'string' ? key.trim().slice(0, 256) : '';
+    const writer = next?.user_metadata?.shareWriterKey;
+    writerKey = user && writerKeyOk(writer) ? writer : '';
+    oldWriterKeys = [];
+    if (user) {
+      const saved = Array.isArray(next.user_metadata?.shareWriterKeysOld) ? next.user_metadata.shareWriterKeysOld.filter(writerKeyOk) : [];
+      const mine = Array.isArray(usedKeys[user.id]) ? usedKeys[user.id] : [];
+      if (writerKey && !mine.includes(writerKey)) {
+        usedKeys = { ...usedKeys, [user.id]: [...mine, writerKey].slice(-5) };
+        keyStore.setItem('keys', usedKeys).catch(() => {});
+      }
+      const local = usedKeys[user.id] || [];
+      oldWriterKeys = [...new Set([...saved, ...local])].filter((k) => k !== writerKey);
+      // A key of this computer's that another one replaced: kept in the account too,
+      // for the account's other computers.
+      const missing = local.filter((k) => k !== writerKey && !saved.includes(k));
+      if (writerKey && missing.length) keepOldWriterKeys(saved, missing);
+    }
     if (!user) recovering = false;
     if (user?.id !== before) notice = '';
   }
@@ -514,12 +558,22 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
       emit();
     });
     try {
+      const saved = await keyStore.getItem('keys');
+      if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+        usedKeys = Object.fromEntries(Object.entries(saved).map(([id, keys]) => [id, Array.isArray(keys) ? keys.filter(writerKeyOk) : []]));
+      }
+    } catch {
+      // None yet.
+    }
+    try {
       const { data, error } = await client.auth.getSession();
       let session = data?.session;
       if (!session && error && isAuthRetryableFetchError(error)) {
         session = JSON.parse((await store.getItem(STORAGE_KEY)) || 'null');
       }
       setUser(session?.user);
+      // Fresh user_metadata (e.g. a server claimed on another computer).
+      if (session?.user) refreshUser();
     } catch {
       setUser(null);
     }
@@ -527,8 +581,94 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
     emit();
   }
 
+  async function refreshUser() {
+    if (!client || !user) return;
+    try {
+      const { data } = await client.auth.getUser();
+      if (data?.user && data.user.id === user?.id) {
+        setUser(data.user);
+        emit();
+      }
+    } catch {
+      // Offline: the copy from sign-in stays.
+    }
+  }
+
+  function keepOldWriterKeys(saved, keys) {
+    if (!client) return;
+    // Up to 4 in the account; a full list isn't pushed around (each computer
+    // keeps its own keys anyway).
+    const room = Math.max(0, 4 - saved.length);
+    if (!room) return;
+    const list = [...new Set([...saved, ...keys.slice(-room)])];
+    if (list.join(',') === sentOld) return;
+    sentOld = list.join(',');
+    client.auth.updateUser({ data: { shareWriterKeysOld: list } }).then(({ error }) => {
+      if (error) sentOld = ''; // tried again on the next account change
+    }, () => {
+      sentOld = '';
+    });
+  }
+
+  // Makes the writer key once per account: after reading the account again, so a key
+  // another computer just made is used rather than replaced.
+  let makingWriterKey = null;
+  function ensureWriterKey() {
+    if (!client || !user || writerKey) return Promise.resolve(writerKey);
+    makingWriterKey ||= (async () => {
+      try {
+        await refreshUser();
+        if (writerKey || !user) return writerKey;
+        const fresh = crypto.randomBytes(32).toString('base64url');
+        const { data, error } = await client.auth.updateUser({ data: { shareWriterKey: fresh } });
+        if (!error && data?.user) {
+          setUser(data.user);
+          emit();
+        }
+        return writerKey;
+      } catch {
+        return '';
+      } finally {
+        makingWriterKey = null;
+      }
+    })();
+    return makingWriterKey;
+  }
+
+  // The claimed server, for this account's other computers to connect to.
+  const claimedServer = () => (user ? { url: user.claimedServerUrl, name: user.claimedServerName, key: claimedKey } : null);
+
+  async function setClaimedServer({ url = '', name = '', key = '' } = {}) {
+    if (!client || !user) return { ok: false, message: 'Not signed in' };
+    const cleanUrl = String(url || '').trim().replace(/\/+$/, '');
+    const cleanName = String(name || '').trim().slice(0, 80) || (cleanUrl === user.claimedServerUrl ? user.claimedServerName : '');
+    const cleanKey = String(key || '').trim().slice(0, 256);
+    if (user.claimedServerUrl === cleanUrl && user.claimedServerName === cleanName && claimedKey === cleanKey) {
+      return { ok: true, claimedServerUrl: cleanUrl, claimedServerName: cleanName };
+    }
+    try {
+      const { data, error } = await client.auth.updateUser({
+        data: { claimedServerUrl: cleanUrl, claimedServerName: cleanName, claimedServerKey: cleanKey },
+      });
+      if (error) return { ok: false, message: error.message };
+      if (data?.user) {
+        setUser(data.user);
+        emit();
+      }
+      return { ok: true, claimedServerUrl: cleanUrl, claimedServerName: cleanName };
+    } catch (err) {
+      return { ok: false, message: err.message };
+    }
+  }
+
   return {
     client,
+    claimedServer,
+    // The writer keys, newest first.
+    writerKeys: () => (writerKey ? [writerKey, ...oldWriterKeys.filter((k) => k !== writerKey)].slice(0, 5) : []),
+    ensureWriterKey,
+    refreshUser,
+    setClaimedServer,
     status,
     init,
     signInWithGoogle,

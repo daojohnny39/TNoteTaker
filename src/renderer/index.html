@@ -56,6 +56,9 @@
     <symbol id="i-inbox" viewBox="0 0 24 24"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></symbol>
     <symbol id="i-page" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M16 13H8"/><path d="M16 17H8"/><path d="M10 9H8"/></symbol>
     <symbol id="i-grip" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="9" cy="18" r="1.5"/><circle cx="15" cy="6" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="15" cy="18" r="1.5"/></symbol>
+    <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
+    <symbol id="i-drive" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="13" rx="2"/><path d="M6 17h.01"/><path d="M10 17h.01"/><path d="M2 15v-3.5a2 2 0 0 1 .4-1.2l3.4-4.5A2 2 0 0 1 7.4 5h9.2a2 2 0 0 1 1.6.8l3.4 4.5a2 2 0 0 1 .4 1.2V15"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></symbol>
   </svg>
 
   <!-- Sign-in screen: covers the app until the TNoteTaker account is signed in. -->
@@ -142,6 +145,10 @@
         <button id="update-btn" class="update-pill" hidden>
           <span class="update-mark" aria-hidden="true"></span><span id="update-label"></span>
         </button>
+        <!-- Other classmates' transcriptions for the same class session, when available. -->
+        <button id="alt-btn" class="class-btn lecture-only" aria-haspopup="dialog" aria-expanded="false" aria-controls="alt-menu" hidden>
+          <svg class="i" aria-hidden="true"><use href="#i-users"/></svg><span class="class-btn-label" id="alt-btn-label">Other transcriptions</span>
+        </button>
         <!-- The lecture's class: Change class, or Add to a class if it's in none. -->
         <button id="class-btn" class="class-btn lecture-only" aria-haspopup="dialog" aria-expanded="false" aria-controls="move-menu" hidden>
           <svg class="i" aria-hidden="true"><use id="class-btn-icon" href="#i-notebook"/></svg><span class="class-btn-label" id="class-btn-label">Change class</span>
@@ -179,7 +186,10 @@
             </div>
             <div class="storage" id="storage">
               <div class="storage-line">
-                <span class="storage-label" id="storage-label">Storage</span>
+                <span class="storage-label-group">
+                  <span class="storage-label" id="storage-label">Storage</span>
+                  <button type="button" class="link-btn server-manage-link" id="home-server-btn" hidden>Manage server</button>
+                </span>
                 <span class="storage-text" id="storage-text"></span>
               </div>
               <div class="meter" id="storage-meter" role="meter" aria-labelledby="storage-label" aria-valuemin="0"
@@ -201,6 +211,9 @@
               <input class="class-title-input" id="class-title-input" type="text" maxlength="60" spellcheck="false"
                      autocomplete="off" aria-label="Class name" hidden>
               <p class="class-count" id="class-count"></p>
+              <p class="class-shared-pill" id="class-shared-pill" hidden>
+                <svg class="i" aria-hidden="true"><use href="#i-users"/></svg><span id="class-shared-text"></span>
+              </p>
               <p class="class-help none-only">Lectures that aren’t in a class. New lecture starts one here.</p>
             </div>
             <div class="class-actions class-only">
@@ -224,9 +237,17 @@
           <section class="classes main-only" id="classes" aria-labelledby="classes-heading">
             <div class="home-section-head">
               <h2 class="home-section-title" id="classes-heading">Classes</h2>
-              <button class="btn new-class-btn" id="new-class-btn" type="button">
-                <svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>New class
-              </button>
+              <div class="home-section-actions">
+                <button class="btn join-class-btn" id="friends-btn" type="button">
+                  <svg class="i" aria-hidden="true"><use href="#i-users"/></svg>Friends
+                </button>
+                <button class="btn join-class-btn" id="join-class-btn" type="button">
+                  <svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>Join by code
+                </button>
+                <button class="btn new-class-btn" id="new-class-btn" type="button">
+                  <svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>New class
+                </button>
+              </div>
             </div>
             <ul class="class-tiles" id="class-tiles" aria-labelledby="classes-heading"></ul>
             <button class="link-btn show-classes" id="show-classes" type="button" hidden></button>
@@ -458,8 +479,25 @@
     </form>
   </div>
 
+  <!-- Other people's transcriptions for the same class session. -->
+  <div class="popover alt-menu" id="alt-menu" role="dialog" aria-labelledby="alt-label" hidden>
+    <p class="menu-label" id="alt-label">Other transcriptions for this session</p>
+    <div class="menu-items" id="alt-items" role="group" aria-labelledby="alt-label"></div>
+    <p class="menu-help">The most complete transcription leads automatically. Open any version to read it, or set one as main.</p>
+  </div>
+
   <!-- A class's menu, from … on its screen. -->
   <div class="popover class-menu" id="class-menu" role="menu" aria-label="Class" hidden>
+    <button class="menu-item" id="class-share" type="button" role="menuitem">
+      <svg class="i" aria-hidden="true"><use href="#i-users"/></svg><span>Share with classmates</span>
+    </button>
+    <button class="menu-item" id="class-toggle-hidden" type="button" role="menuitem">
+      <svg class="i" aria-hidden="true"><use href="#i-alert"/></svg><span>Hide from friends</span>
+    </button>
+    <button class="menu-item" id="class-unlink" type="button" role="menuitem" hidden>
+      <svg class="i" aria-hidden="true"><use href="#i-x"/></svg><span>Unlink shared class</span>
+    </button>
+    <div class="menu-sep" aria-hidden="true"></div>
     <button class="menu-item" id="class-rename" type="button" role="menuitem">
       <svg class="i" aria-hidden="true"><use href="#i-pen"/></svg><span>Rename</span>
     </button>
@@ -494,6 +532,13 @@
         <span class="field-label" id="class-color-label">Color</span>
         <div class="swatches" id="class-colors" role="radiogroup" aria-labelledby="class-color-label"></div>
       </div>
+      <label class="row class-hidden-row">
+        <span>
+          <span class="label">Hide from friends’ class list</span>
+          <span class="help">Never shown when friends browse your classes. Joining requires an invite code.</span>
+        </span>
+        <input type="checkbox" id="class-hidden-toggle" class="switch" role="switch">
+      </label>
       <div class="pick" id="class-pick">
         <div class="pick-head">
           <span class="field-label" id="pick-label">Add lectures to it</span><span class="optional-chip">Optional</span>
@@ -507,6 +552,228 @@
         <button class="btn primary" id="class-create" type="submit" disabled>Create class</button>
       </footer>
     </form>
+  </section>
+
+  <!-- Share or join a linked class (with optional remote drive invite). -->
+  <div class="modal-scrim" id="share-dialog-scrim" hidden></div>
+  <section class="class-dialog share-dialog" id="share-dialog" role="dialog" aria-modal="true" aria-labelledby="share-dialog-title" hidden>
+    <header class="class-dialog-head">
+      <h2 class="class-dialog-title" id="share-dialog-title">Share class</h2>
+      <button class="icon-btn" id="share-dialog-close" type="button" title="Close (Esc)" aria-label="Close">
+        <svg class="i" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </header>
+    <div id="share-mode-invite" hidden>
+      <p class="pick-help" id="share-invite-help">
+        Send this class invite to a classmate. Any recordings you both add appear in the linked class with who added them, and the best transcription is picked automatically.
+      </p>
+      <label class="field">
+        <span class="field-label">Class invite code</span>
+        <textarea class="input field-input share-code-box" id="share-invite-code" rows="3" readonly spellcheck="false"></textarea>
+      </label>
+      <p class="help" id="share-drive-note"></p>
+      <footer class="class-dialog-foot">
+        <button class="btn ghost" id="share-done-btn" type="button">Done</button>
+        <button class="btn primary" id="share-copy-btn" type="button">Copy invite</button>
+      </footer>
+    </div>
+    <form id="share-mode-join" novalidate hidden>
+      <p class="pick-help">
+        Paste a class invite code from a classmate (or connect to the same shared NAS folder in Settings → Storage).
+      </p>
+      <label class="field">
+        <span class="field-label">Class invite code</span>
+        <textarea class="input field-input share-code-box" id="join-invite-input" rows="3" placeholder="Paste invite code here" spellcheck="false"></textarea>
+      </label>
+      <p class="field-problem" id="join-problem" role="status"></p>
+      <footer class="class-dialog-foot">
+        <button class="btn ghost" id="join-cancel-btn" type="button">Cancel</button>
+        <button class="btn primary" id="join-submit-btn" type="submit" disabled>Link class</button>
+      </footer>
+    </form>
+  </section>
+
+  <!-- Friends, incoming requests, and browsing friends' visible class names. -->
+  <div class="modal-scrim" id="friends-dialog-scrim" hidden></div>
+  <section class="class-dialog friends-dialog" id="friends-dialog" role="dialog" aria-modal="true" aria-labelledby="friends-dialog-title" hidden>
+    <header class="class-dialog-head">
+      <h2 class="class-dialog-title" id="friends-dialog-title">Friends &amp; Classes</h2>
+      <button class="icon-btn" id="friends-dialog-close" type="button" title="Close (Esc)" aria-label="Close">
+        <svg class="i" aria-hidden="true"><use href="#i-x"/></svg>
+      </button>
+    </header>
+    <p id="friends-status-msg" class="friends-status" role="status"></p>
+    <div id="friends-content">
+      <div class="friends-card" id="friends-identity-card" hidden>
+        <div class="friends-code-line">
+          <span class="field-label">Friend code</span>
+          <code class="friend-code-pill" id="my-friend-code">—</code>
+        </div>
+        <div class="friends-card-actions">
+          <button class="btn" id="copy-friend-code-btn" type="button">Copy code</button>
+          <button class="btn" id="copy-friend-card-btn" type="button">Copy card</button>
+        </div>
+      </div>
+
+      <label class="friends-card friends-host-card" id="friend-host-card" hidden>
+        <div class="friends-host-copy">
+          <span class="field-label">Direct friend link</span>
+          <span class="help">Share your friend key and chosen classes directly — no remote drive shared.</span>
+        </div>
+        <input type="checkbox" id="friend-host-toggle" class="switch" role="switch">
+      </label>
+
+      <form class="friends-add-form" id="friend-add-form" novalidate>
+        <label class="field-label" for="friend-add-input">Add a friend</label>
+        <div class="input-row">
+          <input class="input" id="friend-add-input" type="text" placeholder="Friend code or invite card" spellcheck="false" autocomplete="off">
+          <button class="btn primary" id="friend-add-btn" type="submit">Add friend</button>
+        </div>
+      </form>
+      <p class="field-problem" id="friends-problem" role="status"></p>
+
+      <div id="friends-incoming-wrap" hidden>
+        <h3 class="friends-subhead">Friend requests</h3>
+        <ul class="friends-list" id="friends-incoming-list"></ul>
+      </div>
+
+      <div id="join-incoming-wrap" hidden>
+        <h3 class="friends-subhead">Class join requests</h3>
+        <ul class="friends-list" id="join-incoming-list"></ul>
+      </div>
+
+      <div id="friends-approved-wrap">
+        <h3 class="friends-subhead">Friends</h3>
+        <p class="help" id="friends-empty-help">Add a friend to see their visible classes and request to join.</p>
+        <ul class="friends-list" id="friends-list"></ul>
+      </div>
+
+      <div id="friend-classes-wrap" hidden>
+        <div class="friends-subhead-row">
+          <h3 class="friends-subhead" id="friend-classes-heading">Classes</h3>
+          <button class="link-btn" id="friend-classes-close" type="button">Hide</button>
+        </div>
+        <p class="help">Only visible classes are shown. Lecture notes stay private until you join.</p>
+        <ul class="friends-list" id="friend-classes-list"></ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- Full Remote Server & Drive Storage configuration modal (opened from Home or Settings). -->
+  <div class="modal-scrim" id="server-dialog-scrim" hidden></div>
+  <section class="class-dialog server-dialog" id="server-dialog" role="dialog" aria-modal="true" aria-labelledby="server-dialog-title" hidden>
+    <header class="class-dialog-head">
+      <div class="server-title-wrap">
+        <h2 class="class-dialog-title" id="server-dialog-title">Remote Server</h2>
+        <span class="server-badge" id="server-dialog-badge">Owner</span>
+      </div>
+      <div class="server-head-actions">
+        <button class="btn" id="server-dialog-refresh" type="button">Refresh</button>
+        <button class="icon-btn" id="server-dialog-close" type="button" title="Close (Esc)" aria-label="Close">
+          <svg class="i" aria-hidden="true"><use href="#i-x"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <div class="server-dialog-body">
+      <div class="drive-card">
+        <div class="drive-card-head">
+          <div>
+            <span class="field-label">Server storage &amp; drive usage</span>
+            <p class="help" id="srv-drive-path"></p>
+          </div>
+          <span class="drive-limit-pill" id="srv-limit-badge">Unlimited</span>
+        </div>
+
+        <div class="drive-bar" aria-label="Server drive breakdown">
+          <span class="drive-seg drive-seg-tnt" id="srv-seg-tnt"></span>
+          <span class="drive-seg drive-seg-alloc" id="srv-seg-alloc"></span>
+          <span class="drive-seg drive-seg-other" id="srv-seg-other"></span>
+        </div>
+
+        <div class="drive-stats">
+          <div class="drive-stat drive-stat-3">
+            <span class="drive-stat-label"><i class="drive-swatch swatch-total" aria-hidden="true"></i>Total drive space</span>
+            <strong class="drive-stat-val" id="srv-stat-disk-total">—</strong>
+          </div>
+          <div class="drive-stat drive-stat-3">
+            <span class="drive-stat-label"><i class="drive-swatch swatch-other" aria-hidden="true"></i>Other apps</span>
+            <strong class="drive-stat-val" id="srv-stat-other">—</strong>
+          </div>
+          <div class="drive-stat drive-stat-3">
+            <span class="drive-stat-label"><i class="drive-swatch swatch-free" aria-hidden="true"></i>Drive free space</span>
+            <strong class="drive-stat-val" id="srv-stat-disk-free">—</strong>
+          </div>
+          <div class="drive-stat drive-stat-2">
+            <span class="drive-stat-label"><i class="drive-swatch swatch-tnt" aria-hidden="true"></i>TNoteTaker usage</span>
+            <strong class="drive-stat-val" id="srv-stat-tnt-used">—</strong>
+          </div>
+          <div class="drive-stat drive-stat-2">
+            <span class="drive-stat-label"><i class="drive-swatch swatch-alloc" aria-hidden="true"></i>TNoteTaker free space</span>
+            <strong class="drive-stat-val" id="srv-stat-tnt-free">—</strong>
+          </div>
+        </div>
+
+        <div class="drive-limit-box">
+          <div class="drive-limit-head">
+            <label class="field-label" for="srv-limit-gb">TNoteTaker storage limit (GB)</label>
+            <span class="help" id="srv-limit-hint">0 = all available drive space</span>
+          </div>
+          <div class="drive-limit-controls">
+            <input class="drive-slider" id="srv-limit-slider" type="range" min="0" max="500" step="1" value="0" aria-label="TNoteTaker storage limit">
+            <div class="drive-gb-wrap">
+              <input class="input drive-gb-input" id="srv-limit-gb" type="number" min="0" step="0.5" value="0">
+              <span class="drive-gb-unit">GB</span>
+            </div>
+          </div>
+          <div class="drive-presets" id="srv-limit-presets">
+            <button class="btn drive-preset-btn" type="button" data-gb="0">Unlimited</button>
+            <button class="btn drive-preset-btn" type="button" data-gb="25">25 GB</button>
+            <button class="btn drive-preset-btn" type="button" data-gb="50">50 GB</button>
+            <button class="btn drive-preset-btn" type="button" data-gb="100">100 GB</button>
+            <button class="btn drive-preset-btn" type="button" data-gb="250">250 GB</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="server-rules-section">
+        <div class="field">
+          <label class="field-label" for="remote-cfg-name">Server name</label>
+          <input class="input" id="remote-cfg-name" type="text" maxlength="80" autocomplete="off">
+        </div>
+        <div class="field">
+          <label class="field-label">Who can store &amp; access shared classes</label>
+          <p class="help">“Shared classes only” lets approved friends add recordings solely to classes you share with them.</p>
+          <div class="segmented compact" id="remote-cfg-policy" role="radiogroup" aria-label="Remote server share policy">
+            <span class="seg-thumb" aria-hidden="true"></span>
+            <label><input type="radio" name="remote-cfg-policy" value="owner-only"><span>Only me</span></label>
+            <label><input type="radio" name="remote-cfg-policy" value="shared-classes"><span>Shared classes only</span></label>
+            <label><input type="radio" name="remote-cfg-policy" value="anyone-with-key"><span>Anyone invited</span></label>
+          </div>
+        </div>
+        <div class="server-switches">
+          <label class="row"><span><span class="label">Allow friends to register</span></span><input type="checkbox" id="remote-cfg-reg" class="switch" role="switch"></label>
+          <label class="row"><span><span class="label">Allow friends in shared classes</span></span><input type="checkbox" id="remote-cfg-shared" class="switch" role="switch"></label>
+          <label class="row"><span><span class="label">Allow friends’ personal backups</span></span><input type="checkbox" id="remote-cfg-personal" class="switch" role="switch"></label>
+          <label class="row"><span><span class="label">Require approval for class joins</span></span><input type="checkbox" id="remote-cfg-join-approval" class="switch" role="switch"></label>
+          <label class="row"><span><span class="label">Require approval for friend requests</span></span><input type="checkbox" id="remote-cfg-friend-approval" class="switch" role="switch"></label>
+        </div>
+        <div class="host-meta-grid server-friend-quota-row">
+          <div>
+            <label class="label" for="remote-cfg-quota-mb">Per-friend backup quota (MB, 0 = unlimited)</label>
+            <input class="input" id="remote-cfg-quota-mb" type="number" min="0" value="0">
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <footer class="server-dialog-foot">
+      <p class="help" id="remote-cfg-note" role="status"></p>
+      <div class="server-foot-btns">
+        <button class="btn ghost" id="server-dialog-cancel" type="button">Cancel</button>
+        <button class="btn primary" id="remote-cfg-save-btn" type="button">Save changes</button>
+      </div>
+    </footer>
   </section>
 
   <div class="drop-overlay" id="drop-overlay" aria-hidden="true">
@@ -536,7 +803,7 @@
         </div>
         <div class="settings-storage">
           <div class="storage-line">
-            <span class="label" id="settings-storage-label">Lecture storage</span>
+            <span class="label" id="settings-storage-label">Account storage</span>
             <span class="storage-text" id="settings-storage-text"></span>
           </div>
           <div class="meter" id="settings-storage-meter" role="meter" aria-labelledby="settings-storage-label"
@@ -587,13 +854,9 @@
 
       <section class="group" id="engine-group" aria-labelledby="engine-heading">
         <h3 id="engine-heading">Speech engine</h3>
-        <p class="help intro simple-only">
-          Another computer signed in to your account can do the transcribing, so this one stays cool and its battery
+        <p class="help intro">
+          Another computer signed in to your account can run transcription, so this one stays cool and its battery
           lasts. Computers that are too slow for live lectures are grayed out.
-        </p>
-        <p class="help intro adv-only">
-          Whisper can run on another computer signed in to your account, so this one stays cool and its battery lasts.
-          Computers that are too slow for live lectures are grayed out.
         </p>
         <div class="device-list" id="device-list" role="radiogroup" aria-label="Run Whisper on"></div>
         <p class="help device-note" id="device-note"></p>
@@ -603,6 +866,13 @@
             <span class="help" id="share-help"></span>
           </span>
           <input type="checkbox" id="share-toggle" class="switch" role="switch">
+        </label>
+        <label class="row share-row">
+          <span>
+            <span class="label">Prefer fastest remote GPU when available</span>
+            <span class="help">Automatically offload transcription to your fastest online computer, falling back locally if offline.</span>
+          </span>
+          <input type="checkbox" id="prefer-gpu-toggle" class="switch" role="switch">
         </label>
         <dl class="facts adv-only">
           <dt>Model</dt><dd id="about-model">Unknown</dd>
@@ -629,7 +899,7 @@
         <h3 id="ai-heading">Notes and AI accounts</h3>
         <p class="help intro">
           A fast model on your own Claude, ChatGPT, or Antigravity plan writes the notes. Sign in on your
-          provider's page; Claude and ChatGPT come ready to use, and Antigravity uses the <code>agy</code> CLI if
+          provider’s page; Claude and ChatGPT come ready to use, and Antigravity uses the <code>agy</code> CLI if
           installed.
         </p>
         <div class="accounts" id="accounts"></div>
@@ -651,6 +921,115 @@
         </div>
       </section>
 
+      <section class="group" id="storage-group" aria-labelledby="storage-heading">
+        <h3 id="storage-heading">Shared classes &amp; long-term storage</h3>
+        <div class="field-block">
+          <label class="label" for="display-name-input">Your name in shared classes</label>
+          <input class="input" id="display-name-input" type="text" maxlength="60" placeholder="Your name (shown on shared lectures)" autocomplete="off">
+        </div>
+
+        <div class="adv-only">
+          <h4>Long-term archive destination</h4>
+          <p class="help">
+            Keep a long-term copy of every lecture on a mounted NAS folder or a dedicated storage server, separate from your recording device.
+          </p>
+          <div class="segmented compact" id="storage-mode-segmented" role="radiogroup" aria-label="Long-term storage destination">
+            <span class="seg-thumb" aria-hidden="true"></span>
+            <label><input type="radio" name="storage-mode" value="none"><span>Account only</span></label>
+            <label><input type="radio" name="storage-mode" value="folder"><span>NAS folder</span></label>
+            <label><input type="radio" name="storage-mode" value="remote"><span>Remote server</span></label>
+          </div>
+
+          <div class="storage-sub" id="storage-folder-box" hidden>
+            <label class="label" for="storage-folder-input">NAS or local archive folder</label>
+            <div class="input-row">
+              <input class="input" id="storage-folder-input" type="text" placeholder="/mnt/nas/tnote-archive" spellcheck="false" autocomplete="off">
+              <button class="btn" id="storage-browse-btn" type="button">Browse…</button>
+              <button class="btn" id="storage-test-folder-btn" type="button">Test</button>
+            </div>
+          </div>
+
+          <div class="storage-sub" id="storage-remote-box" hidden>
+            <div class="storage-host-panel" id="remote-account-discovery" hidden>
+              <span class="label">Claimed server found on your account</span>
+              <div class="input-row">
+                <span class="help" id="remote-discovered-url"></span>
+                <button class="btn primary" id="remote-connect-account-btn" type="button">Connect</button>
+              </div>
+            </div>
+            <label class="label" for="storage-url-input">Remote storage server URL</label>
+            <input class="input" id="storage-url-input" type="url" placeholder="http://192.168.1.116:47832" spellcheck="false" autocomplete="off">
+            <label class="label" for="storage-key-input">Access key (owner key or member token)</label>
+            <div class="input-row">
+              <input class="input" id="storage-key-input" type="password" placeholder="Owner or access key" autocomplete="off">
+              <button class="btn" id="storage-test-remote-btn" type="button">Test</button>
+            </div>
+            <div class="remote-actions-row">
+              <button class="btn" id="remote-claim-toggle" type="button">Claim server…</button>
+              <button class="btn" id="remote-auth-account-btn" type="button" title="Sign in as owner using your TNoteTaker account">Connect as owner</button>
+              <button class="btn" id="remote-register-friend-btn" type="button">Join as friend</button>
+            </div>
+            <div class="storage-host-panel" id="remote-claim-box" hidden>
+              <label class="label" for="remote-claim-code-input">One-time Claim Code (from your Ubuntu server terminal)</label>
+              <input class="input" id="remote-claim-code-input" type="text" placeholder="TNT-CLAIM-XXXX-XXXX-XXXX" spellcheck="false" autocomplete="off">
+              <label class="label" for="remote-claim-name-input">Server name (optional)</label>
+              <div class="input-row">
+                <input class="input" id="remote-claim-name-input" type="text" placeholder="Ubuntu Home Server" autocomplete="off">
+                <button class="btn primary" id="remote-claim-submit-btn" type="button">Claim server</button>
+              </div>
+              <p class="help" id="remote-claim-note" role="status"></p>
+            </div>
+            <div class="storage-host-panel server-summary-card" id="remote-owner-rules" hidden>
+              <div class="server-summary-head">
+                <div>
+                  <span class="label" id="remote-summary-title">Remote server owner</span>
+                  <span class="help" id="remote-summary-meta"></span>
+                </div>
+                <button class="btn primary" id="open-server-dialog-btn" type="button">Manage server…</button>
+              </div>
+            </div>
+          </div>
+          <p class="help storage-test-note" id="storage-test-note" role="status"></p>
+
+          <label class="row storage-host-row">
+            <span>
+              <span class="label">Host a storage server on this computer</span>
+              <span class="help">Turn this always-on desktop or NAS machine into a remote long-term drive for your other devices and classmates.</span>
+            </span>
+            <input type="checkbox" id="storage-host-toggle" class="switch" role="switch">
+          </label>
+
+          <div class="storage-host-panel" id="storage-host-panel" hidden>
+            <label class="label" for="storage-host-dir-input">Hosted folder</label>
+            <div class="input-row">
+              <input class="input" id="storage-host-dir-input" type="text" placeholder="Default app storage folder (or pick a NAS mount)" spellcheck="false" autocomplete="off">
+              <button class="btn" id="storage-host-browse-btn" type="button">Browse…</button>
+            </div>
+            <div class="host-meta-grid">
+              <div>
+                <label class="label" for="storage-host-port-input">Port</label>
+                <input class="input" id="storage-host-port-input" type="number" min="1024" max="65535" value="47832">
+              </div>
+              <div>
+                <label class="label" for="storage-host-key-input">Owner key</label>
+                <div class="input-row">
+                  <input class="input" id="storage-host-key-input" type="text" readonly>
+                  <button class="btn" id="storage-regen-key-btn" type="button" title="Generate a new owner key">New</button>
+                </div>
+              </div>
+            </div>
+            <label class="label">Who can store &amp; read on this drive</label>
+            <div class="segmented compact" id="storage-policy-segmented" role="radiogroup" aria-label="Remote drive sharing policy">
+              <span class="seg-thumb" aria-hidden="true"></span>
+              <label><input type="radio" name="storage-policy" value="owner-only"><span>Only me</span></label>
+              <label><input type="radio" name="storage-policy" value="shared-classes"><span>Shared classes only</span></label>
+              <label><input type="radio" name="storage-policy" value="anyone-with-key"><span>Anyone invited</span></label>
+            </div>
+            <p class="help" id="storage-host-status"></p>
+          </div>
+        </div>
+      </section>
+
       <section class="group" id="updates-group" aria-labelledby="updates-heading">
         <h3 id="updates-heading">Updates</h3>
         <div class="row">
@@ -668,6 +1047,18 @@
             then switch back.
           </p>
           <div class="branch-list" id="branch-list" role="radiogroup" aria-labelledby="branch-heading"></div>
+          <div class="custom-branch-box" id="custom-branch-box" hidden>
+            <div class="input-row">
+              <input class="input" id="custom-branch-input" type="text" list="known-branches"
+                     placeholder="Branch name (e.g. feature-branch)" autocomplete="off" spellcheck="false"
+                     aria-label="Custom branch name">
+              <button class="icon-btn branch-star" id="custom-branch-star" type="button"
+                      title="Star this branch to keep it as an option" aria-label="Star custom branch" aria-pressed="false" disabled>
+                <svg class="i" aria-hidden="true"><use href="#i-star"/></svg>
+              </button>
+            </div>
+            <datalist id="known-branches"></datalist>
+          </div>
           <p class="help" id="branch-note"></p>
           <div class="actions">
             <button id="switch-btn" class="btn primary" disabled>Switch</button>

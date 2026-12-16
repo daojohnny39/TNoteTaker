@@ -11,6 +11,7 @@
 const {
   app,
   BrowserWindow,
+  clipboard,
   dialog,
   ipcMain,
   nativeTheme,
@@ -22,6 +23,7 @@ const {
   utilityProcess,
 } = require('electron');
 const { spawn } = require('node:child_process');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const net = require('node:net');
 const os = require('node:os');
@@ -32,6 +34,17 @@ const { SYSTEM_PROMPT: NOTES_SYSTEM_PROMPT } = require('./renderer/notes-core');
 const { passWithoutLoops } = require('./renderer/loops');
 const { createDevices } = require('./devices');
 const { createLibrary } = require('./library');
+const { mergeStoragePrefs, storageKeyFor } = require('./storage-keys');
+const {
+  SHARE_POLICIES,
+  createStorageBackend,
+  createRemoteStore,
+  createStorageServer,
+  suggestServerUrl,
+  encodeFriendCard,
+  decodeFriendCard,
+  decodeClassInvite,
+} = require('./storage');
 const { AFTER_PID, appEnv, macAppBundle, openNewCopy, restartArgs, waitForExit } = require('./relaunch');
 const { collectSpecs } = require('./specs');
 const { createUpdater } = require('./updater');
@@ -62,6 +75,9 @@ const THEMES = ['system', 'light', 'dark'];
 const MAX_SAVE_CHARS = 50_000_000;
 const NOTES_PROVIDERS = ['claude', 'openai', 'antigravity'];
 const NOTE_FONTS = ['playpen', 'shantell', 'inter', 'opendyslexic'];
+const STORAGE_MODES = ['none', 'folder', 'remote'];
+const DEFAULT_STORAGE_PORT = 47832;
+const DEFAULT_FRIEND_PORT = 47833;
 const NOTES_TIMEOUT = 90_000;
 const MAX_NOTES_PROMPT = 40_000;
 
@@ -94,6 +110,10 @@ let ai = null; // AI accounts, created once the app is ready
 let account = null; // the TNoteTaker account, created once the app is ready
 let devices = null; // the account's other computers, created once the app is ready
 let library = null; // saved lectures, created once the app is ready
+let storageServer = null; // built-in long-term storage HTTP host
+let storageHostState = { enabled: false, running: false, url: '', port: DEFAULT_STORAGE_PORT, error: '' };
+let friendServer = null; // lightweight direct friend & shared-class host (no personal drive shared)
+let friendHostState = { enabled: false, running: false, url: '', port: DEFAULT_FRIEND_PORT, error: '' };
 let servingBlocker = null; // keeps this computer awake while it runs Whisper for another
 let relaunchArgs = null; // the Mac app's restart after an update, opened in will-quit
 let status = {
@@ -186,6 +206,51 @@ function cleanPrefs(input) {
   if (Number.isFinite(input.transcriptWidth)) out.transcriptWidth = Math.round(Math.min(640, Math.max(240, input.transcriptWidth)));
   // The font notes are written in.
   if (NOTE_FONTS.includes(input.noteFont)) out.noteFont = input.noteFont;
+  // Prefer an available GPU compute device automatically when recording away from a desk.
+  if (typeof input.preferRemoteGpu === 'boolean') out.preferRemoteGpu = input.preferRemoteGpu;
+  // Friendly name shown on lectures shared with classmates.
+  if (typeof input.displayName === 'string') out.displayName = input.displayName.slice(0, 60);
+  // Long-term storage target: none (account only), mounted NAS/folder, or remote storage server.
+  if (STORAGE_MODES.includes(input.storageMode)) out.storageMode = input.storageMode;
+  if (typeof input.storageFolder === 'string' && input.storageFolder.length <= 1024) out.storageFolder = input.storageFolder.trim();
+  if (typeof input.storageUrl === 'string' && input.storageUrl.length <= 512) out.storageUrl = input.storageUrl.trim().replace(/\/+$/, '');
+  if (typeof input.storageKey === 'string' && input.storageKey.length <= 256) out.storageKey = input.storageKey.trim();
+  // The URL the key was given for (set by setPrefs, never by the window).
+  if (typeof input.storageKeyUrl === 'string' && input.storageKeyUrl.length <= 512) out.storageKeyUrl = input.storageKeyUrl.trim();
+  if (typeof input.storageAutoOff === 'boolean') out.storageAutoOff = input.storageAutoOff;
+  // Built-in storage server host settings (for a home desktop / NAS-attached machine).
+  if (typeof input.storageHostEnabled === 'boolean') out.storageHostEnabled = input.storageHostEnabled;
+  if (Number.isFinite(Number(input.storageHostPort))) {
+    const port = Math.round(Number(input.storageHostPort));
+    if (port >= 1024 && port <= 65535) out.storageHostPort = port;
+  }
+  if (typeof input.storageHostDir === 'string' && input.storageHostDir.length <= 1024) out.storageHostDir = input.storageHostDir.trim();
+  if (typeof input.storageHostKey === 'string' && input.storageHostKey.length <= 256) out.storageHostKey = input.storageHostKey.trim();
+  if (typeof input.storageHostSecret === 'string' && input.storageHostSecret.length <= 256) out.storageHostSecret = input.storageHostSecret.trim();
+  if (SHARE_POLICIES.includes(input.storageSharePolicy)) out.storageSharePolicy = input.storageSharePolicy;
+  // Lightweight direct friend host (connects with friends without sharing any personal drive).
+  if (typeof input.friendHostEnabled === 'boolean') out.friendHostEnabled = input.friendHostEnabled;
+  if (Number.isFinite(Number(input.friendHostPort))) {
+    const port = Math.round(Number(input.friendHostPort));
+    if (port >= 1024 && port <= 65535) out.friendHostPort = port;
+  }
+  if (typeof input.friendHostKey === 'string' && input.friendHostKey.length <= 256) out.friendHostKey = input.friendHostKey.trim();
+  if (typeof input.friendHostSecret === 'string' && input.friendHostSecret.length <= 256) out.friendHostSecret = input.friendHostSecret.trim();
+  if (typeof input.serverClientId === 'string' && /^[a-zA-Z0-9._-]{8,120}$/.test(input.serverClientId)) {
+    out.serverClientId = input.serverClientId;
+  }
+  // Saved custom update branches starred in Settings → Updates.
+  if (Array.isArray(input.starredBranches)) {
+    const clean = [];
+    for (const raw of input.starredBranches) {
+      if (typeof raw !== 'string') continue;
+      const name = raw.trim().slice(0, 120);
+      if (!name || name.startsWith('-') || /\s/.test(name) || ['main', 'nightly', 'release-nightly'].includes(name)) continue;
+      if (!clean.includes(name)) clean.push(name);
+      if (clean.length >= 20) break;
+    }
+    out.starredBranches = clean;
+  }
   return out;
 }
 
@@ -198,18 +263,38 @@ function loadPrefs() {
     engineDevice: '',
     engineDeviceName: '',
     shareEngine: true,
+    preferRemoteGpu: false,
     advancedSettings: false,
     notesEnabled: true,
     notesProvider: '',
     transcriptOpen: true,
     transcriptWidth: 380,
     noteFont: 'playpen',
+    displayName: '',
+    storageMode: 'none',
+    storageFolder: '',
+    storageUrl: '',
+    storageKey: '',
+    storageKeyUrl: '',
+    storageHostEnabled: false,
+    storageHostPort: DEFAULT_STORAGE_PORT,
+    storageHostDir: '',
+    storageHostKey: '',
+    storageHostSecret: '',
+    storageSharePolicy: 'shared-classes',
+    friendHostEnabled: false,
+    friendHostPort: DEFAULT_FRIEND_PORT,
+    friendHostKey: '',
+    friendHostSecret: '',
+    starredBranches: [],
   };
   try {
     const saved = cleanPrefs(JSON.parse(fs.readFileSync(prefsFile(), 'utf8')));
     // Performance stats show only with Advanced settings on, so whoever turned them
     // on before that switch existed keeps seeing them.
     if (saved.advancedSettings === undefined && saved.showStats) saved.advancedSettings = true;
+    // Saved before keys were tied to a URL: the key is for the URL saved with it.
+    if (saved.storageKey && saved.storageKeyUrl === undefined) saved.storageKeyUrl = saved.storageUrl || '';
     return { ...defaults, ...saved };
   } catch {
     return defaults;
@@ -225,16 +310,262 @@ function applyTheme() {
   if (win && !win.isDestroyed()) win.setBackgroundColor(windowBackground());
 }
 
-function setPrefs(patch) {
-  prefs = { ...prefs, ...cleanPrefs(patch) };
-  applyTheme();
-  devices?.update({ sharing: prefs.shareEngine });
+function writePrefsFile() {
   try {
     fs.mkdirSync(path.dirname(prefsFile()), { recursive: true });
     fs.writeFileSync(prefsFile(), JSON.stringify(prefs, null, 2));
   } catch (err) {
     console.error(`Couldn't save preferences: ${err.message}`);
   }
+}
+
+function resolveAuthorName() {
+  const explicit = String(prefs?.displayName || '').trim();
+  if (explicit) return explicit;
+  // Classmates see this name, so it's never made from the email address.
+  const metaName = account?.status()?.user?.name;
+  if (typeof metaName === 'string' && metaName.trim()) return metaName.trim().slice(0, 60);
+  return 'Classmate';
+}
+
+// The remote server this computer uses as its owner (the one the account claimed),
+// shown to the account's other computers. A friend's server isn't listed.
+function ownedServerUrl() {
+  const claimed = account?.claimedServer?.();
+  if (!prefs || prefs.storageMode !== 'remote' || !prefs.storageUrl || !claimed?.key) return '';
+  return claimed.url === prefs.storageUrl && claimed.key === storageKey() ? prefs.storageUrl : '';
+}
+
+function activeHostRoot() {
+  return prefs.storageHostDir || prefs.storageFolder || path.join(app.getPath('userData'), 'storage-host');
+}
+
+function currentOwnerId() {
+  const uid = account?.status()?.user?.id || prefs?.serverClientId;
+  if (uid) return uid;
+  if (!prefs) return '';
+  prefs.serverClientId = crypto.randomUUID();
+  writePrefsFile();
+  return prefs.serverClientId;
+}
+
+function sharedClassAllowList(classes = library?.status()?.classes || []) {
+  return classes.map((c) => c.shareId || (c.publishedDir ? c.id : '')).filter(Boolean);
+}
+
+function storageHostSnapshot() {
+  const allowedShareIds = new Set(sharedClassAllowList());
+  return {
+    ...storageHostState,
+    enabled: Boolean(prefs?.storageHostEnabled),
+    port: prefs?.storageHostPort || DEFAULT_STORAGE_PORT,
+    rootDir: prefs ? activeHostRoot() : '',
+    ownerKey: prefs?.storageHostKey || '',
+    secret: prefs?.storageHostSecret || '',
+    sharePolicy: prefs?.storageSharePolicy || 'shared-classes',
+    allowedShareIds,
+  };
+}
+
+function friendRelayRoot() {
+  return path.join(app.getPath('userData'), 'friends-relay');
+}
+
+function friendHostSnapshot() {
+  return {
+    ...friendHostState,
+    enabled: Boolean(prefs?.friendHostEnabled && !prefs?.storageHostEnabled),
+    port: prefs?.friendHostPort || DEFAULT_FRIEND_PORT,
+    rootDir: friendRelayRoot(),
+    ownerKey: prefs?.friendHostKey || '',
+    secret: prefs?.friendHostSecret || '',
+    sharePolicy: 'shared-classes',
+    allowedShareIds: new Set(sharedClassAllowList()),
+  };
+}
+
+function activeShareHostSnapshot() {
+  if (prefs?.storageHostEnabled) return storageHostSnapshot();
+  if (prefs?.friendHostEnabled) return friendHostSnapshot();
+  return storageHostSnapshot();
+}
+
+async function syncStorageHost() {
+  if (!prefs) return storageHostSnapshot();
+  if (!prefs.storageHostEnabled) {
+    if (storageServer) {
+      await storageServer.close().catch(() => {});
+      storageServer = null;
+    }
+    storageHostState = { enabled: false, running: false, url: '', port: prefs.storageHostPort, error: '' };
+    send('storage:host-status', storageHostSnapshot());
+    return storageHostSnapshot();
+  }
+  let generated = false;
+  if (!prefs.storageHostKey) {
+    prefs.storageHostKey = crypto.randomBytes(18).toString('base64url');
+    generated = true;
+  }
+  if (!prefs.storageHostSecret) {
+    prefs.storageHostSecret = crypto.randomBytes(24).toString('base64url');
+    generated = true;
+  }
+  if (generated) writePrefsFile();
+
+  const rootDir = activeHostRoot();
+  const allowedShareIds = sharedClassAllowList();
+  const currentPort = storageServer?.address()?.port;
+
+  if (storageServer && currentPort !== prefs.storageHostPort) {
+    await storageServer.close().catch(() => {});
+    storageServer = null;
+  }
+  try {
+    fs.mkdirSync(rootDir, { recursive: true });
+    if (!storageServer) {
+      storageServer = createStorageServer({
+        rootDir,
+        // Keys and tokens stay with the app, out of a folder classmates may mount.
+        stateDir: path.join(app.getPath('userData'), 'storage-host-state'),
+        claimedBy: currentOwnerId(),
+        ownerName: resolveAuthorName(),
+        ownerKey: prefs.storageHostKey,
+        secret: prefs.storageHostSecret,
+        sharePolicy: prefs.storageSharePolicy,
+        allowedShareIds,
+      });
+      const addr = await storageServer.listen(prefs.storageHostPort, '0.0.0.0');
+      storageHostState = {
+        enabled: true,
+        running: true,
+        url: suggestServerUrl(addr.port),
+        port: addr.port,
+        error: '',
+      };
+    } else {
+      storageServer.updateConfig({
+        rootDir,
+        ownerKey: prefs.storageHostKey,
+        secret: prefs.storageHostSecret,
+        sharePolicy: prefs.storageSharePolicy,
+        allowedShareIds,
+      });
+      storageHostState = {
+        ...storageHostState,
+        enabled: true,
+        running: true,
+        url: suggestServerUrl(currentPort || prefs.storageHostPort),
+        port: currentPort || prefs.storageHostPort,
+        error: '',
+      };
+    }
+  } catch (err) {
+    storageHostState = { enabled: true, running: false, url: '', port: prefs.storageHostPort, error: err.message };
+  }
+  const snap = storageHostSnapshot();
+  send('storage:host-status', snap);
+  return snap;
+}
+
+async function syncFriendHost() {
+  if (!prefs) return friendHostSnapshot();
+  if (!prefs.friendHostEnabled || prefs.storageHostEnabled) {
+    if (friendServer) {
+      await friendServer.close().catch(() => {});
+      friendServer = null;
+    }
+    friendHostState = { enabled: Boolean(prefs.friendHostEnabled), running: false, url: '', port: prefs.friendHostPort, error: '' };
+    return friendHostSnapshot();
+  }
+  let generated = false;
+  if (!prefs.friendHostKey) {
+    prefs.friendHostKey = crypto.randomBytes(18).toString('base64url');
+    generated = true;
+  }
+  if (!prefs.friendHostSecret) {
+    prefs.friendHostSecret = crypto.randomBytes(24).toString('base64url');
+    generated = true;
+  }
+  if (generated) writePrefsFile();
+
+  const rootDir = friendRelayRoot();
+  const allowedShareIds = sharedClassAllowList();
+  try {
+    fs.mkdirSync(rootDir, { recursive: true });
+    if (!friendServer) {
+      friendServer = createStorageServer({
+        rootDir,
+        claimedBy: currentOwnerId(),
+        ownerName: resolveAuthorName(),
+        ownerKey: prefs.friendHostKey,
+        secret: prefs.friendHostSecret,
+        sharePolicy: 'shared-classes',
+        allowFriendRegistration: true,
+        allowFriendSharedClasses: true,
+        allowFriendPersonalBackups: false,
+        requireFriendApproval: true,
+        requireJoinApproval: true,
+        allowedShareIds,
+      });
+      let addr;
+      try {
+        addr = await friendServer.listen(prefs.friendHostPort, '0.0.0.0');
+      } catch (err) {
+        if (err.code !== 'EADDRINUSE') throw err;
+        addr = await friendServer.listen(0, '0.0.0.0');
+      }
+      friendHostState = {
+        enabled: true,
+        running: true,
+        url: suggestServerUrl(addr.port),
+        port: addr.port,
+        error: '',
+      };
+    } else {
+      const currentPort = friendServer.address()?.port || prefs.friendHostPort;
+      friendServer.updateConfig({
+        rootDir,
+        ownerKey: prefs.friendHostKey,
+        secret: prefs.friendHostSecret,
+        sharePolicy: 'shared-classes',
+        allowedShareIds,
+      });
+      friendHostState = {
+        enabled: true,
+        running: true,
+        url: suggestServerUrl(currentPort),
+        port: currentPort,
+        error: '',
+      };
+    }
+  } catch (err) {
+    friendHostState = { enabled: true, running: false, url: '', port: prefs.friendHostPort, error: err.message };
+  }
+  return friendHostSnapshot();
+}
+
+// The storage key, only while the URL is the one it was given for (storage-keys.js).
+function storageKey(p = prefs) {
+  return storageKeyFor(p);
+}
+
+async function setPrefs(patch, { bindKey = false } = {}) {
+  const prevStorage = prefs
+    ? `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${storageKey()}|${prefs.storageHostEnabled}|${prefs.storageHostDir}|${prefs.friendHostEnabled}`
+    : '';
+  const before = prefs;
+  prefs = mergeStoragePrefs(prefs, cleanPrefs(patch), { bindKey });
+  // "Account cloud sync only" picked by the user: the account's server isn't
+  // connected again behind the user's back (see maybeAutoConnectClaimedServer).
+  if (before && patch?.storageMode !== undefined && prefs.storageMode !== before.storageMode) {
+    prefs.storageAutoOff = prefs.storageMode === 'none';
+  }
+  applyTheme();
+  devices?.update({ sharing: prefs.shareEngine, claimedServerUrl: ownedServerUrl() });
+  writePrefsFile();
+  await Promise.all([syncStorageHost(), syncFriendHost()]);
+  const nextStorage = `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${storageKey()}|${prefs.storageHostEnabled}|${prefs.storageHostDir}|${prefs.friendHostEnabled}`;
+  if (nextStorage !== prevStorage) library?.refresh();
   return prefs;
 }
 
@@ -691,19 +1022,27 @@ function createWindow() {
 }
 
 app.whenReady().then(() => {
-  // The only permission the window gets is the microphone. macOS also asks the
-  // user once, the first time the app opens the mic.
+  // The window only needs microphone access (for lecture capture) and sanitized
+  // clipboard writes (for renderer Copy fallbacks).
+  const allowedPermissions = new Set(['media', 'clipboard-sanitized-write']);
   session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
-    if (permission !== 'media') callback(false);
-    else if (process.platform === 'darwin') systemPreferences.askForMediaAccess('microphone').then(callback, () => callback(false));
-    else callback(true);
+    if (!allowedPermissions.has(permission)) callback(false);
+    else if (permission === 'media' && process.platform === 'darwin') {
+      systemPreferences.askForMediaAccess('microphone').then(callback, () => callback(false));
+    } else callback(true);
   });
-  session.defaultSession.setPermissionCheckHandler((_wc, permission) => permission === 'media');
+  session.defaultSession.setPermissionCheckHandler((_wc, permission) => allowedPermissions.has(permission));
 
   ipcMain.handle('whisper:status', () => status);
   ipcMain.handle('whisper:transcribe', (_event, request) => transcribe(request));
   ipcMain.handle('voice:print', (_event, pcm) => voicePrint(pcm));
   ipcMain.handle('app:startup-file', () => readStartupFile());
+  ipcMain.handle('app:copy-text', async (_event, text) => {
+    const str = String(text ?? '');
+    if (!str) return { ok: false, message: 'Nothing to copy' };
+    await Promise.resolve(clipboard.writeText(str));
+    return { ok: true };
+  });
   ipcMain.handle('update:status', () => updater.status());
   ipcMain.handle('update:check', () => checkForUpdates());
   ipcMain.handle('update:install', () => installUpdate());
@@ -752,6 +1091,524 @@ app.whenReady().then(() => {
   ipcMain.handle('library:add-class', (_event, info) => library.addClass(info));
   ipcMain.handle('library:change-class', (_event, { id, changes } = {}) => library.changeClass(id, changes));
   ipcMain.handle('library:delete-class', (_event, id) => library.removeClass(id));
+  ipcMain.handle('library:share-class', (_event, id) => library.shareClass(id));
+  ipcMain.handle('library:class-invite', (_event, id) => library.getClassInvite(id));
+  ipcMain.handle('library:join-class', (_event, invite) => library.joinSharedClass(invite));
+  ipcMain.handle('library:unlink-class', (_event, id) => library.unlinkSharedClass(id));
+  ipcMain.handle('library:set-primary', (_event, { id, siblings } = {}) => library.setPreferredPrimary(id, siblings));
+  ipcMain.handle('storage:pick-folder', async () => {
+    const res = await dialog.showOpenDialog(win || undefined, {
+      title: 'Choose NAS or Long-Term Storage Folder',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (res.canceled || !res.filePaths?.[0]) return { ok: false };
+    return { ok: true, path: res.filePaths[0] };
+  });
+  ipcMain.handle('storage:test', async (_event, draft) => {
+    const merged = draft && typeof draft === 'object' ? mergeStoragePrefs(prefs, cleanPrefs(draft)) : prefs;
+    const candidate = { ...merged, storageKey: storageKey(merged) };
+    if (candidate.storageMode === 'none') return { ok: true, mode: 'none', message: 'Account cloud sync only.' };
+    try {
+      const backend = createStorageBackend(candidate);
+      if (!backend) return { ok: false, message: 'Enter a NAS folder path or remote server URL first.' };
+      const result = await backend.testConnection();
+      if (result.mode === 'remote' && result.role === 'owner') return { ok: true, ...result, ...(await adoptOwnedServer(candidate, result)) };
+      return { ok: true, ...result };
+    } catch (err) {
+      return { ok: false, message: err.message || 'Could not connect to storage target.' };
+    }
+  });
+  // A server you typed the owner key for (another computer's "Host storage server",
+  // say) becomes this account's server, so lectures back up there, unless the
+  // account already has a different one. Only for a key you gave, never one a
+  // server handed out when you signed up as a friend.
+  async function adoptOwnedServer(candidate, result) {
+    const url = String(candidate.storageUrl || '').replace(/\/+$/, '');
+    const key = candidate.storageKey;
+    const claimed = account?.claimedServer?.();
+    if (!claimed || !url || !key || key.startsWith('tnt-usr:') || prefs.storageUrl !== url || storageKey() !== key) return {};
+    // The account's own server at a new address (moved, or a name for it): it follows.
+    if (claimed.url && claimed.url !== url && claimed.key !== key) {
+      return { note: `Connected as owner. Lectures back up to ${claimed.name || claimed.url}, the server your account claimed.` };
+    }
+    if (claimed.url === url && claimed.key === key) return {};
+    const saved = await account.setClaimedServer({ url, name: result.serverName || '', key });
+    if (!saved?.ok) return {};
+    devices?.update({ claimedServerUrl: ownedServerUrl() });
+    library?.refresh();
+    return { note: 'Connected as owner. Your lectures back up here, from all your computers.' };
+  }
+
+  ipcMain.handle('storage:host-status', () => storageHostSnapshot());
+  ipcMain.handle('storage:regenerate-key', async () => {
+    prefs.storageHostKey = crypto.randomBytes(18).toString('base64url');
+    writePrefsFile();
+    await syncStorageHost();
+    return storageHostSnapshot();
+  });
+
+  function activeRemoteClient(overrideUrl = '') {
+    const url = String(overrideUrl || '').trim().replace(/\/+$/, '')
+      || (prefs.storageMode === 'remote' && prefs.storageUrl)
+      || (prefs.storageHostEnabled && storageHostState.url)
+      || (prefs.friendHostEnabled && friendHostState.url)
+      || '';
+    if (!url) return null;
+    let token = '';
+    if (overrideUrl) {
+      if (overrideUrl === prefs.storageUrl) token = storageKey();
+      else if (prefs.storageHostEnabled && overrideUrl === storageHostState.url) token = prefs.storageHostKey || '';
+      else if (prefs.friendHostEnabled && overrideUrl === friendHostState.url) token = prefs.friendHostKey || '';
+    } else {
+      token = (prefs.storageMode === 'remote' && prefs.storageUrl ? storageKey() : '')
+        || (prefs.storageHostEnabled ? prefs.storageHostKey : '')
+        || (prefs.friendHostEnabled ? prefs.friendHostKey : '');
+    }
+    return createRemoteStore(url, { token });
+  }
+
+  function serverUserId() {
+    return currentOwnerId();
+  }
+
+  const peerStoreFile = () => path.join(app.getPath('userData'), 'friends-peers.json');
+  function loadPeerStore() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(peerStoreFile(), 'utf8'));
+      return {
+        peers: parsed?.peers && typeof parsed.peers === 'object' ? parsed.peers : {},
+        serverTokens: parsed?.serverTokens && typeof parsed.serverTokens === 'object' ? parsed.serverTokens : {},
+        // Classes this computer asked to join ("<server url>|<shareId>"): only those
+        // are joined when a server says a request was approved.
+        joins: parsed?.joins && typeof parsed.joins === 'object' ? parsed.joins : {},
+      };
+    } catch {
+      return { peers: {}, serverTokens: {}, joins: {} };
+    }
+  }
+  function savePeerStore(data) {
+    try {
+      fs.mkdirSync(path.dirname(peerStoreFile()), { recursive: true });
+      fs.writeFileSync(peerStoreFile(), JSON.stringify(data, null, 2));
+    } catch {}
+  }
+
+  // This computer's token on a server; `register` signs up there if it has none
+  // (only for something the user did, never for a URL that just turned up).
+  async function ensureTokenOnServer(targetUrl, { register = true } = {}) {
+    const clean = String(targetUrl || '').trim().replace(/\/+$/, '');
+    if (!clean) return '';
+    if (clean === prefs.storageUrl && storageKey()) return storageKey();
+    if (prefs.storageHostEnabled && clean === storageHostState.url && prefs.storageHostKey) return prefs.storageHostKey;
+    if (prefs.friendHostEnabled && clean === friendHostState.url && prefs.friendHostKey) return prefs.friendHostKey;
+    const store = loadPeerStore();
+    if (store.serverTokens[clean]) return store.serverTokens[clean];
+    if (!register || !/^https?:\/\//i.test(clean)) return '';
+    const reg = await createRemoteStore(clean).registerUser({
+      userId: serverUserId(),
+      displayName: resolveAuthorName(),
+    });
+    if (reg?.token) {
+      store.serverTokens[clean] = reg.token;
+      savePeerStore(store);
+      return reg.token;
+    }
+    return '';
+  }
+
+  // This account's claimed server is kept in its user_metadata, owner key and all,
+  // so its other computers connect without asking the server. The Supabase sign-in
+  // token never goes to a storage server: anyone running one could use it as you.
+  function claimedKeyFor(url) {
+    const claimed = account?.claimedServer?.();
+    return claimed?.key && claimed.url === url ? claimed.key : '';
+  }
+
+  async function tryAccountOwnerUnlock(targetUrl) {
+    const clean = String(targetUrl || '').trim().replace(/\/+$/, '');
+    const key = claimedKeyFor(clean);
+    if (!clean || !key) return null;
+    try {
+      const res = await createRemoteStore(clean, { token: key }).getServerConfig();
+      if (res?.role !== 'owner') return null;
+      if (prefs.storageMode !== 'remote' || prefs.storageUrl !== clean || storageKey() !== key) {
+        await setPrefs({ storageMode: 'remote', storageUrl: clean, storageKey: key }, { bindKey: true });
+        send('prefs:updated', prefs);
+      }
+      return { ok: true, ownerKey: key, config: res.config, storage: res.storage };
+    } catch {
+      return null; // offline, or the key was changed on the server
+    }
+  }
+
+  // Keeps the account's record of its claimed server up to date (its name, or the
+  // key, for a server claimed before keys were kept there). Only for the URL the
+  // account already names: a server saying "you're the owner" isn't proof, and the
+  // account's other computers back up everything to the server named here.
+  // `config` is what the server said with this computer's key, as its owner.
+  async function rememberOwnedServer(config) {
+    const claimed = account?.claimedServer?.();
+    const key = storageKey();
+    if (!claimed || prefs.storageMode !== 'remote' || !prefs.storageUrl || !key) return;
+    if (claimed.url !== prefs.storageUrl || (claimed.key && claimed.key !== key)) return;
+    const name = config?.serverName || '';
+    if (claimed.key === key && (!name || claimed.name === name)) return;
+    await account.setClaimedServer({ url: prefs.storageUrl, name, key });
+    devices?.update({ claimedServerUrl: ownedServerUrl() });
+  }
+
+  let autoUnlockBusy = false;
+  let ownerChecked = ''; // the url|key already checked for rememberOwnedServer()
+  async function maybeAutoConnectClaimedServer() {
+    if (!prefs || autoUnlockBusy) return;
+    const claimed = account?.claimedServer?.();
+    if (!claimed) return;
+    autoUnlockBusy = true;
+    try {
+      if (claimed.url && claimed.key) {
+        // Never overwrite a user's explicit NAS folder or a different already-configured server.
+        const canAutoAttach = (prefs.storageMode === 'none' && !prefs.storageAutoOff)
+          || (prefs.storageMode === 'remote' && (!prefs.storageUrl || (prefs.storageUrl === claimed.url && storageKey() !== claimed.key)));
+        if (canAutoAttach) await tryAccountOwnerUnlock(claimed.url);
+      }
+      // The account names this computer's server but has no key for it yet (claimed
+      // before this version): checked once with this computer's key, then saved.
+      const mineNow = `${prefs.storageUrl}|${storageKey()}`;
+      if (prefs.storageMode === 'remote' && prefs.storageUrl && storageKey() && ownerChecked !== mineNow
+        && claimed.url === prefs.storageUrl && !claimed.key) {
+        ownerChecked = mineNow;
+        const res = await createRemoteStore(prefs.storageUrl, { token: storageKey() }).getServerConfig().catch(() => null);
+        if (res?.role === 'owner') await rememberOwnedServer(res.config);
+      }
+    } catch {
+      // Tried again on the next account change.
+    } finally {
+      autoUnlockBusy = false;
+    }
+  }
+
+  ipcMain.handle('storage:server-status', async (_event, url) => {
+    const client = activeRemoteClient(url);
+    if (!client) return { ok: false, message: 'Enter a remote server URL first.' };
+    try {
+      return await client.serverStatus();
+    } catch (err) {
+      return { ok: false, message: err.message || 'Could not reach storage server.' };
+    }
+  });
+
+  ipcMain.handle('storage:claim-server', async (_event, { url, claimCode, serverName } = {}) => {
+    const targetUrl = String(url || prefs.storageUrl || '').trim().replace(/\/+$/, '');
+    if (!targetUrl) return { ok: false, message: 'Enter the remote server URL first.' };
+    const client = createRemoteStore(targetUrl);
+    try {
+      const res = await client.claimServer({
+        claimCode,
+        ownerId: serverUserId(),
+        ownerName: resolveAuthorName(),
+        serverName,
+      });
+      await setPrefs({ storageMode: 'remote', storageUrl: targetUrl, storageKey: res.ownerKey }, { bindKey: true });
+      send('prefs:updated', prefs);
+      await account?.setClaimedServer?.({
+        url: targetUrl,
+        name: res.config?.serverName || serverName || '',
+        key: res.ownerKey,
+      });
+      devices?.update({ claimedServerUrl: ownedServerUrl() });
+      return { ok: true, ...res };
+    } catch (err) {
+      return { ok: false, message: err.message || 'Could not claim server.' };
+    }
+  });
+
+  ipcMain.handle('storage:account-auth', async (_event, url) => {
+    const targetUrl = String(url || prefs.storageUrl || '').trim().replace(/\/+$/, '');
+    if (!targetUrl) return { ok: false, message: 'Enter a remote server URL first.' };
+    if (!claimedKeyFor(targetUrl)) await account?.refreshUser?.();
+    const unlocked = await tryAccountOwnerUnlock(targetUrl);
+    if (!unlocked) return { ok: false, message: 'Your account hasn’t claimed this server, or it can’t be reached right now.' };
+    return unlocked;
+  });
+
+  ipcMain.handle('storage:register-friend', async (_event, url) => {
+    const targetUrl = String(url || prefs.storageUrl || '').trim().replace(/\/+$/, '');
+    if (!targetUrl) return { ok: false, message: 'Enter the remote server URL first.' };
+    // No key goes with it: the key in prefs is for the server set before, not this one.
+    const client = createRemoteStore(targetUrl);
+    try {
+      const res = await client.registerUser({ userId: serverUserId(), displayName: resolveAuthorName() });
+      await setPrefs({ storageMode: 'remote', storageUrl: targetUrl, storageKey: res.token }, { bindKey: true });
+      return { ok: true, ...res };
+    } catch (err) {
+      return { ok: false, message: err.message || 'Could not register on storage server.' };
+    }
+  });
+
+  ipcMain.handle('storage:server-config', async () => {
+    const client = activeRemoteClient();
+    if (!client) return { ok: false, message: 'No remote server configured.' };
+    try {
+      const res = await client.getServerConfig();
+      if (res?.role === 'owner' && prefs.storageMode === 'remote' && client.origin === prefs.storageUrl) {
+        rememberOwnedServer(res.config).catch(() => {});
+      } else if (res?.role !== 'owner' && prefs.storageUrl) {
+        const unlocked = await tryAccountOwnerUnlock(prefs.storageUrl);
+        if (unlocked) return { ok: true, role: 'owner', config: unlocked.config, storage: unlocked.storage };
+      }
+      return { ok: true, ...res };
+    } catch (err) {
+      const unlocked = await tryAccountOwnerUnlock(client.origin);
+      if (unlocked) return { ok: true, role: 'owner', config: unlocked.config, storage: unlocked.storage };
+      return { ok: false, message: err.message || 'Could not load server settings.' };
+    }
+  });
+
+  ipcMain.handle('storage:update-server-config', async (_event, patch) => {
+    let client = activeRemoteClient();
+    if (!client) return { ok: false, message: 'No remote server configured.' };
+    try {
+      return { ok: true, ...(await client.updateServerConfig(patch || {})) };
+    } catch (err) {
+      if (err.status === 403 && (await tryAccountOwnerUnlock(client.origin))) {
+        client = activeRemoteClient();
+        try {
+          return { ok: true, ...(await client.updateServerConfig(patch || {})) };
+        } catch (again) {
+          return { ok: false, message: again.message || 'Could not save server rules.' };
+        }
+      }
+      return { ok: false, message: err.message || 'Could not save server rules.' };
+    }
+  });
+
+  // Joins a class a server says this computer was let into, if this computer asked
+  // that server for that class. The invite's own server address is replaced by the
+  // one asked, so a server can't send your recordings somewhere else.
+  async function joinApproved(store, url, shareId, invite) {
+    const key = `${url}|${shareId}`;
+    if (!store.joins[key]) return false;
+    const parsed = decodeClassInvite(invite);
+    if (!parsed || parsed.shareId !== String(shareId || '').toLowerCase()) return false;
+    const res = await library.joinSharedClass({ ...parsed, storageUrl: url }).catch(() => null);
+    if (!res?.ok) return false;
+    delete store.joins[key];
+    savePeerStore(store);
+    return true;
+  }
+
+  ipcMain.handle('friends:status', async () => {
+    const ownClient = activeRemoteClient();
+    const ownUrl = ownClient?.origin || '';
+    const store = loadPeerStore();
+    // Your own server and the ones you signed up on. A friend's server URL comes
+    // from them, so it's only contacted when you do something with that friend.
+    const serverUrls = [...new Set([
+      ...(ownUrl ? [ownUrl] : []),
+      ...Object.keys(store.serverTokens),
+    ])];
+
+    const hostMeta = {
+      hasOwnServer: Boolean(ownUrl),
+      friendHostEnabled: Boolean(prefs.friendHostEnabled),
+      friendHostUrl: friendHostState.url || '',
+      friendHostError: friendHostState.error || '',
+      storageHostEnabled: Boolean(prefs.storageHostEnabled),
+    };
+
+    if (!serverUrls.length) {
+      return {
+        ok: true,
+        connected: false,
+        ...hostMeta,
+        me: { userId: serverUserId(), displayName: resolveAuthorName(), friendCode: '' },
+        friends: [],
+        incoming: [],
+        outgoing: [],
+        joinIncoming: [],
+        joinOutgoing: [],
+        friendCard: '',
+      };
+    }
+
+    let primaryMe = null;
+    let fallbackMe = null;
+    let fallbackUrl = '';
+    const friendsMap = new Map();
+    const incoming = [];
+    const outgoing = [];
+    const joinIncoming = [];
+    const joinOutgoing = [];
+
+    for (const url of serverUrls) {
+      try {
+        const token = await ensureTokenOnServer(url, { register: false });
+        if (!token) continue;
+        const c = createRemoteStore(url, { token });
+        const [fData, jData] = await Promise.all([
+          c.listFriends(),
+          c.listJoinRequests().catch(() => ({ incoming: [], outgoing: [] })),
+        ]);
+        if (url === ownUrl && fData?.me) primaryMe = fData.me;
+        else if (!fallbackMe && fData?.me?.friendCode) {
+          fallbackMe = fData.me;
+          fallbackUrl = url;
+        }
+        for (const f of fData?.friends || []) {
+          const targetServer = f.peerServerUrl || url;
+          store.peers[f.userId] = { userId: f.userId, displayName: f.displayName, friendCode: f.friendCode, serverUrl: targetServer };
+          if (!friendsMap.has(f.userId)) friendsMap.set(f.userId, { ...f, serverUrl: targetServer });
+        }
+        for (const req of fData?.incoming || []) incoming.push({ ...req, serverUrl: url });
+        for (const req of fData?.outgoing || []) outgoing.push({ ...req, serverUrl: url });
+        for (const req of jData?.incoming || []) joinIncoming.push({ ...req, serverUrl: url });
+        for (const req of jData?.outgoing || []) {
+          if (req.status === 'approved' && req.invite) {
+            // Cleared from the server only once joined, so an approval isn't lost.
+            if (await joinApproved(store, url, req.shareId, req.invite)) await c.dismissJoinRequest(req.id).catch(() => {});
+          } else if (req.status === 'pending') {
+            joinOutgoing.push({ ...req, serverUrl: url });
+          }
+        }
+      } catch {
+        // Keep aggregating across reachable peer servers.
+      }
+    }
+    savePeerStore(store);
+
+    const activeMe = primaryMe || fallbackMe;
+    const cardUrl = primaryMe ? ownUrl : fallbackUrl;
+    const friendCard = cardUrl && activeMe
+      ? encodeFriendCard({
+        storageUrl: cardUrl,
+        userId: activeMe.userId,
+        displayName: activeMe.displayName,
+        friendCode: activeMe.friendCode,
+      })
+      : '';
+    return {
+      ok: true,
+      connected: Boolean(serverUrls.length),
+      ...hostMeta,
+      origin: ownUrl || fallbackUrl,
+      me: activeMe || { userId: serverUserId(), displayName: resolveAuthorName(), friendCode: '' },
+      friends: [...friendsMap.values()],
+      incoming,
+      outgoing,
+      joinIncoming,
+      joinOutgoing,
+      friendCard,
+    };
+  });
+
+  ipcMain.handle('friends:request', async (_event, input) => {
+    const parsed = decodeFriendCard(input);
+    if (!parsed) return { ok: false, message: 'Enter a friend code or friend invite card.' };
+    try {
+      const ownUrl = activeRemoteClient()?.origin || '';
+      const targetUrl = parsed.storageUrl || ownUrl;
+      if (!targetUrl) return { ok: false, message: 'Paste a tnt-friend:... card or configure a Remote Server first.' };
+      // Never overwrite the caller's own storage server prefs — store a peer token cleanly!
+      const token = await ensureTokenOnServer(targetUrl);
+      const client = createRemoteStore(targetUrl, { token });
+      const res = await client.requestFriend({
+        friendCode: parsed.friendCode,
+        targetUserId: parsed.userId,
+        fromServerUrl: ownUrl,
+      });
+      const f = res?.friendship;
+      if (f) {
+        const otherId = f.fromId === serverUserId() ? f.toId : f.fromId;
+        const store = loadPeerStore();
+        store.peers[otherId] = {
+          userId: otherId,
+          displayName: parsed.displayName || f.toName || 'Friend',
+          friendCode: parsed.friendCode || '',
+          serverUrl: targetUrl,
+        };
+        savePeerStore(store);
+      }
+      return { ok: true, ...res };
+    } catch (err) {
+      return { ok: false, message: err.message || 'Could not send friend request.' };
+    }
+  });
+
+  ipcMain.handle('friends:respond', async (_event, { id, action, serverUrl } = {}) => {
+    const targetUrl = serverUrl || activeRemoteClient()?.origin;
+    if (!targetUrl) return { ok: false, message: 'No remote server available.' };
+    try {
+      const token = await ensureTokenOnServer(targetUrl);
+      await createRemoteStore(targetUrl, { token }).respondFriend(id, action);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, message: err.message || 'Could not respond to friend request.' };
+    }
+  });
+
+  ipcMain.handle('friends:remove', async (_event, { id, serverUrl } = {}) => {
+    const friendId = typeof id === 'object' ? id.id : id;
+    const store = loadPeerStore();
+    const targetUrl = serverUrl || store.peers[friendId]?.serverUrl || activeRemoteClient()?.origin;
+    delete store.peers[friendId];
+    savePeerStore(store);
+    if (!targetUrl) return { ok: true };
+    try {
+      const token = await ensureTokenOnServer(targetUrl);
+      await createRemoteStore(targetUrl, { token }).removeFriend(friendId);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, message: err.message };
+    }
+  });
+
+  ipcMain.handle('friends:classes', async (_event, { friendId, serverUrl } = {}) => {
+    const fid = typeof friendId === 'string' ? friendId : friendId?.friendId;
+    const store = loadPeerStore();
+    const targetUrl = serverUrl || store.peers[fid]?.serverUrl || activeRemoteClient()?.origin;
+    if (!targetUrl) return { ok: false, classes: [], message: 'No storage server known for this friend.' };
+    try {
+      const token = await ensureTokenOnServer(targetUrl);
+      const res = await createRemoteStore(targetUrl, { token }).getFriendClasses(fid);
+      return { ok: true, serverUrl: targetUrl, classes: res?.classes || [] };
+    } catch (err) {
+      return { ok: false, classes: [], message: err.message || 'Could not load friend classes.' };
+    }
+  });
+
+  ipcMain.handle('friends:request-join', async (_event, { shareId, serverUrl } = {}) => {
+    const sid = typeof shareId === 'string' ? shareId : shareId?.shareId;
+    const targetUrl = String(serverUrl || activeRemoteClient()?.origin || '').trim().replace(/\/+$/, '');
+    if (!targetUrl) return { ok: false, message: 'No storage server specified.' };
+    try {
+      const token = await ensureTokenOnServer(targetUrl);
+      const store = loadPeerStore();
+      store.joins[`${targetUrl}|${String(sid || '').toLowerCase()}`] = true;
+      savePeerStore(store);
+      const res = await createRemoteStore(targetUrl, { token }).requestJoinClass(sid);
+      if (res?.status === 'approved' && res.invite) {
+        await joinApproved(loadPeerStore(), targetUrl, String(sid || '').toLowerCase(), res.invite);
+      }
+      return { ok: true, ...res };
+    } catch (err) {
+      return { ok: false, message: err.message || 'Could not request to join class.' };
+    }
+  });
+
+  ipcMain.handle('friends:respond-join', async (_event, { reqId, action, serverUrl } = {}) => {
+    const targetUrl = serverUrl || activeRemoteClient()?.origin;
+    if (!targetUrl) return { ok: false, message: 'Not connected to a remote server.' };
+    try {
+      const token = await ensureTokenOnServer(targetUrl);
+      const res = await createRemoteStore(targetUrl, { token }).respondJoinRequest(reqId, action);
+      if (action === 'approve' && res?.request?.shareId) {
+        await library.ensureClassSharedByShareId(res.request.shareId).catch(() => {});
+      }
+      return { ok: true, ...res };
+    } catch (err) {
+      return { ok: false, message: err.message || 'Could not respond to join request.' };
+    }
+  });
   ipcMain.on('library:closing', (event, request) => {
     try {
       for (const id of Array.isArray(request?.remove) ? request.remove : []) library.remove(id);
@@ -769,16 +1626,47 @@ app.whenReady().then(() => {
   devices = createDevices({
     dataDir: userData,
     getClient: () => account?.client,
-    onChange: (list) => send('devices:status', list),
+    onChange: (list) => {
+      send('devices:status', list);
+      // Another computer claimed a server this one hasn't heard of: read the account again.
+      const peerServerUrl = list?.devices?.find((d) => d.claimedServerUrl)?.claimedServerUrl;
+      if (peerServerUrl && peerServerUrl !== account?.claimedServer?.()?.url && !askedAbout.has(peerServerUrl)) {
+        askedAbout.add(peerServerUrl);
+        account?.refreshUser?.();
+      }
+    },
     onSignal: (message) => send('devices:signal', message),
   });
-  devices.update({ sharing: prefs.shareEngine });
+  const askedAbout = new Set(); // claimed-server urls already looked up in the account
+  devices.update({ sharing: prefs.shareEngine, claimedServerUrl: '' });
   publishSpecs(null, '');
   library = createLibrary({
     dataDir: path.join(userData, 'lectures'),
     getClient: () => account?.client,
-    onChange: (status) => send('library:status', status),
+    // Where this account's own lectures are backed up: a folder, or the server this
+    // account claimed. Never a friend's server, even one that takes backups.
+    getStorage: () => {
+      const configured = prefs?.storageMode === 'remote' && !ownedServerUrl() ? null : createStorageBackend({ ...prefs, storageKey: storageKey() });
+      if (configured) return configured;
+      if (prefs?.storageHostEnabled && storageServer) {
+        return createStorageBackend({ storageMode: 'folder', storageFolder: activeHostRoot() });
+      }
+      return null;
+    },
+    getAuthor: () => ({ name: resolveAuthorName() }),
+    getWriterKeys: () => account?.writerKeys?.() || [],
+    getHostInfo: () => activeShareHostSnapshot(),
+    onChange: (status) => {
+      send('library:status', status);
+      const allow = status?.classes ? sharedClassAllowList(status.classes) : null;
+      if (allow) {
+        storageServer?.updateConfig({ allowedShareIds: allow });
+        friendServer?.updateConfig({ allowedShareIds: allow });
+      }
+    },
   });
+  syncStorageHost();
+  syncFriendHost();
   account = createAccount({
     dataDir: path.join(userData, 'account'),
     configFile: path.join(__dirname, 'account-config.json'),
@@ -791,6 +1679,9 @@ app.whenReady().then(() => {
       if (next.state === 'signed-in' || next.state === 'new-password') {
         library.start(next.user.id);
         devices.start(next.user.id);
+        maybeAutoConnectClaimedServer();
+        devices.update({ claimedServerUrl: ownedServerUrl() });
+        if (!account.writerKeys().length) account.ensureWriterKey().then((key) => key && library.refresh());
       } else if (next.state !== 'loading') {
         library.stop();
         devices.stop();
@@ -821,6 +1712,8 @@ app.on('will-quit', () => {
   ai?.stopAll();
   account?.stop();
   devices?.stop();
+  storageServer?.close();
+  friendServer?.close();
   if (server) {
     const { proc } = server;
     server = null;

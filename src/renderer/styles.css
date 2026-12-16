@@ -1261,9 +1261,11 @@ p.help:empty { display: none; }
   border-radius: 7px;
   color: var(--muted);
   font-size: 13px;
+  white-space: nowrap;
   cursor: pointer;
   transition: color 160ms, transform 120ms var(--ease-out);
 }
+.segmented.compact label { padding: 0 8px; font-size: 12px; }
 .segmented label:active { transform: scale(0.95); }
 .segmented input { position: absolute; inset: 0; margin: 0; opacity: 0; cursor: pointer; }
 .segmented label:has(input:checked) { color: var(--text); font-weight: 500; }
@@ -1351,7 +1353,7 @@ p.help:empty { display: none; }
 .branch-list:empty { display: none; }
 .branch {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-columns: auto minmax(0, 1fr);
   align-items: center;
   gap: 2px 10px;
   padding: 10px 14px;
@@ -1363,12 +1365,21 @@ p.help:empty { display: none; }
 .branch:has(input:checked) { background: color-mix(in oklab, var(--ink) 6%, transparent); }
 .branch:has(input:disabled) { cursor: default; }
 .branch input { grid-row: span 2; margin: 0; accent-color: var(--ink); }
-.branch-name { overflow: hidden; font: 13px/1.5 var(--mono); text-overflow: ellipsis; white-space: nowrap; }
-.branch-tag { color: var(--muted); font-size: 12px; white-space: nowrap; }
+.branch-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.branch-name { min-width: 0; overflow: hidden; font: 13px/1.5 var(--mono); text-overflow: ellipsis; white-space: nowrap; }
+.branch-tag { margin-left: auto; color: var(--muted); font-size: 12px; white-space: nowrap; }
+.branch-tag:empty { display: none; }
 .branch-tag.current { color: var(--ok); font-weight: 600; }
 .branch-tag.warn { color: var(--warn-text); }
+.branch-star { width: 26px; height: 26px; color: var(--muted); }
+.branch-head .branch-star { margin-right: -4px; }
+.branch-tag:empty + .branch-star { margin-left: auto; }
+.branch-star[aria-pressed="true"] { color: var(--warn); }
+.branch-star[aria-pressed="true"] .i { fill: currentColor; }
+.custom-branch-box { margin-top: 10px; }
+.custom-branch-box .input { font: 13px/1.4 var(--mono); }
 .branch-meta {
-  grid-column: 2 / -1;
+  grid-column: 2;
   overflow: hidden;
   color: var(--muted);
   font-size: 12px;
@@ -1591,3 +1602,30 @@ p.help:empty { display: none; }
   .file-name { display: none; }
   .seek { width: 90px; flex-basis: 90px; }
 }
+
+/* Long-term NAS / remote storage controls inside Settings */
+.field-block { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }
+#display-name-input { flex: none; font: inherit; font-size: 13.5px; }
+.storage-sub { display: flex; flex-direction: column; gap: 8px; margin-top: 12px; }
+.storage-sub .label,
+.storage-host-panel .label { font-size: 12.5px; }
+.input-row { display: flex; gap: 6px; align-items: center; }
+.input-row .input { flex: 1; min-width: 0; }
+.remote-actions-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.storage-host-row { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
+.storage-host-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--sunken);
+}
+.host-meta-grid { display: grid; grid-template-columns: 92px 1fr; gap: 10px; }
+.host-meta-grid > div { display: flex; flex-direction: column; gap: 6px; }
+.storage-test-note[data-kind="ok"],
+#storage-host-status[data-kind="ok"] { color: var(--ok); }
+.storage-test-note[data-kind="warn"],
+#storage-host-status[data-kind="warn"] { color: var(--warn-text); }

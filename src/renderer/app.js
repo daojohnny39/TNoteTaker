@@ -1292,18 +1292,30 @@ let prefs = {
   engineDevice: '',
   engineDeviceName: '',
   shareEngine: true,
+  preferRemoteGpu: false,
   advancedSettings: false,
   notesEnabled: true,
   notesProvider: '',
   transcriptOpen: true,
   transcriptWidth: 380,
   noteFont: 'playpen',
+  displayName: '',
+  storageMode: 'none',
+  storageFolder: '',
+  storageUrl: '',
+  storageKey: '',
+  storageHostEnabled: false,
+  storageHostPort: 47832,
+  storageHostDir: '',
+  storageHostKey: '',
+  storageSharePolicy: 'shared-classes',
+  starredBranches: [],
 };
 
 // Saved lectures (the Lectures section below): the list from the main process,
 // which screen is showing, and the lecture on screen. A lecture's `id` stays
 // null until there's something worth saving.
-let library = { ready: false, lectures: [], used: 0, quota: 50 * 1024 * 1024, sync: { state: 'idle', message: '' } };
+let library = { ready: false, lectures: [], classes: [], preferredPrimary: [], used: 0, quota: 50 * 1024 * 1024, sync: { state: 'idle', message: '' } };
 let currentView = 'home'; // 'home' | 'lecture'
 const newLectureState = () => ({
   id: null,
@@ -1311,6 +1323,8 @@ const newLectureState = () => ({
   classId: null, // the class it's in (it may be gone: then it's in none)
   from: null, // the home screen's place it was opened from (see backPlace())
   recordWhenReady: false, // Record was pressed on a class before the speech model was ready
+  readOnly: false, // opened from another classmate's shared contribution
+  authorName: '',
   created: new Date(),
   dirty: false, // changed since the last save that worked
   timer: null,
@@ -1713,7 +1727,12 @@ function playStartupFile() {
   startFile(name, data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength), { muted });
 }
 
-recordBtn.addEventListener('click', () => (mode === 'idle' ? startMic() : stopInput()));
+recordBtn.addEventListener('click', () => {
+  if (mode !== 'idle') stopInput();
+  // A classmate's lecture isn't yours to add to: Record starts your own, in its class.
+  else if (lecture.readOnly) newLecture({ classId: lecture.classId, record: true });
+  else startMic();
+});
 // A file picked here opens as a new lecture in `fileClass`: the class the
 // student was in when they asked for the picker.
 let fileClass = null;
@@ -1817,9 +1836,52 @@ async function openTranscript(name, text, { classId = null } = {}) {
 // Transcript actions: copy, save, clear (with undo).
 
 let copyTimer = null;
+function execCommandCopy(str) {
+  const active = document.activeElement;
+  const ta = document.createElement('textarea');
+  ta.value = str;
+  ta.setAttribute('readonly', '');
+  ta.className = 'sr-only';
+  document.body.appendChild(ta);
+  ta.select();
+  ta.setSelectionRange(0, str.length);
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } finally {
+    ta.remove();
+    if (active && active.isConnected) active.focus({ preventScroll: true });
+  }
+  return ok;
+}
+
+async function writeClipboard(text) {
+  const str = String(text ?? '');
+  if (!str) throw new Error('Nothing to copy');
+  if (window.tnt?.copyText) {
+    try {
+      const res = await window.tnt.copyText(str);
+      if (res !== false && res?.ok !== false) return;
+    } catch {
+      // Fall through to web clipboard and selection copy fallbacks.
+    }
+  }
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(str);
+      return;
+    }
+  } catch {
+    // Fall through to legacy selection copy.
+  }
+  if (!execCommandCopy(str)) {
+    throw new Error('Clipboard write failed');
+  }
+}
+
 copyBtn.addEventListener('click', async () => {
   try {
-    await navigator.clipboard.writeText(transcript.plainText());
+    await writeClipboard(transcript.plainText());
   } catch (err) {
     showNotice(`Couldn't copy the transcript: ${err.message}`);
     return;
@@ -2334,6 +2396,7 @@ const settingsOpen = () => settings.classList.contains('open');
 function openSettings(section) {
   if (!signedIn()) return;
   if (!settingsOpen()) {
+    closeMenus({ focus: false });
     focusBeforeSettings = document.activeElement;
     settings.inert = false;
     settings.classList.add('open');
@@ -2347,6 +2410,7 @@ function openSettings(section) {
     refreshAccounts();
     renderLoginSettings();
     renderEngine();
+    loadRemoteOwnerRules();
   }
   if (section) $(section).scrollIntoView({ block: 'start', behavior: scrollBehavior() });
 }
@@ -2365,10 +2429,38 @@ function closeSettings() {
   back.focus({ preventScroll: true });
 }
 
+const CUSTOM_BRANCH_VALUE = '__custom__';
+let customBranchMode = false;
+
+function nightlyBranchName(branches = []) {
+  if (branches.some((b) => b.name === 'release-nightly')) return 'release-nightly';
+  if (branches.some((b) => b.name === 'nightly')) return 'nightly';
+  return 'release-nightly';
+}
+
+const isBuiltinBranch = (name, nightlyName) => name === DEFAULT_BRANCH || name === nightlyName || name === 'nightly' || name === 'release-nightly';
+
+const starredBranchList = () => (Array.isArray(prefs.starredBranches) ? prefs.starredBranches : []);
+
+function toggleStarBranch(name) {
+  const clean = String(name || '').trim();
+  const nightly = nightlyBranchName(branchInfo?.branches);
+  if (!clean || clean.startsWith('-') || /\s/.test(clean) || isBuiltinBranch(clean, nightly)) return;
+  const currentStars = starredBranchList();
+  const exists = currentStars.includes(clean);
+  const next = exists ? currentStars.filter((b) => b !== clean) : [...currentStars, clean];
+  if (!exists) {
+    pickedBranch = clean;
+    customBranchMode = false;
+  }
+  setPrefs({ starredBranches: next });
+}
+
 async function loadBranches() {
   const request = ++branchesRequest;
   branchInfo = null;
   pickedBranch = null;
+  customBranchMode = false;
   renderBranches();
   let info;
   try {
@@ -2382,32 +2474,42 @@ async function loadBranches() {
   renderBranches();
 }
 
-function branchRow({ name, date, subject, local }, current) {
+function branchRow({ value, label, name, date, subject, local, custom, starred }, current) {
   const row = document.createElement('label');
   row.className = 'branch';
   const input = document.createElement('input');
   input.type = 'radio';
   input.name = 'branch';
-  input.value = name;
-  input.checked = name === pickedBranch;
-  input.disabled = Boolean(local);
+  input.value = value;
+  input.checked = value === CUSTOM_BRANCH_VALUE ? customBranchMode : !customBranchMode && value === pickedBranch;
+  input.disabled = Boolean(local && value !== CUSTOM_BRANCH_VALUE);
   input.addEventListener('change', () => {
-    pickedBranch = name;
+    if (value === CUSTOM_BRANCH_VALUE) {
+      customBranchMode = true;
+      renderCustomBranchBox();
+      $('custom-branch-input').focus();
+    } else {
+      customBranchMode = false;
+      pickedBranch = value;
+      renderCustomBranchBox();
+    }
     renderSwitch();
   });
 
   const nameEl = document.createElement('span');
   nameEl.className = 'branch-name';
-  nameEl.textContent = name;
-  nameEl.title = name;
+  nameEl.textContent = label || name;
+  nameEl.title = name || label;
 
   const tag = document.createElement('span');
   tag.className = 'branch-tag';
-  if (name === current) {
+  if (value !== CUSTOM_BRANCH_VALUE && name === current) {
     tag.textContent = 'Current';
     tag.classList.add('current');
   } else if (name === DEFAULT_BRANCH) {
     tag.textContent = 'Default';
+  } else if (custom) {
+    tag.textContent = starred ? 'Starred' : 'Custom';
   }
   // Only the current branch can be missing from GitHub's list.
   const deleted = local && update.state === 'missing' && update.gone && update.branch === name;
@@ -2416,39 +2518,142 @@ function branchRow({ name, date, subject, local }, current) {
     tag.classList.add('warn');
   }
 
+  const head = document.createElement('span');
+  head.className = 'branch-head';
+  head.append(nameEl, tag);
+
   const meta = document.createElement('span');
   meta.className = 'branch-meta';
-  if (deleted) meta.textContent = `Deleted on GitHub (usually after merging), so no more updates come. Switch to ${DEFAULT_BRANCH}.`;
-  else if (local) meta.textContent = 'Only on this computer, so there are no updates to get.';
-  else meta.textContent = `${subject} · ${date}`;
+  if (value === CUSTOM_BRANCH_VALUE) {
+    meta.textContent = 'Type or pick a branch, then star it to save here';
+  } else if (deleted) {
+    meta.textContent = `Deleted on GitHub (usually after merging), so no more updates come. Switch to ${DEFAULT_BRANCH}.`;
+  } else if (local) {
+    meta.textContent = 'Only on this computer, so there are no updates to get.';
+  } else if (subject) {
+    meta.textContent = name && label && label !== name ? `${name} · ${subject} · ${date}` : `${subject} · ${date}`;
+  } else {
+    meta.textContent = name ? `Switch to GitHub branch ${name}` : '';
+  }
   meta.title = meta.textContent;
 
-  row.append(input, nameEl, tag, meta);
+  if (custom && name) {
+    const starBtn = document.createElement('button');
+    starBtn.type = 'button';
+    starBtn.className = 'icon-btn small branch-star';
+    starBtn.setAttribute('aria-pressed', String(Boolean(starred)));
+    starBtn.setAttribute('aria-label', starred ? `Remove ${name} from starred branches` : `Star ${name} to keep as an option`);
+    starBtn.title = starred ? 'Remove from saved branches' : 'Star branch to keep it as an option';
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'i');
+    svg.setAttribute('aria-hidden', 'true');
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    use.setAttribute('href', '#i-star');
+    svg.append(use);
+    starBtn.append(svg);
+    starBtn.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleStarBranch(name);
+    });
+    head.append(starBtn);
+  }
+  row.append(input, head, meta);
   return row;
+}
+
+function renderCustomBranchBox() {
+  const box = $('custom-branch-box');
+  box.hidden = !customBranchMode;
+  const typed = $('custom-branch-input').value.trim();
+  const nightly = nightlyBranchName(branchInfo?.branches);
+  const canStar = Boolean(typed && !typed.startsWith('-') && !/\s/.test(typed) && !isBuiltinBranch(typed, nightly));
+  const starred = canStar && starredBranchList().includes(typed);
+  const starBtn = $('custom-branch-star');
+  starBtn.disabled = !canStar;
+  starBtn.setAttribute('aria-pressed', String(starred));
+  starBtn.title = starred ? 'Remove from saved branches' : 'Star this branch to keep it as an option';
 }
 
 function renderBranches() {
   const note = $('branch-note');
   if (!branchInfo) {
     branchList.replaceChildren();
+    $('custom-branch-box').hidden = true;
     note.textContent = 'Loading branches from GitHub…';
     renderSwitch();
     return;
   }
   const { current, branches, message } = branchInfo;
-  const rows = [...branches];
-  // A branch that was never pushed, or was deleted from GitHub, still shows as current.
-  if (current && !rows.some((b) => b.name === current)) rows.unshift({ name: current, local: true });
+  const byName = new Map(branches.map((b) => [b.name, b]));
+  const nightlyName = nightlyBranchName(branches);
+  const rows = [];
+
+  const mainInfo = byName.get(DEFAULT_BRANCH);
+  rows.push({ value: DEFAULT_BRANCH, label: 'Main', name: DEFAULT_BRANCH, date: mainInfo?.date || '', subject: mainInfo?.subject || '' });
+
+  const nightlyInfo = byName.get(nightlyName);
+  rows.push({ value: nightlyName, label: 'Nightly', name: nightlyName, date: nightlyInfo?.date || '', subject: nightlyInfo?.subject || '' });
+
+  const addedCustom = new Set();
+  for (const name of starredBranchList()) {
+    if (isBuiltinBranch(name, nightlyName) || addedCustom.has(name)) continue;
+    addedCustom.add(name);
+    const info = byName.get(name);
+    const isCurrentLocalOnly = current === name && !info;
+    rows.push({
+      value: name,
+      label: name,
+      name,
+      date: info?.date || '',
+      subject: info?.subject || '',
+      local: isCurrentLocalOnly,
+      custom: true,
+      starred: true,
+    });
+  }
+
+  if (current && !isBuiltinBranch(current, nightlyName) && !addedCustom.has(current)) {
+    const info = byName.get(current);
+    rows.push({
+      value: current,
+      label: current,
+      name: current,
+      date: info?.date || '',
+      subject: info?.subject || '',
+      local: !info,
+      custom: true,
+      starred: false,
+    });
+  }
+
+  rows.push({ value: CUSTOM_BRANCH_VALUE, label: 'Custom', name: '' });
+
+  $('known-branches').replaceChildren(
+    ...branches.map((b) => {
+      const opt = document.createElement('option');
+      opt.value = b.name;
+      return opt;
+    }),
+  );
+
   branchList.replaceChildren(...rows.map((row) => branchRow(row, current)));
+  renderCustomBranchBox();
 
   if (message) note.textContent = message;
-  else if (branches.length <= 1) note.textContent = `Only ${DEFAULT_BRANCH} is on GitHub. Push a branch and it shows up here.`;
   else note.textContent = '';
   renderSwitch();
 }
 
+function selectedTargetBranch() {
+  if (!customBranchMode) return pickedBranch;
+  const typed = $('custom-branch-input').value.trim();
+  return typed && !typed.startsWith('-') && !/\s/.test(typed) ? typed : null;
+}
+
 function renderSwitch() {
-  const target = branchInfo && pickedBranch && pickedBranch !== branchInfo.current ? pickedBranch : null;
+  const chosen = selectedTargetBranch();
+  const target = branchInfo && chosen && chosen !== branchInfo.current ? chosen : null;
   const busy = codeLocked();
   switchBtn.textContent = target ? `Switch to ${target}` : 'Switch';
   switchBtn.disabled = !target || busy || isTranscribing();
@@ -2469,8 +2674,16 @@ branchBadge.addEventListener('click', () => {
 $('settings-close').addEventListener('click', closeSettings);
 scrim.addEventListener('click', closeSettings);
 $('refresh-branches').addEventListener('click', loadBranches);
+$('custom-branch-input').addEventListener('input', () => {
+  renderCustomBranchBox();
+  renderSwitch();
+});
+$('custom-branch-star').addEventListener('click', () => {
+  toggleStarBranch($('custom-branch-input').value.trim());
+});
 switchBtn.addEventListener('click', () => {
-  if (pickedBranch) switchBranch(pickedBranch);
+  const target = selectedTargetBranch();
+  if (target) switchBranch(target);
 });
 
 window.addEventListener('keydown', (event) => {
@@ -2478,7 +2691,7 @@ window.addEventListener('keydown', (event) => {
     closeSettings();
   } else if (event.key === ',' && (event.metaKey || event.ctrlKey)) {
     event.preventDefault();
-    if (classDialogOpen()) return;
+    if (classDialogOpen() || shareDialogOpen() || friendsDialogOpen()) return;
     settingsOpen() ? closeSettings() : openSettings();
   }
 });
@@ -2503,14 +2716,71 @@ function applyNoteFont() {
   board.restyle();
 }
 let shownAdvanced = null; // which Settings view is on screen: true for advanced
+let storageHostStatus = { enabled: false, running: false, url: '', port: 47832, error: '', ownerKey: '' };
+
+function renderStoragePrefs() {
+  const mode = prefs.storageMode || 'none';
+  for (const input of document.querySelectorAll('input[name="storage-mode"]')) input.checked = input.value === mode;
+  $('storage-folder-box').hidden = mode !== 'folder';
+  $('storage-remote-box').hidden = mode !== 'remote';
+  if (document.activeElement !== $('display-name-input')) $('display-name-input').value = prefs.displayName || '';
+  if (document.activeElement !== $('storage-folder-input')) $('storage-folder-input').value = prefs.storageFolder || '';
+  if (document.activeElement !== $('storage-url-input')) $('storage-url-input').value = prefs.storageUrl || '';
+  // A key saved for another URL isn't used for this one (main.js), so it isn't shown.
+  if (document.activeElement !== $('storage-key-input')) {
+    $('storage-key-input').value = prefs.storageKeyUrl === prefs.storageUrl ? prefs.storageKey || '' : '';
+  }
+
+  const hostOn = Boolean(prefs.storageHostEnabled);
+  $('storage-host-toggle').checked = hostOn;
+  $('storage-host-panel').hidden = !hostOn;
+  if (document.activeElement !== $('storage-host-dir-input')) $('storage-host-dir-input').value = prefs.storageHostDir || '';
+  if (document.activeElement !== $('storage-host-port-input')) $('storage-host-port-input').value = String(prefs.storageHostPort || 47832);
+  $('storage-host-key-input').value = storageHostStatus.ownerKey || prefs.storageHostKey || '';
+  const policy = prefs.storageSharePolicy || 'shared-classes';
+  for (const input of document.querySelectorAll('input[name="storage-policy"]')) input.checked = input.value === policy;
+  renderStorageHostStatus(storageHostStatus);
+}
+
+function renderStorageHostStatus(next) {
+  if (next) storageHostStatus = next;
+  const el = $('storage-host-status');
+  if (!el) return;
+  if (!prefs.storageHostEnabled) {
+    el.textContent = '';
+    el.dataset.kind = '';
+    return;
+  }
+  if (storageHostStatus.running && storageHostStatus.url) {
+    const policyLabel = {
+      'owner-only': 'Only your own devices',
+      'shared-classes': 'Your devices + classmates in shared classes',
+      'anyone-with-key': 'Anyone invited to shared classes',
+    }[prefs.storageSharePolicy || 'shared-classes'] || '';
+    el.textContent = `Listening on ${storageHostStatus.url} · ${policyLabel}`;
+    el.dataset.kind = 'ok';
+  } else if (storageHostStatus.error) {
+    el.textContent = `Server couldn’t start: ${storageHostStatus.error}`;
+    el.dataset.kind = 'warn';
+  } else {
+    el.textContent = 'Starting storage server…';
+    el.dataset.kind = '';
+  }
+  if (storageHostStatus.ownerKey && !$('storage-host-key-input').value) {
+    $('storage-host-key-input').value = storageHostStatus.ownerKey;
+  }
+}
 
 function renderPrefs() {
   for (const input of themeInputs) input.checked = input.value === prefs.theme;
   $('stats-toggle').checked = prefs.showStats;
   $('voices-toggle').checked = prefs.filterVoices !== false;
   $('share-toggle').checked = prefs.shareEngine !== false;
+  $('prefer-gpu-toggle').checked = Boolean(prefs.preferRemoteGpu);
   $('advanced-toggle').checked = advanced();
   $('notes-toggle').checked = prefs.notesEnabled !== false;
+  renderStoragePrefs();
+  if (branchInfo) renderBranches();
   applyNoteFont();
   applyTranscriptLayout();
   syncNotes();
@@ -2534,6 +2804,9 @@ async function setPrefs(patch) {
     showNotice(`Couldn't save that setting: ${err.message}`);
   }
   renderPrefs();
+  if (['storageMode', 'storageUrl', 'storageKey', 'storageHostEnabled'].some((k) => k in patch)) {
+    loadRemoteOwnerRules();
+  }
 }
 
 for (const input of themeInputs) {
@@ -2561,6 +2834,392 @@ $('voices-toggle').addEventListener('change', (event) => setPrefs({ filterVoices
 $('share-toggle').addEventListener('change', (event) => {
   setPrefs({ shareEngine: event.target.checked });
   if (!event.target.checked) host.dropAll('Sharing was turned off on that computer.');
+});
+$('prefer-gpu-toggle').addEventListener('change', (event) => {
+  setPrefs({ preferRemoteGpu: event.target.checked }).then(() => syncLink());
+});
+$('display-name-input').addEventListener('change', (event) => {
+  setPrefs({ displayName: event.target.value.trim() }).then(() => window.tnt.refreshLectures().catch(() => {}));
+});
+$('storage-mode-segmented').addEventListener('change', (event) => {
+  if (event.target.name === 'storage-mode') {
+    $('storage-test-note').textContent = '';
+    setPrefs({ storageMode: event.target.value });
+  }
+});
+$('storage-folder-input').addEventListener('change', (event) => setPrefs({ storageFolder: event.target.value.trim() }));
+$('storage-url-input').addEventListener('change', (event) => {
+  // A new server needs its own key: the old one isn't sent to it. A key typed
+  // before any URL stays, for this one (main.js ties it).
+  if (prefs.storageUrl && event.target.value.trim().replace(/\/+$/, '') !== prefs.storageUrl) $('storage-key-input').value = '';
+  setPrefs({ storageUrl: event.target.value.trim() });
+});
+$('storage-key-input').addEventListener('change', (event) => setPrefs({ storageKey: event.target.value.trim() }));
+$('storage-browse-btn').addEventListener('click', async () => {
+  const res = await window.tnt.pickStorageFolder();
+  if (res?.ok && res.path) setPrefs({ storageMode: 'folder', storageFolder: res.path });
+});
+async function testStorageConnection() {
+  const note = $('storage-test-note');
+  note.textContent = 'Testing connection…';
+  note.dataset.kind = '';
+  const draft = {
+    storageMode: prefs.storageMode,
+    storageFolder: $('storage-folder-input').value.trim(),
+    storageUrl: $('storage-url-input').value.trim(),
+    storageKey: $('storage-key-input').value.trim(),
+  };
+  await setPrefs(draft);
+  const res = await window.tnt.testStorage(draft);
+  if (res.ok) {
+    note.textContent = res.note || (res.mode === 'remote' ? `Connected to ${res.origin}${res.role ? ` (${res.role})` : ''}.` : `Connected to ${res.root || 'archive folder'}.`);
+    note.dataset.kind = 'ok';
+  } else {
+    note.textContent = res.message || 'Connection failed.';
+    note.dataset.kind = 'warn';
+  }
+}
+$('storage-test-folder-btn').addEventListener('click', testStorageConnection);
+$('storage-test-remote-btn').addEventListener('click', testStorageConnection);
+$('storage-host-toggle').addEventListener('change', (event) => setPrefs({ storageHostEnabled: event.target.checked }));
+$('remote-claim-toggle').addEventListener('click', () => {
+  $('remote-claim-box').hidden = !$('remote-claim-box').hidden;
+  $('remote-claim-note').textContent = '';
+  if (!$('remote-claim-box').hidden) $('remote-claim-code-input').focus();
+});
+$('remote-claim-submit-btn').addEventListener('click', async () => {
+  const url = $('storage-url-input').value.trim();
+  const claimCode = $('remote-claim-code-input').value.trim();
+  const serverName = $('remote-claim-name-input').value.trim();
+  const note = $('remote-claim-note');
+  if (!url || !claimCode) {
+    note.textContent = 'Enter both the server URL and one-time Claim Code.';
+    note.dataset.kind = 'warn';
+    return;
+  }
+  note.textContent = 'Claiming server…';
+  note.dataset.kind = '';
+  const res = await window.tnt.claimRemoteServer({ url, claimCode, serverName }).catch((err) => ({ ok: false, message: err.message }));
+  if (!res?.ok) {
+    note.textContent = res?.message || 'Claim failed.';
+    note.dataset.kind = 'warn';
+    return;
+  }
+  prefs.storageMode = 'remote';
+  prefs.storageUrl = url.replace(/\/+$/, '');
+  prefs.storageKey = res.ownerKey || '';
+  prefs.storageKeyUrl = prefs.storageUrl;
+  renderStoragePrefs();
+  $('remote-claim-box').hidden = true;
+  $('remote-claim-code-input').value = '';
+  $('storage-test-note').textContent = `Claimed server as owner (${res.user?.friendCode || 'ready'}).`;
+  $('storage-test-note').dataset.kind = 'ok';
+  loadRemoteOwnerRules();
+});
+$('remote-register-friend-btn').addEventListener('click', async () => {
+  const url = $('storage-url-input').value.trim();
+  const note = $('storage-test-note');
+  if (!url) {
+    note.textContent = 'Enter the remote storage server URL first.';
+    note.dataset.kind = 'warn';
+    return;
+  }
+  note.textContent = 'Connecting as friend…';
+  note.dataset.kind = '';
+  const res = await window.tnt.registerFriendAccount(url).catch((err) => ({ ok: false, message: err.message }));
+  if (!res?.ok) {
+    note.textContent = res?.message || 'Could not register on server.';
+    note.dataset.kind = 'warn';
+    return;
+  }
+  prefs.storageMode = 'remote';
+  prefs.storageUrl = url.replace(/\/+$/, '');
+  prefs.storageKey = res.token || '';
+  prefs.storageKeyUrl = prefs.storageUrl;
+  renderStoragePrefs();
+  note.textContent = `Connected to server · Friend code: ${res.user?.friendCode || ''}`;
+  note.dataset.kind = 'ok';
+  loadRemoteOwnerRules();
+});
+
+async function connectWithAccount(urlOverride = '') {
+  const url = (urlOverride || $('storage-url-input').value).trim();
+  const note = $('storage-test-note');
+  if (!url) {
+    note.textContent = 'Enter your claimed server URL first.';
+    note.dataset.kind = 'warn';
+    return;
+  }
+  note.textContent = 'Verifying server ownership with your account…';
+  note.dataset.kind = '';
+  const res = await window.tnt.connectOwnedServer(url).catch((err) => ({ ok: false, message: err.message }));
+  if (!res?.ok) {
+    note.textContent = res?.message || 'Could not verify ownership with this account.';
+    note.dataset.kind = 'warn';
+    return;
+  }
+  prefs.storageMode = 'remote';
+  prefs.storageUrl = url.replace(/\/+$/, '');
+  prefs.storageKey = res.ownerKey || '';
+  prefs.storageKeyUrl = prefs.storageUrl;
+  renderStoragePrefs();
+  note.textContent = `Connected as owner (${res.config?.serverName || url}).`;
+  note.dataset.kind = 'ok';
+  loadRemoteOwnerRules();
+}
+
+$('remote-connect-account-btn').addEventListener('click', () => {
+  const url = $('remote-account-discovery').dataset.url || '';
+  connectWithAccount(url);
+});
+$('remote-auth-account-btn').addEventListener('click', () => connectWithAccount());
+
+function formatDriveBytes(bytes) {
+  const n = Math.max(0, Number(bytes) || 0);
+  if (n >= 1024 ** 4) return `${(n / 1024 ** 4).toFixed(2).replace(/\.?0+$/, '')} TB`;
+  if (n >= 1024 ** 3) {
+    const gb = n / 1024 ** 3;
+    return `${gb >= 100 ? Math.round(gb) : gb.toFixed(1).replace(/\.0$/, '')} GB`;
+  }
+  return LibraryCore.formatBytes(n);
+}
+
+let serverConfigCache = null;
+let serverDialogReturn = null;
+const serverDialogOpen = () => !$('server-dialog').hidden;
+
+function renderDriveBreakdown() {
+  const st = serverConfigCache?.storage || {};
+  const total = Math.max(0, Number(st.diskTotalBytes) || 0);
+  const used = Math.max(0, Number(st.tntUsedBytes) || 0);
+  const diskFree = Math.max(0, Number(st.diskFreeBytes) || 0);
+  const other = Math.max(0, Number(st.otherAppsBytes) || 0);
+
+  const rawGb = Math.max(0, Number($('srv-limit-gb').value) || 0);
+  const limitBytes = rawGb > 0 ? Math.round(rawGb * (1024 ** 3)) : 0;
+  const tntFree = limitBytes > 0
+    ? Math.min(Math.max(0, limitBytes - used), diskFree > 0 ? diskFree : Math.max(0, limitBytes - used))
+    : diskFree;
+
+  $('srv-drive-path').textContent = st.rootDir || '';
+  $('srv-limit-badge').textContent = limitBytes > 0 ? `${formatDriveBytes(limitBytes)} cap` : 'Unlimited';
+  $('srv-stat-disk-total').textContent = total ? formatDriveBytes(total) : 'Unavailable';
+  $('srv-stat-other').textContent = total ? formatDriveBytes(other) : 'Unavailable';
+  $('srv-stat-tnt-used').textContent = formatDriveBytes(used);
+  $('srv-stat-tnt-free').textContent = (limitBytes === 0 && !total) ? 'Unlimited' : formatDriveBytes(tntFree);
+  $('srv-stat-disk-free').textContent = total ? formatDriveBytes(diskFree) : 'Unavailable';
+
+  const maxGb = total ? Math.max(10, Math.ceil((used + diskFree) / (1024 ** 3))) : 500;
+  const slider = $('srv-limit-slider');
+  slider.max = String(maxGb);
+  slider.value = String(Math.min(maxGb, Math.round(rawGb)));
+
+  const denom = total || Math.max(1, used + tntFree + other);
+  const tntPct = Math.min(100, (used / denom) * 100);
+  const otherPct = Math.min(100 - tntPct, (other / denom) * 100);
+  const allocPct = Math.min(100 - tntPct - otherPct, (tntFree / denom) * 100);
+  $('srv-seg-tnt').style.width = `${tntPct.toFixed(2)}%`;
+  $('srv-seg-other').style.width = `${otherPct.toFixed(2)}%`;
+  $('srv-seg-alloc').style.width = `${allocPct.toFixed(2)}%`;
+
+  for (const btn of document.querySelectorAll('#srv-limit-presets .drive-preset-btn')) {
+    const presetGb = Number(btn.dataset.gb || 0);
+    btn.classList.toggle('is-active', rawGb === 0 ? presetGb === 0 : presetGb > 0 && Math.abs(rawGb - presetGb) < 0.05);
+  }
+}
+
+function populateServerDialog(res) {
+  if (!res?.ok || !res.config) return;
+  serverConfigCache = res;
+  const cfg = res.config;
+  const st = res.storage || {};
+  $('server-dialog-badge').textContent = res.claimed ? 'Claimed · Owner' : 'Owner';
+  $('remote-cfg-name').value = cfg.serverName || '';
+  for (const input of document.querySelectorAll('input[name="remote-cfg-policy"]')) {
+    input.checked = input.value === cfg.sharePolicy;
+  }
+  $('remote-cfg-reg').checked = cfg.allowFriendRegistration !== false;
+  $('remote-cfg-shared').checked = cfg.allowFriendSharedClasses !== false;
+  $('remote-cfg-personal').checked = Boolean(cfg.allowFriendPersonalBackups);
+  $('remote-cfg-join-approval').checked = cfg.requireJoinApproval !== false;
+  $('remote-cfg-friend-approval').checked = cfg.requireFriendApproval !== false;
+  $('remote-cfg-quota-mb').value = String(cfg.maxStoragePerFriendBytes ? Math.round(cfg.maxStoragePerFriendBytes / (1024 * 1024)) : 0);
+  const limitGb = cfg.maxServerStorageBytes ? +(cfg.maxServerStorageBytes / (1024 ** 3)).toFixed(2) : 0;
+  $('srv-limit-gb').value = String(limitGb);
+  $('remote-cfg-note').textContent = `${res.stats?.users || 1} member(s) · ${res.stats?.friendships || 0} friendship(s) · ${res.stats?.classes || 0} class(es)`;
+  $('remote-cfg-note').dataset.kind = '';
+  renderDriveBreakdown();
+  if ($('remote-summary-title')) {
+    $('remote-summary-title').textContent = cfg.serverName || 'Remote server owner';
+    const policyLabel = { 'owner-only': 'Only me', 'shared-classes': 'Shared classes only', 'anyone-with-key': 'Anyone invited' }[cfg.sharePolicy] || cfg.sharePolicy;
+    const usedText = formatDriveBytes(st.tntUsedBytes || 0);
+    const capText = cfg.maxServerStorageBytes ? ` / ${formatDriveBytes(cfg.maxServerStorageBytes)}` : '';
+    const freeText = st.diskTotalBytes ? ` · ${formatDriveBytes(st.diskFreeBytes || 0)} drive free` : '';
+    $('remote-summary-meta').textContent = `${policyLabel} · ${usedText}${capText} used${freeText}`;
+  }
+  renderStorage();
+}
+
+async function openServerDialog(opener) {
+  if (!signedIn() || serverDialogOpen()) return;
+  closeMenus({ focus: false });
+  serverDialogReturn = opener || null;
+  $('server-dialog-scrim').hidden = false;
+  $('server-dialog').hidden = false;
+  $('app').inert = true;
+  if (settingsOpen()) $('settings').inert = true;
+  holdToast('server-dialog', true);
+  $('remote-cfg-note').textContent = 'Loading server stats…';
+  const res = await window.tnt.getRemoteServerConfig().catch((err) => ({ ok: false, message: err.message }));
+  if (res?.ok && res.role === 'owner') {
+    populateServerDialog(res);
+  } else {
+    $('remote-cfg-note').textContent = res?.message || 'Could not load remote server settings.';
+    $('remote-cfg-note').dataset.kind = 'warn';
+  }
+  $('server-dialog-close').focus();
+}
+
+function closeServerDialog() {
+  if (!serverDialogOpen()) return;
+  $('server-dialog').hidden = true;
+  $('server-dialog-scrim').hidden = true;
+  $('settings').inert = false;
+  $('app').inert = !signedIn() || settingsOpen();
+  holdToast('server-dialog', false);
+  const back = serverDialogReturn;
+  serverDialogReturn = null;
+  if (back?.isConnected && back.checkVisibility()) back.focus({ preventScroll: true });
+}
+
+let lastServerRefreshAt = 0;
+async function loadRemoteOwnerRules() {
+  const discBox = $('remote-account-discovery');
+  const acctClaimUrl = login?.user?.claimedServerUrl || '';
+  const acctClaimName = login?.user?.claimedServerName || '';
+  const peerServer = devices?.devices?.find((d) => d.claimedServerUrl && d.claimedServerUrl !== prefs.storageUrl);
+  const discoveredUrl = (acctClaimUrl && acctClaimUrl !== prefs.storageUrl ? acctClaimUrl : '') || peerServer?.claimedServerUrl || '';
+  const discoveredLabel = (acctClaimUrl && acctClaimUrl === discoveredUrl ? (acctClaimName || 'TNoteTaker Account') : peerServer?.name) || 'Account';
+  if (discBox) {
+    if (discoveredUrl) {
+      discBox.hidden = false;
+      discBox.dataset.url = discoveredUrl;
+      $('remote-discovered-url').textContent = `${discoveredLabel}: ${discoveredUrl}`;
+    } else {
+      discBox.hidden = true;
+    }
+  }
+  const box = $('remote-owner-rules');
+  const homeBtn = $('home-server-btn');
+  const activeUrl = (prefs.storageMode === 'remote' && prefs.storageUrl) || (prefs.storageHostEnabled && storageHostStatus.url);
+  if (!activeUrl) {
+    serverConfigCache = null;
+    if (box) box.hidden = true;
+    if (homeBtn) homeBtn.hidden = true;
+    renderStorage();
+    return;
+  }
+  const res = await window.tnt.getRemoteServerConfig().catch(() => null);
+  lastServerRefreshAt = Date.now();
+  if (!res?.ok) {
+    serverConfigCache = null;
+    if (box) box.hidden = true;
+    if (homeBtn) homeBtn.hidden = true;
+    renderStorage();
+    return;
+  }
+  serverConfigCache = res;
+  const isOwner = res.role === 'owner' && Boolean(res.config);
+  if (box) box.hidden = !isOwner;
+  if (homeBtn) homeBtn.hidden = !isOwner;
+  if (isOwner) {
+    populateServerDialog(res);
+  } else {
+    renderStorage();
+  }
+}
+
+$('open-server-dialog-btn').addEventListener('click', (e) => openServerDialog(e.currentTarget));
+$('home-server-btn').addEventListener('click', (e) => openServerDialog(e.currentTarget));
+$('server-dialog-close').addEventListener('click', closeServerDialog);
+$('server-dialog-cancel').addEventListener('click', closeServerDialog);
+$('server-dialog-scrim').addEventListener('click', closeServerDialog);
+$('server-dialog-refresh').addEventListener('click', async () => {
+  $('remote-cfg-note').textContent = 'Refreshing drive metrics…';
+  $('remote-cfg-note').dataset.kind = '';
+  const res = await window.tnt.getRemoteServerConfig().catch((err) => ({ ok: false, message: err.message }));
+  if (res?.ok && res.role === 'owner') populateServerDialog(res);
+  else {
+    $('remote-cfg-note').textContent = res?.message || 'Could not refresh server metrics.';
+    $('remote-cfg-note').dataset.kind = 'warn';
+  }
+});
+$('srv-limit-slider').addEventListener('input', () => {
+  $('srv-limit-gb').value = $('srv-limit-slider').value;
+  renderDriveBreakdown();
+});
+$('srv-limit-gb').addEventListener('input', () => {
+  renderDriveBreakdown();
+});
+$('srv-limit-presets').addEventListener('click', (event) => {
+  const btn = event.target.closest('.drive-preset-btn');
+  if (!btn) return;
+  $('srv-limit-gb').value = btn.dataset.gb || '0';
+  renderDriveBreakdown();
+});
+
+$('remote-cfg-save-btn').addEventListener('click', async () => {
+  const note = $('remote-cfg-note');
+  note.textContent = 'Saving server settings…';
+  note.dataset.kind = '';
+  const policy = document.querySelector('input[name="remote-cfg-policy"]:checked')?.value || 'shared-classes';
+  const mb = Math.max(0, Number($('remote-cfg-quota-mb').value) || 0);
+  const limitGb = Math.max(0, Number($('srv-limit-gb').value) || 0);
+  const res = await window.tnt.updateRemoteServerConfig({
+    serverName: $('remote-cfg-name').value.trim(),
+    sharePolicy: policy,
+    allowFriendRegistration: $('remote-cfg-reg').checked,
+    allowFriendSharedClasses: $('remote-cfg-shared').checked,
+    allowFriendPersonalBackups: $('remote-cfg-personal').checked,
+    requireJoinApproval: $('remote-cfg-join-approval').checked,
+    requireFriendApproval: $('remote-cfg-friend-approval').checked,
+    maxStoragePerFriendBytes: Math.round(mb * 1024 * 1024),
+    maxServerStorageBytes: limitGb > 0 ? Math.round(limitGb * (1024 ** 3)) : 0,
+  }).catch((err) => ({ ok: false, message: err.message }));
+  if (res?.ok) {
+    if (res.config) {
+      populateServerDialog({
+        ...(serverConfigCache || {}),
+        ok: true,
+        role: 'owner',
+        config: res.config,
+        storage: res.storage || serverConfigCache?.storage,
+      });
+    }
+    note.textContent = 'Saved remote server settings.';
+    note.dataset.kind = 'ok';
+    toast('Saved remote server settings');
+  } else {
+    note.textContent = res?.message || 'Could not save server rules.';
+    note.dataset.kind = 'warn';
+  }
+});
+$('storage-host-dir-input').addEventListener('change', (event) => setPrefs({ storageHostDir: event.target.value.trim() }));
+$('storage-host-browse-btn').addEventListener('click', async () => {
+  const res = await window.tnt.pickStorageFolder();
+  if (res?.ok && res.path) setPrefs({ storageHostDir: res.path });
+});
+$('storage-host-port-input').addEventListener('change', (event) => {
+  const port = Number(event.target.value);
+  if (Number.isFinite(port) && port >= 1024 && port <= 65535) setPrefs({ storageHostPort: port });
+});
+$('storage-regen-key-btn').addEventListener('click', async () => {
+  const snap = await window.tnt.regenerateStorageKey();
+  prefs.storageHostKey = snap.ownerKey || '';
+  renderStorageHostStatus(snap);
+});
+$('storage-policy-segmented').addEventListener('change', (event) => {
+  if (event.target.name === 'storage-policy') setPrefs({ storageSharePolicy: event.target.value });
 });
 
 // ---------------------------------------------------------------------------
@@ -2971,7 +3630,21 @@ const host = new Remote.RemoteHost({
   },
 });
 
-const pickedDevice = () => (prefs.engineDevice ? devices.devices.find((d) => d.id === prefs.engineDevice) || null : null);
+function pickedDevice() {
+  if (prefs.engineDevice) {
+    const manual = devices.devices.find((d) => d.id === prefs.engineDevice);
+    if (manual?.check?.ok || !prefs.preferRemoteGpu) return manual || null;
+  }
+  if (!prefs.preferRemoteGpu) return null;
+  const usable = devices.devices.filter((d) => d.check?.ok && !d.serving?.length);
+  usable.sort((a, b) => {
+    const aGpu = !/^CPU\b/i.test(a.check?.summary || '');
+    const bGpu = !/^CPU\b/i.test(b.check?.summary || '');
+    if (aGpu !== bGpu) return bGpu ? 1 : -1;
+    return (b.check?.speed || 0) - (a.check?.speed || 0);
+  });
+  return usable[0] || null;
+}
 
 // Whether a pass can run now, here or on the other computer.
 const engineReady = () => status.state === 'ready' || link?.state === 'connected';
@@ -3076,6 +3749,7 @@ function onLinkState(changed) {
 function applyDevices(next) {
   devices = next;
   if (devices.state === 'offline') host.dropAll('That computer signed out.');
+  // A server claimed on another computer connects in the main process (prefs:updated).
   syncLink();
 }
 
@@ -3120,7 +3794,8 @@ function deviceRow({ id, name, tag, tagKind, meta, usable }) {
 
 // The Speech engine section in Settings: which computer runs Whisper.
 function renderEngine() {
-  const picked = prefs.engineDevice || '';
+  const autoTarget = pickedDevice();
+  const picked = prefs.engineDevice || autoTarget?.id || '';
   const remoteUp = link?.state === 'connected';
   const rows = [];
 
@@ -3482,7 +4157,7 @@ let copyNotesTimer = null;
 $('copy-notes-btn').addEventListener('click', async () => {
   const button = $('copy-notes-btn');
   try {
-    await navigator.clipboard.writeText(board.plainText());
+    await writeClipboard(board.plainText());
   } catch (err) {
     showNotice(`Couldn't copy the notes: ${err.message}`);
     return;
@@ -3688,6 +4363,16 @@ function lecturePreview() {
   return transcript.paragraphs.find((p) => p.text && !transcript.isIgnored(p))?.text || '';
 }
 
+function lectureWordCount() {
+  let words = 0;
+  for (const p of transcript.paragraphs) {
+    if (p.kept === false) continue;
+    const text = (p.textEl?.textContent || '').trim();
+    if (text) words += text.split(/\s+/).length;
+  }
+  return words;
+}
+
 function lectureMeta() {
   return {
     id: lecture.id,
@@ -3698,6 +4383,7 @@ function lectureMeta() {
     duration: lectureLength(),
     preview: lecturePreview(),
     noteCount: board.notes.length,
+    wordCount: lectureWordCount(),
   };
 }
 
@@ -3710,6 +4396,14 @@ function lectureData() {
 // Called after every change to the lecture on screen.
 function touchLecture() {
   if (lecture.loading) return;
+  if (lecture.readOnly) {
+    // Nothing here is saved; said once per lecture, so an edit isn't lost unknowingly.
+    if (!lecture.toldReadOnly) {
+      lecture.toldReadOnly = true;
+      toast(`This is ${lecture.authorName || 'a classmate'}’s lecture, so changes to it aren’t saved.`, { duration: 6000 });
+    }
+    return;
+  }
   lecture.dirty = true;
   if (lecture.paused || !signedIn()) return;
   // Not pushed back by more changes, so a lecture in progress saves every few seconds.
@@ -3722,7 +4416,7 @@ function saveLecture() {
   const target = lecture;
   clearTimeout(target.timer);
   target.timer = null;
-  if (!target.dirty || target.paused || !signedIn()) return target.saving;
+  if (target.readOnly || !target.dirty || target.paused || !signedIn()) return target.saving;
   target.dirty = false;
   // A new lecture with nothing in it isn't saved; a saved one emptied out is.
   if (!worthSaving() && !target.id) return target.saving;
@@ -4188,6 +4882,8 @@ async function openLecture(id, { quiet = false } = {}) {
   lecture.title = result.meta?.title || '';
   lecture.classId = movingTo.has(id) ? movingTo.get(id) : result.meta?.classId || null;
   lecture.from = from;
+  lecture.readOnly = Boolean(result.meta?.readOnly);
+  lecture.authorName = result.meta?.authorName || '';
   lecture.changedAt = result.meta?.changedAt || 0;
   lecture.loading = true;
   lecture.adopting = true;
@@ -4295,8 +4991,20 @@ function renderTitle() {
   button.setAttribute('aria-label', `${name}. Rename`);
   renderSaveState();
   renderBack();
+  renderAltButton();
   renderClassButton();
   renderLive();
+}
+
+function renderAltButton() {
+  const button = $('alt-btn');
+  if (!button) return;
+  const session = lecture.id ? sessionByAnyId.get(lecture.id) : null;
+  const count = session?.others?.length || 0;
+  button.hidden = !count;
+  if (!count) return;
+  $('alt-btn-label').textContent = `Other transcriptions (${count})`;
+  button.title = 'See other people’s transcriptions for this class session';
 }
 
 // The back button names where it goes: the lecture's class, or Lectures.
@@ -4319,7 +5027,7 @@ function renderBack() {
 function renderClassButton() {
   const button = $('class-btn');
   const where = lectureClass();
-  button.hidden = !classList().length;
+  button.hidden = !classList().length || lecture.readOnly;
   button.dataset.kind = where ? 'change' : 'add';
   $('class-btn-icon').setAttribute('href', where ? '#i-notebook' : '#i-plus');
   $('class-btn-label').textContent = where ? 'Change class' : 'Add to a class';
@@ -4332,6 +5040,13 @@ function renderSaveState() {
   const el = $('save-state');
   el.hidden = !lecture.id;
   if (!lecture.id) return;
+  if (lecture.readOnly) {
+    el.dataset.kind = '';
+    el.title = `Added by ${lecture.authorName || 'a classmate'} via linked class sharing.`;
+    $('save-icon').setAttribute('href', '#i-users');
+    $('save-text').textContent = `Added by ${lecture.authorName || 'Classmate'}`;
+    return;
+  }
   const meta = library.lectures.find((l) => l.id === lecture.id);
   const { state, message } = library.sync;
   let text = 'Saved';
@@ -4425,12 +5140,20 @@ function el(tag, className, text = '') {
   return node;
 }
 
+let sessionByPrimary = new Map(); // primary lecture id -> { primary, best, others }
+let sessionByAnyId = new Map(); // any lecture id -> session group
+
 function buildCard(id) {
   const card = el('li', 'card');
   card.dataset.id = id;
   const open = el('button', 'card-open');
   open.type = 'button';
-  open.append(el('span', 'card-title'), el('span', 'card-meta'), el('span', 'card-preview'));
+  open.append(el('span', 'card-title'), el('span', 'card-meta'), el('span', 'card-author'), el('span', 'card-preview'));
+  const altBtn = el('button', 'card-alt-btn');
+  altBtn.type = 'button';
+  altBtn.dataset.action = 'alternatives';
+  altBtn.hidden = true;
+  altBtn.append(svgIcon('i-users'), el('span', 'card-alt-label'));
   const foot = el('div', 'card-foot');
   foot.append(el('span', 'card-size'), el('span', 'card-badge'));
   const actions = el('div', 'card-actions');
@@ -4441,7 +5164,7 @@ function buildCard(id) {
     button.append(svgIcon(iconName));
     actions.append(button);
   }
-  card.append(el('div', 'card-class'), open, foot, actions);
+  card.append(el('div', 'card-class'), open, altBtn, foot, actions);
   return card;
 }
 
@@ -4478,19 +5201,34 @@ function fillCardClass(card, meta) {
 }
 
 function fillCard(card, meta) {
-  const [title, metaLine, preview] = card.querySelector('.card-open').children;
+  const [title, metaLine, authorLine, preview] = card.querySelector('.card-open').children;
   if (title.textContent !== meta.title) title.textContent = meta.title;
   const when = LibraryCore.cardMeta(meta);
   if (metaLine.textContent !== when) metaLine.textContent = when;
   if (preview.textContent !== meta.preview) preview.textContent = meta.preview;
   const where = classOf(meta);
+  const isShared = Boolean(where?.shareId || meta.shared || meta.readOnly);
+  const whoText = isShared ? `Added by ${LibraryCore.authorLabel(meta, login.user?.id || '')}` : '';
+  if (authorLine.textContent !== whoText) {
+    authorLine.replaceChildren(...(whoText ? [svgIcon('i-users'), el('span', '', whoText)] : []));
+  }
+  authorLine.hidden = !whoText;
+  card.classList.toggle('is-readonly', Boolean(meta.readOnly));
+
+  const session = sessionByPrimary.get(meta.id);
+  const altCount = session?.others?.length || 0;
+  const altBtn = card.querySelector('.card-alt-btn');
+  altBtn.hidden = !altCount;
+  if (altCount) {
+    altBtn.querySelector('.card-alt-label').textContent = `See other people’s transcriptions (${altCount})`;
+  }
   // The lecture that's recording (or paused) right now.
   const live = meta.id === lecture.id && mode !== 'idle' ? (inputPaused ? 'paused' : mode === 'file' ? 'file' : 'live') : '';
   const liveWord = { live: 'Recording', paused: 'Paused', file: 'Transcribing' }[live] || '';
   card.classList.toggle('live-card', live === 'live');
   card.querySelector('.card-open').setAttribute(
     'aria-label',
-    `${meta.title}, ${liveWord ? `${liveWord.toLowerCase()} now, ` : ''}${where && homePlace !== where.id ? `${where.name}, ` : ''}${when}`,
+    `${meta.title}, ${liveWord ? `${liveWord.toLowerCase()} now, ` : ''}${whoText ? `${whoText}, ` : ''}${where && homePlace !== where.id ? `${where.name}, ` : ''}${when}`,
   );
   card.querySelector('.card-size').textContent = LibraryCore.formatBytes(meta.size);
   fillCardClass(card, meta);
@@ -4500,7 +5238,7 @@ function fillCard(card, meta) {
   move.title = 'Change class';
   move.setAttribute('aria-label', `Change class of ${meta.title}`);
   move.setAttribute('aria-haspopup', 'dialog');
-  remove.title = 'Delete';
+  remove.title = meta.readOnly ? 'Remove from your list' : 'Delete';
   remove.setAttribute('aria-label', `Delete ${meta.title}`);
   remove.disabled = meta.id === lecture.id && isTranscribing();
   // Only what needs saying: loading, or not on the account.
@@ -4519,6 +5257,10 @@ function fillCard(card, meta) {
     parts = [mark, el('span', '', liveWord)];
     badge.dataset.kind = live;
     badge.title = '';
+  } else if (meta.readOnly) {
+    parts = [svgIcon('i-users'), el('span', '', 'Shared')];
+    badge.dataset.kind = '';
+    badge.title = `Shared from a classmate in ${where?.name || 'this class'}.`;
   } else if (meta.full) {
     parts = [svgIcon('i-cloud-off'), el('span', '', 'Not on your account')];
     badge.dataset.kind = 'warn';
@@ -4572,7 +5314,22 @@ function renderHome({ added = null } = {}) {
   $('classes').hidden = Boolean(searchText) || loading;
   $('all-heading').hidden = !shown.length;
 
-  const groups = LibraryCore.groupLectures(shown);
+  const sharedClassIds = new Set(classes.filter((c) => c.shareId).map((c) => c.id));
+  const sessions = LibraryCore.groupSharedSessions(shown, {
+    preferredIds: library.preferredPrimary || [],
+    // The lecture on screen while it records stays a card of its own.
+    pinnedIds: lecture.id && mode !== 'idle' ? [lecture.id] : [],
+    selfId: login.user?.id || '',
+    sharedClassIds,
+  });
+  sessionByPrimary = new Map(sessions.map((s) => [s.primary.id, s]));
+  sessionByAnyId = new Map();
+  for (const s of sessions) {
+    sessionByAnyId.set(s.primary.id, s);
+    for (const o of s.others) sessionByAnyId.set(o.id, s);
+  }
+  const primaries = sessions.map((s) => s.primary);
+  const groups = LibraryCore.groupLectures(primaries);
   const signature = `${homePlace}|` + groups.map((g) => `${g.label}:${g.lectures.map((l) => l.id).join(',')}`).join('|');
   const list = $('lecture-groups');
   if (signature !== listSignature) {
@@ -4599,9 +5356,9 @@ function renderHome({ added = null } = {}) {
       return section;
     });
     list.replaceChildren(...sections);
-    if (shown.length) cardsEntered = true;
+    if (primaries.length) cardsEntered = true;
   }
-  for (const meta of shown) fillCard(cardEls.get(meta.id), meta);
+  for (const meta of primaries) fillCard(cardEls.get(meta.id), meta);
   if (added) cardEls.get(added)?.classList.add('added');
   // Drop cards of lectures that are gone for good.
   for (const id of cardEls.keys()) if (!all.some((l) => l.id === id) && !deleting.has(id)) cardEls.delete(id);
@@ -4710,10 +5467,15 @@ function fillTile(tile, info, stat) {
   const name = info ? info.name : 'Not in a class';
   const meta = info ? LibraryCore.tileMeta(stat) : stat.count ? plural(stat.count, 'lecture') : 'No lectures';
   const [nameEl, metaEl] = tile.querySelector('.tile-text').children;
-  if (nameEl.textContent !== name) nameEl.textContent = name;
+  if (info?.shareId || info?.hidden) {
+    const badge = info.hidden ? 'Hidden' : 'Shared';
+    nameEl.replaceChildren(el('span', 'tile-name-text', name), el('span', 'tile-shared', badge));
+  } else if (nameEl.textContent !== name || nameEl.querySelector('.tile-shared')) {
+    nameEl.textContent = name;
+  }
   if (metaEl.textContent !== meta) metaEl.textContent = meta;
   const open = tile.querySelector('.tile-open');
-  open.setAttribute('aria-label', `${name}, ${meta}`);
+  open.setAttribute('aria-label', `${name}${info?.shareId ? ', shared class' : ''}, ${meta}`);
   open.title = info ? `Open ${name}` : 'Open the lectures that aren’t in a class';
   if (!info) return;
   tile.dataset.color = info.color;
@@ -4737,28 +5499,88 @@ function renderClassHead(here) {
   title.title = name;
   const stat = { count: here.length, duration: here.reduce((sum, l) => sum + (Number(l.duration) || 0), 0) };
   $('class-count').textContent = info || stat.count ? LibraryCore.classMeta(stat) : 'No lectures';
+  const sharedPill = $('class-shared-pill');
+  if (info?.hidden) {
+    sharedPill.hidden = false;
+    $('class-shared-text').textContent = info.shareId
+      ? 'Hidden class · Invite code only'
+      : 'Hidden from friends’ class list';
+  } else if (info?.shareId) {
+    sharedPill.hidden = false;
+    $('class-shared-text').textContent = info.shareOwnerName && info.shareOwnerId !== (login.user?.id || '')
+      ? `Linked class · Shared by ${info.shareOwnerName}`
+      : 'Shared class · Synced with classmates';
+  } else {
+    sharedPill.hidden = true;
+  }
   if (!info) return;
   $('class-record').title = `Start recording a new lecture in ${name}`;
   $('class-upload').title = `Transcribe a recording, or open a transcript (.txt), as a lecture in ${name}`;
 }
 
 // The storage bar, on the home screen and in Settings → Account.
+function applyMeterState(prefix, { text, left, percent, level, fraction, used }) {
+  const meter = $(`${prefix}-meter`);
+  meter.dataset.level = level;
+  meter.setAttribute('aria-valuenow', String(percent));
+  meter.setAttribute('aria-valuetext', `${text}. ${left}.`);
+  $(`${prefix}-text`).textContent = text;
+  $(`${prefix}-left`).textContent = left;
+  // From empty the first time it shows, so the bar fills up.
+  const width = used > 0 ? `max(4px, ${(Math.min(1, Math.max(0, fraction)) * 100).toFixed(2)}%)` : '0px';
+  const fill = $(`${prefix}-fill`);
+  requestAnimationFrame(() => requestAnimationFrame(() => (fill.style.width = width)));
+}
+
+// This account's lectures, without classmates' ones (they don't use its storage).
+const ownLectures = () => library.lectures.filter((l) => !l.readOnly);
+
+function remoteHomeStorageSummary() {
+  const activeRemote = (prefs.storageMode === 'remote' && prefs.storageUrl) || (prefs.storageHostEnabled && storageHostStatus.url);
+  const st = serverConfigCache?.storage;
+  const cfg = serverConfigCache?.config;
+  if (!activeRemote || !st) return null;
+  const serverName = cfg?.serverName || 'remote server';
+  const isOwner = serverConfigCache.role === 'owner';
+  const used = Math.max(0, Number(st.tntUsedBytes) || 0);
+  const free = Math.max(0, Number(st.tntFreeBytes) || 0);
+  if (!isOwner && !cfg?.allowFriendPersonalBackups) {
+    const cap = used + free;
+    const est = LibraryCore.storage({ used, quota: cap || 1, lectures: ownLectures() });
+    const fraction = cap > 0 ? Math.min(1, used / cap) : 0;
+    const percent = Math.round(fraction * 100);
+    return {
+      used,
+      fraction,
+      percent,
+      level: percent >= 95 ? 'full' : percent >= 80 ? 'warn' : 'ok',
+      text: `${formatDriveBytes(used)} stored on ${serverName}`,
+      left: cap > 0 ? est.left : `Connected to ${serverName} (shared classes)`,
+    };
+  }
+  const cap = st.maxServerStorageBytes > 0
+    ? Math.min(st.maxServerStorageBytes, used + Math.max(0, Number(st.diskFreeBytes) || free))
+    : (st.diskTotalBytes > 0 ? used + free : 0);
+  const est = LibraryCore.storage({ used, quota: cap || 1, lectures: ownLectures() });
+  const fraction = cap > 0 ? Math.min(1, used / cap) : 0;
+  const percent = Math.round(fraction * 100);
+  return {
+    used,
+    fraction,
+    percent,
+    level: percent >= 95 ? 'full' : percent >= 80 ? 'warn' : 'ok',
+    text: cap > 0 ? `${formatDriveBytes(used)} of ${formatDriveBytes(cap)} used` : `${formatDriveBytes(used)} used`,
+    left: cap > 0 ? est.left : `Connected to ${serverName}`,
+  };
+}
+
 function renderStorage() {
   const used = library.lectures.filter((l) => !deleting.has(l.id)).reduce((sum, l) => sum + l.size, 0);
-  const info = LibraryCore.storage({ used, quota: library.quota, lectures: library.lectures });
-  for (const prefix of ['storage', 'settings-storage']) {
-    const meter = $(`${prefix}-meter`);
-    meter.dataset.level = info.level;
-    meter.setAttribute('aria-valuenow', String(info.percent));
-    meter.setAttribute('aria-valuetext', `${info.text}. ${info.left}.`);
-    $(`${prefix}-text`).textContent = info.text;
-    $(`${prefix}-left`).textContent = info.left;
-    // From empty the first time it shows, so the bar fills up.
-    const width = used > 0 ? `max(4px, ${(info.fraction * 100).toFixed(2)}%)` : '0px';
-    const fill = $(`${prefix}-fill`);
-    requestAnimationFrame(() => requestAnimationFrame(() => (fill.style.width = width)));
-  }
-  $('storage').dataset.level = info.level;
+  const info = LibraryCore.storage({ used, quota: library.quota, lectures: ownLectures() });
+  applyMeterState('settings-storage', { ...info, used });
+  const homeInfo = remoteHomeStorageSummary() || { ...info, used };
+  applyMeterState('storage', homeInfo);
+  $('storage').dataset.level = homeInfo.level;
 
   const line = $('sync-line');
   const { state, message } = library.sync;
@@ -4793,6 +5615,10 @@ function applyLibrary(next) {
   }
   renderHome();
   renderTitle();
+  if (((prefs.storageMode === 'remote' && prefs.storageUrl) || (prefs.storageHostEnabled && storageHostStatus.url))
+      && Date.now() - lastServerRefreshAt > 15_000) {
+    loadRemoteOwnerRules();
+  }
   if (settled && meta && !meta.copiedTo && meta.changedAt > lecture.changedAt) changedElsewhere(meta);
 }
 
@@ -4905,6 +5731,7 @@ $('lecture-groups').addEventListener('click', (event) => {
   if (action === 'rename') startCardRename(card.dataset.id);
   else if (action === 'move') moveFor?.anchor === button ? closeMenus() : openMoveMenu(card.dataset.id, button);
   else if (action === 'delete') deleteLecture(card.dataset.id, { keyboard: event.detail === 0 });
+  else if (action === 'alternatives') altAnchor === button ? closeMenus() : openAltMenu(card.dataset.id, button);
   else if (event.target.closest('.card-open')) openLecture(card.dataset.id);
 });
 
@@ -4926,6 +5753,12 @@ $('class-btn').addEventListener('click', () => {
   else openMoveMenu(lecture.id, $('class-btn'), { onScreen: true });
 });
 $('new-class-btn').addEventListener('click', (event) => openClassDialog(event.currentTarget));
+$('friends-btn').addEventListener('click', (event) => openFriendsDialog(event.currentTarget));
+$('join-class-btn').addEventListener('click', (event) => openJoinClassDialog(event.currentTarget));
+$('alt-btn').addEventListener('click', () => {
+  if (!$('alt-menu').hidden && altAnchor === $('alt-btn')) closeMenus();
+  else openAltMenu(lecture.id, $('alt-btn'));
+});
 $('class-more').addEventListener('click', () => ($('class-menu').hidden ? openClassMenu() : closeMenus()));
 
 // --- Moving lectures between classes ----------------------------------------------
@@ -4947,6 +5780,10 @@ async function moveLectures(ids, classId, { undo = true, keyboard = false, retur
   for (const id of saved) movingTo.set(id, target?.id || null);
   renderHome();
   renderTitle();
+  if (((prefs.storageMode === 'remote' && prefs.storageUrl) || (prefs.storageHostEnabled && storageHostStatus.url))
+      && Date.now() - lastServerRefreshAt > 15_000) {
+    loadRemoteOwnerRules();
+  }
   if (saved.length) {
     let result;
     try {
@@ -4990,8 +5827,8 @@ async function moveLectures(ids, classId, { undo = true, keyboard = false, retur
 const titleOf = (id) => library.lectures.find((l) => l.id === id)?.title || (id === lecture.id ? lectureTitle() : 'this lecture');
 
 // Makes a class. Resolves to its id, or null (the toast says why).
-async function createClass(name, color) {
-  const info = { id: crypto.randomUUID(), name, color, createdAt: new Date().toISOString() };
+async function createClass(name, color, hidden = false) {
+  const info = { id: crypto.randomUUID(), name, color, hidden: Boolean(hidden), createdAt: new Date().toISOString() };
   let result;
   try {
     result = await window.tnt.addClass(info);
@@ -5013,6 +5850,7 @@ async function createClass(name, color) {
 // --- Menus: which class a lecture is in, and a class's own menu -------------------
 
 let moveFor = null; // { id, anchor, onScreen } while the move menu is open
+let altAnchor = null; // anchor button while #alt-menu is open
 let menuReturn = null; // where focus goes when a menu closes
 
 function placePopover(popover, anchor) {
@@ -5035,18 +5873,71 @@ function placePopover(popover, anchor) {
 }
 
 function closeMenus({ focus = true } = {}) {
-  const open = !$('move-menu').hidden || !$('class-menu').hidden;
+  const open = !$('move-menu').hidden || !$('class-menu').hidden || !$('alt-menu').hidden;
   $('move-menu').hidden = true;
   $('class-menu').hidden = true;
+  $('alt-menu').hidden = true;
   $('class-swatches').hidden = true;
   $('class-recolor').setAttribute('aria-expanded', 'false');
   $('class-btn').setAttribute('aria-expanded', 'false');
+  $('alt-btn').setAttribute('aria-expanded', 'false');
   $('class-more').setAttribute('aria-expanded', 'false');
   for (const button of document.querySelectorAll('.card [aria-expanded="true"]')) button.setAttribute('aria-expanded', 'false');
   moveFor = null;
+  altAnchor = null;
   const back = menuReturn;
   menuReturn = null;
   if (open && focus && back?.isConnected && back.checkVisibility()) back.focus({ preventScroll: true });
+}
+
+function openAltMenu(lectureId, anchor) {
+  const session = sessionByAnyId.get(lectureId) || sessionByPrimary.get(lectureId);
+  if (!session) return;
+  closeMenus({ focus: false });
+  altAnchor = anchor;
+  menuReturn = anchor;
+  const allVersions = [session.primary, ...session.others];
+  const selfId = login.user?.id || '';
+  const allIds = allVersions.map((v) => v.id);
+
+  const items = allVersions.map((entry) => {
+    const row = el('div', `alt-item${entry.id === session.primary.id ? ' is-primary' : ''}`);
+    const head = el('div', 'alt-head');
+    head.append(el('span', 'alt-author', LibraryCore.authorLabel(entry, selfId)));
+    const tagText = entry.id === session.best?.id ? 'Best match' : entry.id === lecture.id ? 'Open now' : '';
+    if (tagText) head.append(el('span', 'alt-tag', tagText));
+    const stats = [
+      LibraryCore.formatDuration(entry.duration) || '',
+      entry.wordCount ? `${entry.wordCount.toLocaleString()} words` : '',
+      entry.noteCount ? plural(entry.noteCount, 'note') : '',
+    ].filter(Boolean).join(' · ') || entry.title;
+    const actions = el('div', 'alt-actions');
+    const openBtn = el('button', 'btn', 'Open');
+    openBtn.type = 'button';
+    openBtn.addEventListener('click', () => {
+      closeMenus({ focus: false });
+      openLecture(entry.id);
+    });
+    actions.append(openBtn);
+    if (entry.id !== session.primary.id) {
+      const pinBtn = el('button', 'btn primary', 'Use as main');
+      pinBtn.type = 'button';
+      pinBtn.addEventListener('click', async () => {
+        closeMenus({ focus: false });
+        await window.tnt.setPrimaryTranscription(entry.id, allIds).catch(() => {});
+        toast(`Now showing ${LibraryCore.authorLabel(entry, selfId)}’s transcription first`);
+      });
+      actions.append(pinBtn);
+    }
+    row.append(head, el('div', 'alt-meta', stats), actions);
+    return row;
+  });
+
+  $('alt-items').replaceChildren(...items);
+  const menu = $('alt-menu');
+  menu.hidden = false;
+  anchor.setAttribute('aria-expanded', 'true');
+  placePopover(menu, anchor);
 }
 
 // The move menu, for lecture `id` (null: the lecture on screen, not saved yet),
@@ -5186,13 +6077,47 @@ function openClassMenu() {
       return swatch;
     }),
   );
+  $('class-share').querySelector('span').textContent = info.shareId ? 'Share invite code' : 'Share with classmates';
+  $('class-toggle-hidden').querySelector('span').textContent = info.hidden ? 'Show in friends’ class list' : 'Hide from friends';
+  $('class-unlink').hidden = !info.shareId;
   const menu = $('class-menu');
   menu.hidden = false;
   $('class-more').setAttribute('aria-expanded', 'true');
   placePopover(menu, $('class-more'));
-  $('class-rename').focus({ preventScroll: true });
+  $('class-share').focus({ preventScroll: true });
 }
 
+$('class-share').addEventListener('click', async () => {
+  const id = homePlace;
+  closeMenus({ focus: false });
+  if (!id || id === NO_CLASS) return;
+  const res = await window.tnt.shareClass(id).catch((err) => ({ ok: false, message: err.message }));
+  if (!res?.ok) {
+    toast(res?.message || 'Couldn’t create a class share invite.', { duration: 6000 });
+    return;
+  }
+  openShareInviteDialog(res.invite, $('class-more'));
+});
+$('class-toggle-hidden').addEventListener('click', async () => {
+  const info = classById(homePlace);
+  closeMenus({ focus: false });
+  if (!info) return;
+  const nextHidden = !info.hidden;
+  await window.tnt.changeClass(info.id, { hidden: nextHidden }).catch(() => {});
+  toast(
+    nextHidden
+      ? `${info.name} is now hidden from friends’ class lists (invite code required).`
+      : `${info.name} can now appear in your friends’ class list.`,
+    { duration: 6000 },
+  );
+});
+$('class-unlink').addEventListener('click', async () => {
+  const info = classById(homePlace);
+  closeMenus({ focus: false });
+  if (!info) return;
+  await window.tnt.unlinkClass(info.id).catch(() => {});
+  toast(`Unlinked ${info.name}. Your own lectures stay saved here.`, { duration: 6000 });
+});
 $('class-rename').addEventListener('click', () => {
   closeMenus({ focus: false });
   startClassRename();
@@ -5260,24 +6185,33 @@ for (const menu of [$('move-menu'), $('class-menu')]) {
 // dialog's blank part).
 window.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape' || event.defaultPrevented) return;
-  if (classDialogOpen()) {
+  if (serverDialogOpen()) {
+    event.preventDefault();
+    closeServerDialog();
+  } else if (friendsDialogOpen()) {
+    event.preventDefault();
+    closeFriendsDialog();
+  } else if (shareDialogOpen()) {
+    event.preventDefault();
+    closeShareDialog();
+  } else if (classDialogOpen()) {
     event.preventDefault();
     closeClassDialog();
-  } else if (!$('move-menu').hidden || !$('class-menu').hidden) {
+  } else if (!$('move-menu').hidden || !$('class-menu').hidden || !$('alt-menu').hidden) {
     event.preventDefault();
     closeMenus();
   }
 });
 // A click anywhere else closes a menu; so does scrolling or resizing the window.
 document.addEventListener('pointerdown', (event) => {
-  const menu = [$('move-menu'), $('class-menu')].find((m) => !m.hidden);
+  const menu = [$('move-menu'), $('class-menu'), $('alt-menu')].find((m) => !m.hidden);
   if (!menu || menu.contains(event.target)) return;
   if (menuReturn?.contains(event.target)) return; // its button toggles it
   closeMenus({ focus: false });
 }, true);
 window.addEventListener('resize', () => closeMenus({ focus: false }));
 $('home-scroll').addEventListener('scroll', () => {
-  if (!$('move-menu').hidden || !$('class-menu').hidden) closeMenus({ focus: false });
+  if (!$('move-menu').hidden || !$('class-menu').hidden || !$('alt-menu').hidden) closeMenus({ focus: false });
 }, { passive: true });
 
 // --- A class's name, color and deletion ------------------------------------------
@@ -5393,6 +6327,342 @@ $('search').addEventListener('keydown', (event) => {
   renderHome();
 });
 
+let shareDialogReturn = null;
+const shareDialogOpen = () => !$('share-dialog').hidden;
+
+function openShareInviteDialog(invite, opener) {
+  shareDialogReturn = opener || null;
+  $('share-dialog-title').textContent = 'Share class';
+  $('share-mode-invite').hidden = false;
+  $('share-mode-join').hidden = true;
+  $('share-invite-code').value = invite || '';
+  const info = classById(homePlace);
+  const hasRemoteDrive = (prefs.storageHostEnabled && prefs.storageSharePolicy !== 'owner-only') || (prefs.storageMode === 'remote' && prefs.storageUrl);
+  $('share-drive-note').textContent = info?.hidden
+    ? 'Hidden class: never appears in friends’ class lists. Only classmates with this invite code can join (without needing to be friends).'
+    : hasRemoteDrive
+      ? 'Includes your shared remote storage server so anyone with this code can join and contribute even without adding you as a friend.'
+      : 'Tip: To let classmates sync through a shared server without manual setup, configure a Remote Server in Settings → Storage.';
+  $('share-dialog-scrim').hidden = false;
+  $('share-dialog').hidden = false;
+  $('app').inert = true;
+  holdToast('share-dialog', true);
+  $('share-copy-btn').focus();
+}
+
+function openJoinClassDialog(opener) {
+  if (!signedIn() || shareDialogOpen()) return;
+  shareDialogReturn = opener || null;
+  $('share-dialog-title').textContent = 'Join a shared class';
+  $('share-mode-invite').hidden = true;
+  $('share-mode-join').hidden = false;
+  $('join-invite-input').value = '';
+  $('join-problem').textContent = '';
+  $('join-submit-btn').disabled = true;
+  $('share-dialog-scrim').hidden = false;
+  $('share-dialog').hidden = false;
+  $('app').inert = true;
+  holdToast('share-dialog', true);
+  $('join-invite-input').focus();
+}
+
+function closeShareDialog() {
+  if (!shareDialogOpen()) return;
+  $('share-dialog').hidden = true;
+  $('share-dialog-scrim').hidden = true;
+  $('app').inert = !signedIn() || settingsOpen();
+  holdToast('share-dialog', false);
+  const back = shareDialogReturn;
+  shareDialogReturn = null;
+  if (back?.isConnected && back.checkVisibility()) back.focus({ preventScroll: true });
+}
+
+$('share-dialog-close').addEventListener('click', closeShareDialog);
+$('share-dialog-scrim').addEventListener('click', closeShareDialog);
+$('share-done-btn').addEventListener('click', closeShareDialog);
+$('join-cancel-btn').addEventListener('click', closeShareDialog);
+$('share-copy-btn').addEventListener('click', async () => {
+  const code = $('share-invite-code').value;
+  if (!code) return;
+  try {
+    await writeClipboard(code);
+    toast('Copied class invite to clipboard');
+  } catch (err) {
+    toast(`Couldn’t copy class invite: ${err.message}`, { duration: 6000 });
+  }
+});
+$('join-invite-input').addEventListener('input', () => {
+  $('join-problem').textContent = '';
+  $('join-submit-btn').disabled = !$('join-invite-input').value.trim();
+});
+$('share-mode-join').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const raw = $('join-invite-input').value.trim();
+  if (!raw) return;
+  $('join-submit-btn').disabled = true;
+  const res = await window.tnt.joinClass(raw).catch((err) => ({ ok: false, message: err.message }));
+  if (!res?.ok) {
+    $('join-problem').textContent = res?.message || 'Couldn’t join that shared class.';
+    $('join-submit-btn').disabled = false;
+    return;
+  }
+  closeShareDialog();
+  await openPlace(res.id);
+  toast(res.added ? `Joined ${res.name} (${res.added} shared ${res.added === 1 ? 'lecture' : 'lectures'} added)` : `Linked ${res.name}`, { duration: 6000 });
+});
+
+let friendsDialogReturn = null;
+let lastFriendCard = '';
+let selectedFriend = null;
+const friendsDialogOpen = () => !$('friends-dialog').hidden;
+
+async function openFriendsDialog(opener) {
+  if (!signedIn() || friendsDialogOpen()) return;
+  closeMenus({ focus: false });
+  friendsDialogReturn = opener || null;
+  selectedFriend = null;
+  $('friend-classes-wrap').hidden = true;
+  $('friends-problem').textContent = '';
+  $('friend-add-input').value = '';
+  $('friends-dialog-scrim').hidden = false;
+  $('friends-dialog').hidden = false;
+  $('app').inert = true;
+  holdToast('friends-dialog', true);
+  $('friend-add-input').focus();
+  await refreshFriendsDialog();
+}
+
+function closeFriendsDialog() {
+  if (!friendsDialogOpen()) return;
+  $('friends-dialog').hidden = true;
+  $('friends-dialog-scrim').hidden = true;
+  $('app').inert = !signedIn() || settingsOpen();
+  holdToast('friends-dialog', false);
+  const back = friendsDialogReturn;
+  friendsDialogReturn = null;
+  if (back?.isConnected && back.checkVisibility()) back.focus({ preventScroll: true });
+}
+
+async function refreshFriendsDialog() {
+  const statusMsg = $('friends-status-msg');
+  const content = $('friends-content');
+  statusMsg.textContent = 'Connecting to remote server…';
+  const res = await window.tnt.friendsStatus().catch((err) => ({ ok: false, message: err.message }));
+  if (!res?.ok) {
+    statusMsg.textContent = res?.message || 'Could not reach friends servers.';
+    content.hidden = true;
+    return;
+  }
+  lastFriendCard = res.friendCard || '';
+  const myCode = res.me?.friendCode || '';
+  const hasRemoteDriveServer = Boolean(res.hasOwnServer && !res.friendHostEnabled);
+  $('friend-host-card').hidden = hasRemoteDriveServer;
+  $('friend-host-toggle').checked = Boolean(res.friendHostEnabled);
+  if (myCode) {
+    statusMsg.textContent = res.friendHostEnabled
+      ? 'Direct friend link is on (shared classes only — your drive stays private).'
+      : hasRemoteDriveServer
+        ? 'Share your friend code on this server, or copy your invite card to connect across servers.'
+        : 'Connected for friends & shared classes — your own lectures stay private.';
+  } else {
+    statusMsg.textContent = res.friendHostError
+      ? `Couldn’t start direct friend link: ${res.friendHostError}`
+      : 'Turn on Direct friend link for a shareable key, or paste a friend’s invite card below.';
+  }
+  content.hidden = false;
+  $('friends-identity-card').hidden = !myCode;
+  $('my-friend-code').textContent = myCode || '—';
+  $('copy-friend-code-btn').disabled = !myCode;
+  $('copy-friend-card-btn').disabled = !lastFriendCard;
+
+  const incoming = res.incoming || [];
+  $('friends-incoming-wrap').hidden = !incoming.length;
+  $('friends-incoming-list').replaceChildren(
+    ...incoming.map((req) => {
+      const li = el('li', 'friend-row');
+      const main = el('div', 'friend-main');
+      main.append(el('span', 'friend-name', req.displayName || 'Student'), el('span', 'friend-sub', req.friendCode || ''));
+      const actions = el('div', 'friend-actions');
+      const approve = el('button', 'btn primary', 'Approve');
+      approve.type = 'button';
+      approve.addEventListener('click', async () => {
+        await window.tnt.respondFriend(req.id, 'approve', req.serverUrl).catch(() => {});
+        await refreshFriendsDialog();
+      });
+      const decline = el('button', 'btn', 'Decline');
+      decline.type = 'button';
+      decline.addEventListener('click', async () => {
+        await window.tnt.respondFriend(req.id, 'decline', req.serverUrl).catch(() => {});
+        await refreshFriendsDialog();
+      });
+      actions.append(approve, decline);
+      li.append(main, actions);
+      return li;
+    }),
+  );
+
+  const joinIncoming = res.joinIncoming || [];
+  $('join-incoming-wrap').hidden = !joinIncoming.length;
+  $('join-incoming-list').replaceChildren(
+    ...joinIncoming.map((req) => {
+      const li = el('li', 'friend-row');
+      const main = el('div', 'friend-main');
+      main.append(el('span', 'friend-name', `${req.fromName} → ${req.className}`));
+      const actions = el('div', 'friend-actions');
+      const approve = el('button', 'btn primary', 'Approve');
+      approve.type = 'button';
+      approve.addEventListener('click', async () => {
+        await window.tnt.respondJoinFriendClass(req.id, 'approve', req.serverUrl).catch(() => {});
+        await refreshFriendsDialog();
+      });
+      const decline = el('button', 'btn', 'Decline');
+      decline.type = 'button';
+      decline.addEventListener('click', async () => {
+        await window.tnt.respondJoinFriendClass(req.id, 'decline', req.serverUrl).catch(() => {});
+        await refreshFriendsDialog();
+      });
+      actions.append(approve, decline);
+      li.append(main, actions);
+      return li;
+    }),
+  );
+
+  const friends = res.friends || [];
+  $('friends-empty-help').hidden = friends.length > 0;
+  $('friends-list').replaceChildren(
+    ...friends.map((f) => {
+      const li = el('li', 'friend-row');
+      const main = el('div', 'friend-main');
+      main.append(el('span', 'friend-name', f.displayName || 'Friend'), el('span', 'friend-sub', f.friendCode || ''));
+      const actions = el('div', 'friend-actions');
+      const viewBtn = el('button', 'btn', 'View classes');
+      viewBtn.type = 'button';
+      viewBtn.addEventListener('click', () => loadFriendClasses(f));
+      const removeBtn = el('button', 'btn ghost', 'Remove');
+      removeBtn.type = 'button';
+      removeBtn.addEventListener('click', async () => {
+        await window.tnt.removeFriend(f.userId, f.serverUrl).catch(() => {});
+        if (selectedFriend?.userId === f.userId) $('friend-classes-wrap').hidden = true;
+        await refreshFriendsDialog();
+      });
+      actions.append(viewBtn, removeBtn);
+      li.append(main, actions);
+      return li;
+    }),
+  );
+  if (selectedFriend && friends.some((f) => f.userId === selectedFriend.userId)) {
+    await loadFriendClasses(selectedFriend);
+  }
+}
+
+async function loadFriendClasses(friend) {
+  selectedFriend = friend;
+  const wrap = $('friend-classes-wrap');
+  wrap.hidden = false;
+  $('friend-classes-heading').textContent = `${friend.displayName}’s classes`;
+  const list = $('friend-classes-list');
+  list.replaceChildren();
+  const res = await window.tnt.friendClasses(friend.userId, friend.serverUrl).catch((err) => ({ ok: false, classes: [], message: err.message }));
+  if (!res?.ok) {
+    $('friends-problem').textContent = res?.message || 'Couldn’t load friend classes.';
+    return;
+  }
+  const serverUrl = res.serverUrl || friend.serverUrl || '';
+  const classes = res.classes || [];
+  if (!classes.length) {
+    const empty = el('li', 'friend-row');
+    empty.append(el('span', 'friend-sub', 'No visible classes yet.'));
+    list.replaceChildren(empty);
+    return;
+  }
+  list.replaceChildren(
+    ...classes.map((c) => {
+      const li = el('li', 'friend-row');
+      const main = el('div', 'friend-main');
+      const dot = el('span', 'class-dot');
+      dot.dataset.color = c.color || 'clay';
+      main.append(dot, el('span', 'friend-name', c.name));
+      const actions = el('div', 'friend-actions');
+      const btn = el('button', `btn ${c.alreadyMember || c.requestStatus === 'pending' ? '' : 'primary'}`);
+      btn.type = 'button';
+      if (c.alreadyMember) {
+        btn.textContent = 'Joined';
+        btn.disabled = true;
+      } else if (c.requestStatus === 'pending') {
+        btn.textContent = 'Requested';
+        btn.disabled = true;
+      } else {
+        btn.textContent = 'Request to join';
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          const r = await window.tnt.requestJoinFriendClass(c.shareId, serverUrl).catch((err) => ({ ok: false, message: err.message }));
+          if (!r?.ok) {
+            $('friends-problem').textContent = r?.message || 'Request failed.';
+            btn.disabled = false;
+            return;
+          }
+          btn.textContent = r.status === 'approved' ? 'Joined' : 'Requested';
+          toast(r.status === 'approved' ? `Joined ${c.name}` : `Requested to join ${c.name}`);
+        });
+      }
+      actions.append(btn);
+      li.append(main, actions);
+      return li;
+    }),
+  );
+}
+
+$('friends-dialog-close').addEventListener('click', closeFriendsDialog);
+$('friends-dialog-scrim').addEventListener('click', closeFriendsDialog);
+$('friend-host-toggle').addEventListener('change', async () => {
+  const toggle = $('friend-host-toggle');
+  const next = toggle.checked;
+  toggle.disabled = true;
+  try {
+    prefs = { ...prefs, ...(await window.tnt.setPrefs({ friendHostEnabled: next })) };
+    await refreshFriendsDialog();
+  } finally {
+    toggle.disabled = false;
+  }
+});
+$('friend-classes-close').addEventListener('click', () => {
+  selectedFriend = null;
+  $('friend-classes-wrap').hidden = true;
+});
+$('copy-friend-code-btn').addEventListener('click', async () => {
+  const code = $('my-friend-code').textContent;
+  if (!code || code === '—' || code === 'Local user') return;
+  try {
+    await writeClipboard(code);
+    toast('Copied your friend code');
+  } catch (err) {
+    toast(`Couldn’t copy friend code: ${err.message}`, { duration: 6000 });
+  }
+});
+$('copy-friend-card-btn').addEventListener('click', async () => {
+  if (!lastFriendCard) return;
+  try {
+    await writeClipboard(lastFriendCard);
+    toast('Copied shareable friend card');
+  } catch (err) {
+    toast(`Couldn’t copy friend card: ${err.message}`, { duration: 6000 });
+  }
+});
+$('friend-add-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const input = $('friend-add-input').value.trim();
+  if (!input) return;
+  $('friends-problem').textContent = '';
+  const res = await window.tnt.requestFriend(input).catch((err) => ({ ok: false, message: err.message }));
+  if (!res?.ok) {
+    $('friends-problem').textContent = res?.message || 'Could not add friend.';
+    return;
+  }
+  $('friend-add-input').value = '';
+  toast('Friend request sent');
+  await refreshFriendsDialog();
+});
+
 // --- New class ----------------------------------------------------------------------
 
 let classDialogReturn = null; // the button that opened the dialog
@@ -5408,6 +6678,7 @@ function openClassDialog(opener) {
   classDialogReturn = opener || null;
   $('class-name').value = '';
   $('class-name-problem').textContent = '';
+  $('class-hidden-toggle').checked = false;
   const picked = LibraryCore.nextColor(classList());
   $('class-colors').replaceChildren(
     ...LibraryCore.CLASS_COLORS.map((color) => {
@@ -5491,9 +6762,10 @@ $('class-form').addEventListener('submit', async (event) => {
   if ($('class-create').disabled) return;
   const name = $('class-name').value.replace(/\s+/g, ' ').trim().slice(0, LibraryCore.MAX_CLASS_NAME);
   const color = $('class-colors').querySelector('input:checked')?.value || LibraryCore.nextColor(classList());
+  const hidden = $('class-hidden-toggle').checked;
   const ticked = [...$('pick-list').querySelectorAll('input:checked')].map((b) => b.value);
   $('class-create').disabled = true;
-  const id = await createClass(name, color);
+  const id = await createClass(name, color, hidden);
   if (!id) {
     renderClassDialog();
     return;
@@ -5629,6 +6901,14 @@ window.tnt.onAccount(applyLogin);
 window.tnt.onDevices(applyDevices);
 window.tnt.onSignal(applySignal);
 window.tnt.onLibrary(applyLibrary);
+window.tnt.onStorageHostStatus(renderStorageHostStatus);
+window.tnt.onPrefs?.((next) => {
+  if (!next || typeof next !== 'object') return;
+  prefs = { ...prefs, ...next };
+  renderPrefs();
+  loadRemoteOwnerRules();
+  if (friendsDialogOpen()) refreshFriendsDialog();
+});
 voices = newVoiceFilter();
 (async () => {
   try {
@@ -5642,6 +6922,8 @@ voices = newVoiceFilter();
   applyDevices(await window.tnt.getDevices());
   applyUpdateStatus(await window.tnt.getUpdateStatus());
   applyAccounts(await window.tnt.getAiStatus());
+  renderStorageHostStatus(await window.tnt.storageHostStatus().catch(() => storageHostStatus));
+  loadRemoteOwnerRules();
   try {
     startupFile = await window.tnt.getStartupFile();
   } catch (err) {

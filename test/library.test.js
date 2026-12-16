@@ -1088,6 +1088,210 @@ test('a table or column that setup.sql makes but the account lacks reads as not 
   assert.equal(classify({ code: 'PGRST205', message: "Could not find the table 'public.classes' in the schema cache" }), 'unavailable');
 });
 
+test('friends link a shared class via remote storage server, see attribution, and open classmate transcripts', async () => {
+  const { createStorageServer, createRemoteStore } = require('../src/storage.js');
+  const storageDir = tempDir();
+  const ownerKey = 'owner-secret-key';
+  const hmacSecret = 'hmac-secret-key';
+  const server = createStorageServer({
+    rootDir: storageDir,
+    ownerKey,
+    secret: hmacSecret,
+    sharePolicy: 'shared-classes',
+  });
+  const addr = await server.listen(0, '127.0.0.1');
+  const url = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    const ownerStore = createRemoteStore(url, { token: ownerKey });
+    const accountA = fakeAccount();
+    const accountB = fakeAccount();
+    const timersA = fakeTimers();
+    const timersB = fakeTimers();
+    const dirA = tempDir();
+    const dirB = tempDir();
+    const sharedBio = id(20);
+
+    const libA = createLibrary({
+      dataDir: dirA,
+      getClient: () => accountA.client,
+      getStorage: () => ownerStore,
+      getAuthor: () => ({ name: 'Alice' }),
+      getHostInfo: () => ({ enabled: true, url, secret: hmacSecret, sharePolicy: 'shared-classes' }),
+      timers: timersA,
+    });
+    libA.start(USER);
+    libA.addClass({ id: sharedBio, name: 'Biology 101', color: 'moss' });
+    await libA.save({
+      meta: { id: id(1), title: 'Mitosis', classId: sharedBio, duration: 3000, wordCount: 4500, noteCount: 15 },
+      data: { notes: 'Mitosis phases', transcript: 'Prophase metaphase anaphase' },
+    });
+
+    const shared = await libA.shareClass(sharedBio);
+    assert.equal(shared.ok, true);
+    assert.ok(shared.invite.startsWith('tnt-class:'));
+
+    // Friend B joins using only the invite (their personal account doesn't use the remote host).
+    const libB = createLibrary({
+      dataDir: dirB,
+      getClient: () => accountB.client,
+      getAuthor: () => ({ name: 'Bob' }),
+      getWriterKeys: () => ['bob-writer-key-0123456789abcdef-secret'],
+      timers: timersB,
+    });
+    libB.start(OTHER);
+    const joined = await libB.joinSharedClass(shared.invite);
+    assert.equal(joined.ok, true);
+    assert.equal(joined.added, 1);
+
+    const bobLectures = libB.status().lectures;
+    assert.equal(bobLectures.length, 1);
+    assert.equal(bobLectures[0].authorName, 'Alice');
+    assert.equal(bobLectures[0].readOnly, true);
+
+    const opened = await libB.open(id(1));
+    assert.equal(opened.ok, true);
+    assert.equal(opened.data.notes, 'Mitosis phases');
+
+    // Bob also records his own shorter take for the same class; wait for Bob's upload to hit the server, then Alice pulls it.
+    await libB.save({
+      meta: { id: id(2), title: 'Mitosis (back row)', classId: joined.id, duration: 900, wordCount: 1100, noteCount: 4 },
+      data: { notes: 'Short summary', transcript: 'Short' },
+    });
+    await timersB.flush();
+    for (let i = 0; i < 40 && (await ownerStore.listSharedLectures(shared.shareId)).length < 2; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    libA.refresh();
+    await timersA.flush();
+    for (let i = 0; i < 40 && libA.status().lectures.length < 2; i++) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    const aliceStatus = libA.status();
+    assert.equal(aliceStatus.lectures.length, 2);
+    const bobEntry = aliceStatus.lectures.find((l) => l.id === id(2));
+    assert.equal(bobEntry.authorName, 'Bob');
+    // The server only ever got a key made for this class, not Bob's account secret.
+    const crypto = require('node:crypto');
+    const sha = (v) => crypto.createHash('sha256').update(v).digest('base64url');
+    const stored = JSON.parse(fs.readFileSync(path.join(storageDir, 'shared', shared.shareId, 'lectures', `${id(2)}.json`), 'utf8'));
+    const perClass = crypto.createHmac('sha256', 'bob-writer-key-0123456789abcdef-secret').update(`tnt-writer:${shared.shareId}`).digest('base64url');
+    assert.equal(stored.writer, `writer:${sha(perClass)}`);
+
+    libA.setPreferredPrimary(id(2), [id(1)]);
+    assert.deepEqual(libA.status().preferredPrimary, [id(2)]);
+
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  } finally {
+    await server.close();
+    fs.rmSync(storageDir, { recursive: true, force: true });
+  }
+});
+
+test('shared classes: a join never takes over a same-named class, and shared copies follow moves, removals and restarts', async () => {
+  const { createStorageServer, createRemoteStore } = require('../src/storage.js');
+  const storageDir = tempDir();
+  const dirA = tempDir();
+  const dirB = tempDir();
+  const server = createStorageServer({ rootDir: storageDir, ownerKey: 'k-owner', claimedBy: USER, secret: 's-lib', sharePolicy: 'shared-classes' });
+  const { port } = await server.listen(0, '127.0.0.1');
+  const url = `http://127.0.0.1:${port}`;
+  const ownerStore = createRemoteStore(url, { token: 'k-owner' });
+  let puts = 0;
+  const counting = { ...ownerStore, putSharedLecture: (...args) => { puts++; return ownerStore.putSharedLecture(...args); } };
+  const accountA = fakeAccount();
+  const accountB = fakeAccount();
+  const timersA = fakeTimers();
+  const timersB = fakeTimers();
+  const hostInfo = { enabled: true, url, secret: 's-lib', sharePolicy: 'shared-classes' };
+  const makeA = () => createLibrary({
+    dataDir: dirA,
+    getClient: () => accountA.client,
+    getStorage: () => counting,
+    getAuthor: () => ({ name: 'Alice' }),
+    getHostInfo: () => hostInfo,
+    timers: timersA,
+  });
+  async function until(check, timers) {
+    for (let i = 0; i < 300; i++) {
+      if (await check()) return true;
+      await timers.flush();
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    return false;
+  }
+  try {
+    let libA = makeA();
+    libA.start(USER);
+    const bio = id(30);
+    libA.addClass({ id: bio, name: 'Biology', color: 'moss' });
+    await libA.save({ meta: meta(1, { classId: bio }), data: body('alice one') });
+    await libA.save({ meta: meta(2, { classId: bio }), data: body('alice two') });
+    const shared = await libA.shareClass(bio);
+    const onServer = () => ownerStore.listSharedLectures(shared.shareId);
+    assert.ok(await until(async () => (await onServer()).length === 2, timersA));
+
+    // Bob's own "Biology" (with a private lecture) stays his: the invite makes a class of its own.
+    const libB = createLibrary({
+      dataDir: dirB,
+      getClient: () => accountB.client,
+      getAuthor: () => ({ name: 'Bob' }),
+      getWriterKeys: () => ['bob-writer-key-0123456789abcdef-secret'],
+      timers: timersB,
+    });
+    libB.start(OTHER);
+    const bobBio = id(40);
+    libB.addClass({ id: bobBio, name: 'Biology', color: 'clay' });
+    await libB.save({ meta: meta(3, { classId: bobBio }), data: body('bob private') });
+    const joined = await libB.joinSharedClass(shared.invite);
+    assert.equal(joined.ok, true);
+    assert.notEqual(joined.id, bobBio);
+    assert.equal(joined.name, 'Biology (2)');
+    libB.refresh();
+    await until(() => libB.status().lectures.filter((l) => l.readOnly).length === 2, timersB);
+    assert.ok(!(await onServer()).some((l) => l.id === id(3)), 'Bob’s private lecture never went to Alice’s server');
+    assert.equal(server.state().classes[shared.shareId].ownerId, USER, 'a join never rewrites the class');
+    // An invite for a class Bob already has, pointing somewhere else, doesn't relink it.
+    const { encodeClassInvite } = require('../src/storage.js');
+    const hijack = encodeClassInvite({ shareId: shared.shareId, name: 'Biology', ownerId: OTHER, storageUrl: 'http://127.0.0.1:9', shareToken: 'tnt-tok:x.y' });
+    assert.equal((await libB.joinSharedClass(hijack)).ok, false);
+    assert.equal(libB.status().classes.find((c) => c.id === joined.id).shareUrl, url);
+
+    // A restart doesn't send everything again.
+    const before = puts;
+    libA.stop();
+    libA = makeA();
+    libA.start(USER);
+    libA.refresh();
+    await until(() => false, timersA).catch(() => {});
+    assert.equal(puts, before);
+
+    // Moved out of the class: its shared copy goes, and Bob stops seeing it.
+    await libA.move([id(2)], null);
+    assert.ok(await until(async () => (await onServer()).length === 1, timersA));
+    libB.refresh();
+    assert.ok(await until(() => !libB.status().lectures.some((l) => l.id === id(2)), timersB));
+
+    // Bob takes Alice's lecture off his list: it stays off after the next sync.
+    assert.equal(libB.remove(id(1)).ok, true);
+    libB.refresh();
+    await until(() => false, timersB).catch(() => {});
+    assert.ok(!libB.status().lectures.some((l) => l.id === id(1)));
+    assert.equal((await onServer()).length, 1, 'only Alice can delete her lecture');
+
+    // Alice deletes her lecture: gone from the class.
+    libA.remove(id(1));
+    assert.ok(await until(async () => (await onServer()).length === 0, timersA));
+    libA.stop();
+    libB.stop();
+  } finally {
+    await server.close();
+    for (const dir of [storageDir, dirA, dirB]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Last, so it sees every query the tests above made.
 test('every query names only tables and columns that supabase/setup.sql makes', () => {
   assert.deepEqual([...strays], []);
