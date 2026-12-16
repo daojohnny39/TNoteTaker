@@ -75,6 +75,7 @@ const NOTES_PROVIDERS = ['claude', 'openai', 'antigravity'];
 const NOTE_FONTS = ['playpen', 'shantell', 'inter', 'opendyslexic'];
 const STORAGE_MODES = ['none', 'folder', 'remote'];
 const DEFAULT_STORAGE_PORT = 47832;
+const DEFAULT_FRIEND_PORT = 47833;
 const NOTES_TIMEOUT = 90_000;
 const MAX_NOTES_PROMPT = 40_000;
 
@@ -109,6 +110,8 @@ let devices = null; // the account's other computers, created once the app is re
 let library = null; // saved lectures, created once the app is ready
 let storageServer = null; // built-in long-term storage HTTP host
 let storageHostState = { enabled: false, running: false, url: '', port: DEFAULT_STORAGE_PORT, error: '' };
+let friendServer = null; // lightweight direct friend & shared-class host (no personal drive shared)
+let friendHostState = { enabled: false, running: false, url: '', port: DEFAULT_FRIEND_PORT, error: '' };
 let servingBlocker = null; // keeps this computer awake while it runs Whisper for another
 let relaunchArgs = null; // the Mac app's restart after an update, opened in will-quit
 let status = {
@@ -220,6 +223,14 @@ function cleanPrefs(input) {
   if (typeof input.storageHostKey === 'string' && input.storageHostKey.length <= 256) out.storageHostKey = input.storageHostKey.trim();
   if (typeof input.storageHostSecret === 'string' && input.storageHostSecret.length <= 256) out.storageHostSecret = input.storageHostSecret.trim();
   if (SHARE_POLICIES.includes(input.storageSharePolicy)) out.storageSharePolicy = input.storageSharePolicy;
+  // Lightweight direct friend host (connects with friends without sharing any personal drive).
+  if (typeof input.friendHostEnabled === 'boolean') out.friendHostEnabled = input.friendHostEnabled;
+  if (Number.isFinite(Number(input.friendHostPort))) {
+    const port = Math.round(Number(input.friendHostPort));
+    if (port >= 1024 && port <= 65535) out.friendHostPort = port;
+  }
+  if (typeof input.friendHostKey === 'string' && input.friendHostKey.length <= 256) out.friendHostKey = input.friendHostKey.trim();
+  if (typeof input.friendHostSecret === 'string' && input.friendHostSecret.length <= 256) out.friendHostSecret = input.friendHostSecret.trim();
   if (typeof input.serverClientId === 'string' && /^[a-zA-Z0-9._-]{8,120}$/.test(input.serverClientId)) {
     out.serverClientId = input.serverClientId;
   }
@@ -265,6 +276,10 @@ function loadPrefs() {
     storageHostKey: '',
     storageHostSecret: '',
     storageSharePolicy: 'shared-classes',
+    friendHostEnabled: false,
+    friendHostPort: DEFAULT_FRIEND_PORT,
+    friendHostKey: '',
+    friendHostSecret: '',
     starredBranches: [],
   };
   try {
@@ -314,10 +329,21 @@ function activeHostRoot() {
   return prefs.storageHostDir || prefs.storageFolder || path.join(app.getPath('userData'), 'storage-host');
 }
 
+function currentOwnerId() {
+  const uid = account?.status()?.user?.id || prefs?.serverClientId;
+  if (uid) return uid;
+  if (!prefs) return '';
+  prefs.serverClientId = crypto.randomUUID();
+  writePrefsFile();
+  return prefs.serverClientId;
+}
+
+function sharedClassAllowList(classes = library?.status()?.classes || []) {
+  return classes.map((c) => c.shareId || (c.publishedDir ? c.id : '')).filter(Boolean);
+}
+
 function storageHostSnapshot() {
-  const allowedShareIds = new Set(
-    (library?.status()?.classes || []).map((c) => c.shareId).filter(Boolean),
-  );
+  const allowedShareIds = new Set(sharedClassAllowList());
   return {
     ...storageHostState,
     enabled: Boolean(prefs?.storageHostEnabled),
@@ -328,6 +354,29 @@ function storageHostSnapshot() {
     sharePolicy: prefs?.storageSharePolicy || 'shared-classes',
     allowedShareIds,
   };
+}
+
+function friendRelayRoot() {
+  return path.join(app.getPath('userData'), 'friends-relay');
+}
+
+function friendHostSnapshot() {
+  return {
+    ...friendHostState,
+    enabled: Boolean(prefs?.friendHostEnabled && !prefs?.storageHostEnabled),
+    port: prefs?.friendHostPort || DEFAULT_FRIEND_PORT,
+    rootDir: friendRelayRoot(),
+    ownerKey: prefs?.friendHostKey || '',
+    secret: prefs?.friendHostSecret || '',
+    sharePolicy: 'shared-classes',
+    allowedShareIds: new Set(sharedClassAllowList()),
+  };
+}
+
+function activeShareHostSnapshot() {
+  if (prefs?.storageHostEnabled) return storageHostSnapshot();
+  if (prefs?.friendHostEnabled) return friendHostSnapshot();
+  return storageHostSnapshot();
 }
 
 async function syncStorageHost() {
@@ -353,7 +402,7 @@ async function syncStorageHost() {
   if (generated) writePrefsFile();
 
   const rootDir = activeHostRoot();
-  const allowedShareIds = (library?.status()?.classes || []).map((c) => c.shareId).filter(Boolean);
+  const allowedShareIds = sharedClassAllowList();
   const currentPort = storageServer?.address()?.port;
 
   if (storageServer && currentPort !== prefs.storageHostPort) {
@@ -365,6 +414,8 @@ async function syncStorageHost() {
     if (!storageServer) {
       storageServer = createStorageServer({
         rootDir,
+        claimedBy: currentOwnerId(),
+        ownerName: resolveAuthorName(),
         ownerKey: prefs.storageHostKey,
         secret: prefs.storageHostSecret,
         sharePolicy: prefs.storageSharePolicy,
@@ -403,9 +454,86 @@ async function syncStorageHost() {
   return snap;
 }
 
-function setPrefs(patch) {
+async function syncFriendHost() {
+  if (!prefs) return friendHostSnapshot();
+  if (!prefs.friendHostEnabled || prefs.storageHostEnabled) {
+    if (friendServer) {
+      await friendServer.close().catch(() => {});
+      friendServer = null;
+    }
+    friendHostState = { enabled: Boolean(prefs.friendHostEnabled), running: false, url: '', port: prefs.friendHostPort, error: '' };
+    return friendHostSnapshot();
+  }
+  let generated = false;
+  if (!prefs.friendHostKey) {
+    prefs.friendHostKey = crypto.randomBytes(18).toString('base64url');
+    generated = true;
+  }
+  if (!prefs.friendHostSecret) {
+    prefs.friendHostSecret = crypto.randomBytes(24).toString('base64url');
+    generated = true;
+  }
+  if (generated) writePrefsFile();
+
+  const rootDir = friendRelayRoot();
+  const allowedShareIds = sharedClassAllowList();
+  try {
+    fs.mkdirSync(rootDir, { recursive: true });
+    if (!friendServer) {
+      friendServer = createStorageServer({
+        rootDir,
+        claimedBy: currentOwnerId(),
+        ownerName: resolveAuthorName(),
+        ownerKey: prefs.friendHostKey,
+        secret: prefs.friendHostSecret,
+        sharePolicy: 'shared-classes',
+        allowFriendRegistration: true,
+        allowFriendSharedClasses: true,
+        allowFriendPersonalBackups: false,
+        requireFriendApproval: true,
+        requireJoinApproval: true,
+        allowedShareIds,
+      });
+      let addr;
+      try {
+        addr = await friendServer.listen(prefs.friendHostPort, '0.0.0.0');
+      } catch (err) {
+        if (err.code !== 'EADDRINUSE') throw err;
+        addr = await friendServer.listen(0, '0.0.0.0');
+      }
+      friendHostState = {
+        enabled: true,
+        running: true,
+        url: suggestServerUrl(addr.port),
+        port: addr.port,
+        error: '',
+      };
+    } else {
+      const currentPort = friendServer.address()?.port || prefs.friendHostPort;
+      friendServer.updateConfig({
+        rootDir,
+        ownerKey: prefs.friendHostKey,
+        secret: prefs.friendHostSecret,
+        sharePolicy: 'shared-classes',
+        allowedShareIds,
+      });
+      friendHostState = {
+        enabled: true,
+        running: true,
+        url: suggestServerUrl(currentPort),
+        port: currentPort,
+        error: '',
+      };
+    }
+  } catch (err) {
+    friendHostState = { enabled: true, running: false, url: '', port: prefs.friendHostPort, error: err.message };
+  }
+  return friendHostSnapshot();
+}
+
+async function setPrefs(patch) {
   const prevStorage = prefs
-    ? `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${prefs.storageKey}|${prefs.storageHostEnabled}|${prefs.storageHostDir}`
+    ? `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${prefs.storageKey}|${prefs.storageHostEnabled}|${prefs.storageHostDir}|${prefs.friendHostEnabled}`
     : '';
   prefs = { ...prefs, ...cleanPrefs(patch) };
   applyTheme();
@@ -414,10 +542,9 @@ function setPrefs(patch) {
     claimedServerUrl: prefs.storageMode === 'remote' ? prefs.storageUrl : '',
   });
   writePrefsFile();
-  syncStorageHost().then(() => {
-    const nextStorage = `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${prefs.storageKey}|${prefs.storageHostEnabled}|${prefs.storageHostDir}`;
-    if (nextStorage !== prevStorage) library?.refresh();
-  });
+  await Promise.all([syncStorageHost(), syncFriendHost()]);
+  const nextStorage = `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${prefs.storageKey}|${prefs.storageHostEnabled}|${prefs.storageHostDir}|${prefs.friendHostEnabled}`;
+  if (nextStorage !== prevStorage) library?.refresh();
   return prefs;
 }
 
@@ -980,16 +1107,24 @@ app.whenReady().then(() => {
     const url = String(overrideUrl || '').trim().replace(/\/+$/, '')
       || (prefs.storageMode === 'remote' && prefs.storageUrl)
       || (prefs.storageHostEnabled && storageHostState.url)
+      || (prefs.friendHostEnabled && friendHostState.url)
       || '';
     if (!url) return null;
-    const token = overrideUrl && overrideUrl !== prefs.storageUrl
-      ? ''
-      : (prefs.storageKey || (prefs.storageHostEnabled ? prefs.storageHostKey : ''));
+    let token = '';
+    if (overrideUrl) {
+      if (overrideUrl === prefs.storageUrl) token = prefs.storageKey || '';
+      else if (prefs.storageHostEnabled && overrideUrl === storageHostState.url) token = prefs.storageHostKey || '';
+      else if (prefs.friendHostEnabled && overrideUrl === friendHostState.url) token = prefs.friendHostKey || '';
+    } else {
+      token = (prefs.storageMode === 'remote' && prefs.storageUrl ? prefs.storageKey : '')
+        || (prefs.storageHostEnabled ? prefs.storageHostKey : '')
+        || (prefs.friendHostEnabled ? prefs.friendHostKey : '');
+    }
     return createRemoteStore(url, { token });
   }
 
   function serverUserId() {
-    return account?.status()?.user?.id || prefs.serverClientId || (prefs.serverClientId = crypto.randomUUID(), writePrefsFile(), prefs.serverClientId);
+    return currentOwnerId();
   }
 
   const peerStoreFile = () => path.join(app.getPath('userData'), 'friends-peers.json');
@@ -1016,6 +1151,7 @@ app.whenReady().then(() => {
     if (!clean) return '';
     if (clean === prefs.storageUrl && prefs.storageKey) return prefs.storageKey;
     if (prefs.storageHostEnabled && clean === storageHostState.url && prefs.storageHostKey) return prefs.storageHostKey;
+    if (prefs.friendHostEnabled && clean === friendHostState.url && prefs.friendHostKey) return prefs.friendHostKey;
     const store = loadPeerStore();
     if (store.serverTokens[clean]) return store.serverTokens[clean];
     const reg = await createRemoteStore(clean).registerUser({
@@ -1138,10 +1274,19 @@ app.whenReady().then(() => {
       ...Object.values(store.peers).map((p) => p.serverUrl).filter(Boolean),
     ])];
 
+    const hostMeta = {
+      hasOwnServer: Boolean(ownUrl),
+      friendHostEnabled: Boolean(prefs.friendHostEnabled),
+      friendHostUrl: friendHostState.url || '',
+      friendHostError: friendHostState.error || '',
+      storageHostEnabled: Boolean(prefs.storageHostEnabled),
+    };
+
     if (!serverUrls.length) {
       return {
         ok: true,
         connected: false,
+        ...hostMeta,
         me: { userId: serverUserId(), displayName: resolveAuthorName(), friendCode: '' },
         friends: [],
         incoming: [],
@@ -1153,6 +1298,8 @@ app.whenReady().then(() => {
     }
 
     let primaryMe = null;
+    let fallbackMe = null;
+    let fallbackUrl = '';
     const friendsMap = new Map();
     const incoming = [];
     const outgoing = [];
@@ -1169,6 +1316,10 @@ app.whenReady().then(() => {
           c.listJoinRequests().catch(() => ({ incoming: [], outgoing: [] })),
         ]);
         if (url === ownUrl && fData?.me) primaryMe = fData.me;
+        else if (!fallbackMe && fData?.me?.friendCode) {
+          fallbackMe = fData.me;
+          fallbackUrl = url;
+        }
         for (const f of fData?.friends || []) {
           const targetServer = f.peerServerUrl || url;
           store.peers[f.userId] = { userId: f.userId, displayName: f.displayName, friendCode: f.friendCode, serverUrl: targetServer };
@@ -1191,19 +1342,22 @@ app.whenReady().then(() => {
     }
     savePeerStore(store);
 
-    const friendCard = ownUrl && primaryMe
+    const activeMe = primaryMe || fallbackMe;
+    const cardUrl = primaryMe ? ownUrl : fallbackUrl;
+    const friendCard = cardUrl && activeMe
       ? encodeFriendCard({
-        storageUrl: ownUrl,
-        userId: primaryMe.userId,
-        displayName: primaryMe.displayName,
-        friendCode: primaryMe.friendCode,
+        storageUrl: cardUrl,
+        userId: activeMe.userId,
+        displayName: activeMe.displayName,
+        friendCode: activeMe.friendCode,
       })
       : '';
     return {
       ok: true,
-      connected: true,
-      origin: ownUrl,
-      me: primaryMe || { userId: serverUserId(), displayName: resolveAuthorName(), friendCode: '' },
+      connected: Boolean(serverUrls.length),
+      ...hostMeta,
+      origin: ownUrl || fallbackUrl,
+      me: activeMe || { userId: serverUserId(), displayName: resolveAuthorName(), friendCode: '' },
       friends: [...friendsMap.values()],
       incoming,
       outgoing,
@@ -1355,17 +1509,18 @@ app.whenReady().then(() => {
       return null;
     },
     getAuthor: () => ({ name: resolveAuthorName() }),
-    getHostInfo: () => storageHostSnapshot(),
+    getHostInfo: () => activeShareHostSnapshot(),
     onChange: (status) => {
       send('library:status', status);
-      if (storageServer && status?.classes) {
-        storageServer.updateConfig({
-          allowedShareIds: status.classes.map((c) => c.shareId).filter(Boolean),
-        });
+      const allow = status?.classes ? sharedClassAllowList(status.classes) : null;
+      if (allow) {
+        storageServer?.updateConfig({ allowedShareIds: allow });
+        friendServer?.updateConfig({ allowedShareIds: allow });
       }
     },
   });
   syncStorageHost();
+  syncFriendHost();
   account = createAccount({
     dataDir: path.join(userData, 'account'),
     configFile: path.join(__dirname, 'account-config.json'),
@@ -1409,6 +1564,7 @@ app.on('will-quit', () => {
   account?.stop();
   devices?.stop();
   storageServer?.close();
+  friendServer?.close();
   if (server) {
     const { proc } = server;
     server = null;

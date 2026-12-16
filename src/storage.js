@@ -448,6 +448,10 @@ function createRemoteStore(baseUrl, { token = '', onFetch = globalThis.fetch } =
       return request('PUT', `/v1/shared/${safeSegment(shareId, 'shareId')}/class`, { json: info, tokenOverride });
     },
 
+    async createClassInvite(shareId, tokenOverride) {
+      return request('POST', `/v1/classes/${safeSegment(shareId, 'shareId')}/invite`, { json: {}, tokenOverride });
+    },
+
     async listSharedLectures(shareId, tokenOverride) {
       const data = await request('GET', `/v1/shared/${safeSegment(shareId, 'shareId')}/lectures`, { tokenOverride });
       return data?.lectures || [];
@@ -584,7 +588,7 @@ function createStorageServer(options = {}) {
     const hasExplicitOwner = Boolean(options.ownerKey);
     const state = {
       secret: saved?.secret || String(options.secret || options.ownerKey || crypto.randomBytes(24).toString('base64url')),
-      claimedBy: saved?.claimedBy ?? (hasExplicitOwner ? String(options.claimedBy || 'owner') : ''),
+      claimedBy: saved?.claimedBy || (hasExplicitOwner ? String(options.claimedBy || 'owner') : ''),
       ownerName: saved?.ownerName || String(options.ownerName || 'Owner'),
       ownerKey: hasExplicitOwner ? String(options.ownerKey) : (saved?.ownerKey || ''),
       claimCode: saved?.claimCode || (hasExplicitOwner || saved?.claimedBy ? '' : makeClaimCode()),
@@ -1036,6 +1040,26 @@ function createStorageServer(options = {}) {
           return sendJson(res, 200, { incoming, outgoing });
         }
 
+        if (parts.length === 4 && parts[3] === 'invite' && req.method === 'POST') {
+          const shareId = safeSegment(parts[2], 'shareId');
+          const cls = state.classes[shareId];
+          if (!cls) return sendJson(res, 404, { error: 'Shared class not found on this server.' });
+          if (auth.role !== 'owner' && cls.ownerId !== me) {
+            return sendJson(res, 403, { error: 'Only the class owner can generate a share invite.' });
+          }
+          const shareToken = createClassToken(state.secret, { shareId: cls.shareId, ownerId: cls.ownerId });
+          const invite = encodeClassInvite({
+            shareId: cls.shareId,
+            name: cls.name,
+            color: cls.color,
+            ownerId: cls.ownerId,
+            ownerName: cls.ownerName,
+            storageUrl: effectiveOrigin(req),
+            shareToken,
+          });
+          return sendJson(res, 200, { ok: true, shareToken, storageUrl: effectiveOrigin(req), invite });
+        }
+
         if (parts.length === 4 && parts[3] === 'request-join' && req.method === 'POST') {
           const shareId = safeSegment(parts[2], 'shareId');
           const cls = state.classes[shareId];
@@ -1149,7 +1173,10 @@ function createStorageServer(options = {}) {
           if (req.method === 'PUT') {
             const info = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString('utf8'));
             const prev = state.classes[shareId];
-            const ownerId = info.ownerId || prev?.ownerId || auth.userId || state.claimedBy || 'owner';
+            if (auth.role !== 'owner' && (!prev || prev.ownerId !== auth.userId)) {
+              return sendJson(res, 403, { error: 'Only the server or class owner can create or update shared classes.' });
+            }
+            const ownerId = prev?.ownerId || info.ownerId || auth.userId || state.claimedBy || 'owner';
             const merged = {
               ...(prev || {}),
               ...info,
@@ -1173,8 +1200,16 @@ function createStorageServer(options = {}) {
 
         if (parts.length === 5 && parts[3] === 'lectures') {
           const id = safeSegment(parts[4], 'lecture id');
+          const existing = await readJsonIfExists(path.join(folder.root, 'shared', shareId, 'lectures', `${id}.json`));
+          if (auth.role !== 'owner' && existing?.authorId) {
+            const ownerId = state.classes[shareId]?.ownerId;
+            if (auth.userId ? existing.authorId !== auth.userId : (ownerId && existing.authorId === ownerId)) {
+              return sendJson(res, 403, { error: 'You can only update or remove your own recordings in this shared class.' });
+            }
+          }
           if (req.method === 'PUT') {
             const meta = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString('utf8'));
+            if (auth.role !== 'owner' && auth.userId) meta.authorId = auth.userId;
             await folder.putSharedLecture(shareId, id, meta);
             return sendJson(res, 200, { ok: true });
           }
@@ -1193,6 +1228,13 @@ function createStorageServer(options = {}) {
             return res.end(buf);
           }
           if (req.method === 'PUT') {
+            const existing = await readJsonIfExists(path.join(folder.root, 'shared', shareId, 'lectures', `${id}.json`));
+            if (auth.role !== 'owner' && existing?.authorId) {
+              const ownerId = state.classes[shareId]?.ownerId;
+              if (auth.userId ? existing.authorId !== auth.userId : (ownerId && existing.authorId === ownerId)) {
+                return sendJson(res, 403, { error: 'You can only upload audio for your own recordings in this shared class.' });
+              }
+            }
             const buf = await readBody(req, MAX_BODY_BYTES);
             await atomicWrite(path.join(folder.root, 'shared', shareId, 'lectures', `${id}.br`), buf);
             return sendJson(res, 200, { ok: true, size: buf.length });

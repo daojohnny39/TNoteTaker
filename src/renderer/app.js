@@ -6211,9 +6211,20 @@ async function refreshFriendsDialog() {
   }
   lastFriendCard = res.friendCard || '';
   const myCode = res.me?.friendCode || '';
-  statusMsg.textContent = myCode
-    ? 'Share your friend code on this server, or copy your invite card to connect across servers.'
-    : 'No remote server configured yet. Paste a friend’s invite card below, or set up a server in Settings to share yours.';
+  const hasRemoteDriveServer = Boolean(res.hasOwnServer && !res.friendHostEnabled);
+  $('friend-host-card').hidden = hasRemoteDriveServer;
+  $('friend-host-toggle').checked = Boolean(res.friendHostEnabled);
+  if (myCode) {
+    statusMsg.textContent = res.friendHostEnabled
+      ? 'Direct friend link is on (shared classes only — your drive stays private).'
+      : hasRemoteDriveServer
+        ? 'Share your friend code on this server, or copy your invite card to connect across servers.'
+        : 'Connected for friends & shared classes — your own lectures stay private.';
+  } else {
+    statusMsg.textContent = res.friendHostError
+      ? `Couldn’t start direct friend link: ${res.friendHostError}`
+      : 'Turn on Direct friend link for a shareable key, or paste a friend’s invite card below.';
+  }
   content.hidden = false;
   $('friends-identity-card').hidden = !myCode;
   $('my-friend-code').textContent = myCode || '—';
@@ -6359,6 +6370,17 @@ async function loadFriendClasses(friend) {
 
 $('friends-dialog-close').addEventListener('click', closeFriendsDialog);
 $('friends-dialog-scrim').addEventListener('click', closeFriendsDialog);
+$('friend-host-toggle').addEventListener('change', async () => {
+  const toggle = $('friend-host-toggle');
+  const next = toggle.checked;
+  toggle.disabled = true;
+  try {
+    prefs = { ...prefs, ...(await window.tnt.setPrefs({ friendHostEnabled: next })) };
+    await refreshFriendsDialog();
+  } finally {
+    toggle.disabled = false;
+  }
+});
 $('friend-classes-close').addEventListener('click', () => {
   selectedFriend = null;
   $('friend-classes-wrap').hidden = true;

@@ -866,6 +866,12 @@ html.to-home::view-transition-new(root) { animation-name: screen-in-back; }
 }
 .friends-card-actions { display: flex; gap: 6px; flex: none; }
 .friends-card-actions .btn { height: 32px; padding: 0 11px; font-size: 12.5px; color: var(--text); }
+.friends-host-card { cursor: pointer; }
+.friends-host-card[hidden] { display: none; }
+.friends-card[hidden] { display: none; }
+.friends-host-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.friends-host-copy .field-label { margin: 0; }
+.friends-host-copy .help { margin: 0; }
 .friends-add-form { display: flex; flex-direction: column; gap: 7px; margin-bottom: 16px; }
 .friends-add-form .field-label { margin: 0; }
 .friends-add-form .input-row { gap: 8px; }

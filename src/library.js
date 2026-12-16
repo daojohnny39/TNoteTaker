@@ -1183,15 +1183,21 @@ function createLibrary({
     }
     let changed = false;
     const me = authorInfo();
+    const hostInfo = typeof getHostInfo === 'function' ? getHostInfo() : null;
+    const directoryStore = personal?.kind === 'remote'
+      ? personal
+      : (hostInfo?.enabled && hostInfo.url && hostInfo.ownerKey
+        ? createRemoteStore(hostInfo.url, { token: hostInfo.ownerKey })
+        : null);
     for (const cls of Object.values(index.classes)) {
       if (user !== forUser || !index) return;
-      // On a remote server, publish non-shared class headers too (with `hidden` respected) so
-      // approved friends can see what classes you take and request to join (contents stay gated!).
-      if (!cls.shareId && personal?.kind === 'remote') {
+      // On a remote server or built-in friend host, publish non-shared class headers too
+      // (with `hidden` respected) so approved friends can see your classes and request to join.
+      if (!cls.shareId && directoryStore) {
         const keyId = cls.id;
         if (!cls.publishedDir || cls.classMetaDirty) {
           try {
-            await personal.putClassInfo(keyId, {
+            await directoryStore.putClassInfo(keyId, {
               shareId: keyId,
               name: cls.name,
               color: cls.color,
@@ -1246,6 +1252,18 @@ function createLibrary({
     writeIndex();
     emit();
     await syncOneSharedClass(cls, user).catch(() => {});
+    if (storage?.kind === 'remote' && typeof storage.createClassInvite === 'function' && (!hostInfo?.enabled || storage.origin !== hostInfo.url)) {
+      try {
+        const minted = await storage.createClassInvite(cls.shareId);
+        if (minted?.shareToken) {
+          cls.shareUrl = minted.storageUrl || storage.origin || cls.shareUrl;
+          cls.shareToken = minted.shareToken;
+          writeIndex();
+        }
+      } catch {
+        // Keep existing class share metadata if server doesn't mint per-class invite tokens.
+      }
+    }
     emit();
     const invite = encodeClassInvite({
       shareId: cls.shareId,

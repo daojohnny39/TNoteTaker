@@ -612,6 +612,14 @@
         </div>
       </div>
 
+      <label class="friends-card friends-host-card" id="friend-host-card" hidden>
+        <div class="friends-host-copy">
+          <span class="field-label">Direct friend link</span>
+          <span class="help">Share your friend key and chosen classes directly — no remote drive shared.</span>
+        </div>
+        <input type="checkbox" id="friend-host-toggle" class="switch" role="switch">
+      </label>
+
       <form class="friends-add-form" id="friend-add-form" novalidate>
         <label class="field-label" for="friend-add-input">Add a friend</label>
         <div class="input-row">
@@ -860,10 +868,11 @@
               <label class="label" for="remote-cfg-name">Server name</label>
               <input class="input" id="remote-cfg-name" type="text" maxlength="80" autocomplete="off">
               <label class="label">Who can store &amp; access shared classes</label>
+              <p class="help">“Shared classes only” lets approved friends add recordings solely to classes you share with them.</p>
               <div class="segmented compact" id="remote-cfg-policy" role="radiogroup" aria-label="Remote server share policy">
                 <span class="seg-thumb" aria-hidden="true"></span>
                 <label><input type="radio" name="remote-cfg-policy" value="owner-only"><span>Only me</span></label>
-                <label><input type="radio" name="remote-cfg-policy" value="shared-classes"><span>Shared classes</span></label>
+                <label><input type="radio" name="remote-cfg-policy" value="shared-classes"><span>Shared classes only</span></label>
                 <label><input type="radio" name="remote-cfg-policy" value="anyone-with-key"><span>Anyone invited</span></label>
               </div>
               <label class="row"><span><span class="label">Allow friends to register</span></span><input type="checkbox" id="remote-cfg-reg" class="switch" role="switch"></label>

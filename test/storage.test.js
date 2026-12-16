@@ -279,3 +279,78 @@ test('friends connect across separate storage servers and account-auth unlocks c
     fs.rmSync(dirB, { recursive: true, force: true });
   }
 });
+
+test('pre-owned host gives owner a friend code and restricts friends to adding own lectures in owner-shared classes', async () => {
+  const dir = tempDir();
+  const srv = createStorageServer({
+    rootDir: dir,
+    claimedBy: 'owner-uid',
+    ownerName: 'Owner',
+    ownerKey: 'host-owner-key',
+    secret: 'host-secret',
+    sharePolicy: 'shared-classes',
+    allowFriendPersonalBackups: false,
+    requireFriendApproval: false,
+    requireJoinApproval: false,
+  });
+  try {
+    const addr = await srv.listen(0, '127.0.0.1');
+    const url = `http://127.0.0.1:${addr.port}`;
+    const owner = createRemoteStore(url, { token: 'host-owner-key' });
+
+    const ownerFriends = await owner.listFriends();
+    assert.match(ownerFriends.me.friendCode, /^FR-[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+
+    await owner.putClassInfo('shared-bio', {
+      shareId: 'shared-bio',
+      name: 'Bio 101',
+      color: 'moss',
+      hidden: false,
+      ownerId: 'owner-uid',
+      ownerName: 'Owner',
+    });
+    await owner.putSharedLecture('shared-bio', 'owner-lec-1', {
+      id: 'owner-lec-1',
+      title: 'Owner Lecture',
+      authorId: 'owner-uid',
+      authorName: 'Owner',
+    }, Buffer.from('owner-audio'));
+
+    const minted = await owner.createClassInvite('shared-bio');
+    assert.ok(minted.shareToken);
+    assert.ok(minted.invite.startsWith('tnt-class:'));
+
+    // Friend registers and requests friendship + class join.
+    const friendReg = await createRemoteStore(url).registerUser({ userId: 'friend-uid', displayName: 'Friend' });
+    const friend = createRemoteStore(url, { token: friendReg.token });
+    await friend.requestFriend({ friendCode: ownerFriends.me.friendCode });
+    await friend.requestJoinClass('shared-bio');
+
+    // Friend cannot create a new class on owner's server or overwrite owner's class/lecture.
+    await assert.rejects(
+      () => friend.putClassInfo('friend-new-class', { shareId: 'friend-new-class', name: 'Spam Class' }),
+      (err) => err.status === 403,
+    );
+    await assert.rejects(
+      () => friend.putClassInfo('shared-bio', { shareId: 'shared-bio', name: 'Hijacked', ownerId: 'friend-uid' }),
+      (err) => err.status === 403,
+    );
+    await assert.rejects(
+      () => friend.putSharedLecture('shared-bio', 'owner-lec-1', { id: 'owner-lec-1', title: 'Hijack' }, Buffer.from('bad')),
+      (err) => err.status === 403,
+    );
+
+    // Friend CAN add their own recording into the owner-shared class!
+    await friend.putSharedLecture('shared-bio', 'friend-lec-1', {
+      id: 'friend-lec-1',
+      title: 'Friend Lecture',
+      authorId: 'friend-uid',
+      authorName: 'Friend',
+    }, Buffer.from('friend-audio'));
+    const list = await owner.listSharedLectures('shared-bio');
+    assert.equal(list.length, 2);
+  } finally {
+    await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
