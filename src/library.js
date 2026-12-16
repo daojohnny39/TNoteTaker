@@ -164,6 +164,7 @@ function createLibrary({
   getStorage = null,
   getAuthor = null,
   getHostInfo = null,
+  getWriterKey = null,
   onChange,
   timers = globalThis,
 }) {
@@ -208,7 +209,8 @@ function createLibrary({
       // only ever gets their invite, even if the invite points at your server.
       const mine = !cls.shareOwnerId || cls.shareOwnerId === user;
       if (mine && configured?.kind === 'remote' && configured.origin === origin) return configured;
-      return createRemoteStore(origin, { token: cls.shareToken });
+      const writerKey = typeof getWriterKey === 'function' ? getWriterKey() || '' : '';
+      return Object.assign(createRemoteStore(origin, { token: cls.shareToken, writerKey }), { byInvite: true });
     }
     return configured || null;
   }
@@ -1162,7 +1164,10 @@ function createLibrary({
     if (user !== forUser || !index) return { added: 0 };
 
     // Push any local lectures in this class that haven't been synced or changed since last push.
-    const mine = Object.values(index.lectures).filter((m) => m.classId === cls.id && m.hasBody);
+    // Through an invite, only once this account's writer key is known: a lecture
+    // sent without one could be changed by anyone else holding the same invite.
+    const canWrite = !store.byInvite || Boolean(store.writerKey);
+    const mine = canWrite ? Object.values(index.lectures).filter((m) => m.classId === cls.id && m.hasBody) : [];
     for (const meta of mine) {
       if (meta.sharedRev === meta.rev && meta.sharedClassId === cls.id) continue;
       // The version being sent: a rename or save during the upload makes a newer one.
@@ -1250,6 +1255,8 @@ function createLibrary({
       } finally {
         externalRunning = false;
       }
+      // Kicked for an account signed in since: its turn now.
+      if (externalAgain && user && user !== forUser && index) kickExternal(user);
     })();
   }
 
@@ -1258,7 +1265,7 @@ function createLibrary({
     for (const d of [...(index.sharedDeletes || [])]) {
       if (user !== forUser || !index) return;
       const store = storageForClass(d);
-      if (!store) continue;
+      if (!store || (store.byInvite && !store.writerKey)) continue;
       let done = false;
       try {
         await store.deleteSharedLecture(d.shareId, d.id);
@@ -1448,7 +1455,17 @@ function createLibrary({
     // Only the class already linked to this invite is reused. A class of yours that
     // just has the same name stays yours: linking it would send all its lectures to
     // someone else's storage.
+    if (!parsed.ownerId) return { ok: false, message: 'That invite code doesn’t look valid.' };
     let existing = Object.values(index.classes).find((c) => c.shareId === parsed.shareId);
+    // Already linked: only the same class on the same server takes a newer invite.
+    // Anything else would send this class's lectures somewhere new.
+    if (existing) {
+      const yours = !existing.shareOwnerId || existing.shareOwnerId === user;
+      const elsewhere = (existing.shareUrl || '') !== (parsed.storageUrl || '') || existing.shareOwnerId !== parsed.ownerId;
+      if (yours || elsewhere) {
+        return { ok: false, message: 'You already have this class. Unlink it first to use a different invite for it.' };
+      }
+    }
 
     if (!existing) {
       if (Object.keys(index.classes).length >= MAX_CLASSES) {

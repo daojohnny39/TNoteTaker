@@ -285,12 +285,17 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
   // The owner key of the storage server this account claimed (user_metadata, so
   // only this account can read it). Kept out of status(): the window doesn't need it.
   let claimedKey = '';
+  // This account's secret for its lectures in classes joined by invite (see
+  // storage.js createRemoteStore), the same on all its computers.
+  let writerKey = '';
 
   function setUser(next) {
     const before = user?.id;
     user = describeUser(next);
     const key = next?.user_metadata?.claimedServerKey;
     claimedKey = user && typeof key === 'string' ? key.trim().slice(0, 256) : '';
+    const writer = next?.user_metadata?.shareWriterKey;
+    writerKey = user && typeof writer === 'string' && writer.length >= 32 ? writer.slice(0, 256) : '';
     if (!user) recovering = false;
     if (user?.id !== before) notice = '';
   }
@@ -554,6 +559,31 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
     }
   }
 
+  // Makes the writer key once per account: after reading the account again, so a key
+  // another computer just made is used rather than replaced.
+  let makingWriterKey = null;
+  function ensureWriterKey() {
+    if (!client || !user || writerKey) return Promise.resolve(writerKey);
+    makingWriterKey ||= (async () => {
+      try {
+        await refreshUser();
+        if (writerKey || !user) return writerKey;
+        const fresh = crypto.randomBytes(32).toString('base64url');
+        const { data, error } = await client.auth.updateUser({ data: { shareWriterKey: fresh } });
+        if (!error && data?.user) {
+          setUser(data.user);
+          emit();
+        }
+        return writerKey;
+      } catch {
+        return '';
+      } finally {
+        makingWriterKey = null;
+      }
+    })();
+    return makingWriterKey;
+  }
+
   // The claimed server, for this account's other computers to connect to.
   const claimedServer = () => (user ? { url: user.claimedServerUrl, name: user.claimedServerName, key: claimedKey } : null);
 
@@ -583,6 +613,8 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
   return {
     client,
     claimedServer,
+    writerKey: () => writerKey,
+    ensureWriterKey,
     refreshUser,
     setClaimedServer,
     status,

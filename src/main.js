@@ -214,6 +214,8 @@ function cleanPrefs(input) {
   if (typeof input.storageFolder === 'string' && input.storageFolder.length <= 1024) out.storageFolder = input.storageFolder.trim();
   if (typeof input.storageUrl === 'string' && input.storageUrl.length <= 512) out.storageUrl = input.storageUrl.trim().replace(/\/+$/, '');
   if (typeof input.storageKey === 'string' && input.storageKey.length <= 256) out.storageKey = input.storageKey.trim();
+  // The URL the key was given for (set by setPrefs, never by the window).
+  if (typeof input.storageKeyUrl === 'string' && input.storageKeyUrl.length <= 512) out.storageKeyUrl = input.storageKeyUrl.trim();
   // Built-in storage server host settings (for a home desktop / NAS-attached machine).
   if (typeof input.storageHostEnabled === 'boolean') out.storageHostEnabled = input.storageHostEnabled;
   if (Number.isFinite(Number(input.storageHostPort))) {
@@ -271,6 +273,7 @@ function loadPrefs() {
     storageFolder: '',
     storageUrl: '',
     storageKey: '',
+    storageKeyUrl: '',
     storageHostEnabled: false,
     storageHostPort: DEFAULT_STORAGE_PORT,
     storageHostDir: '',
@@ -288,6 +291,8 @@ function loadPrefs() {
     // Performance stats show only with Advanced settings on, so whoever turned them
     // on before that switch existed keeps seeing them.
     if (saved.advancedSettings === undefined && saved.showStats) saved.advancedSettings = true;
+    // Saved before keys were tied to a URL: the key is for the URL saved with it.
+    if (saved.storageKey && saved.storageKeyUrl === undefined) saved.storageKeyUrl = saved.storageUrl || '';
     return { ...defaults, ...saved };
   } catch {
     return defaults;
@@ -326,7 +331,7 @@ function resolveAuthorName() {
 function ownedServerUrl() {
   const claimed = account?.claimedServer?.();
   if (!prefs || prefs.storageMode !== 'remote' || !prefs.storageUrl || !claimed?.key) return '';
-  return claimed.url === prefs.storageUrl && claimed.key === prefs.storageKey ? prefs.storageUrl : '';
+  return claimed.url === prefs.storageUrl && claimed.key === storageKey() ? prefs.storageUrl : '';
 }
 
 function activeHostRoot() {
@@ -537,25 +542,34 @@ async function syncFriendHost() {
   return friendHostSnapshot();
 }
 
-// A storage key belongs to one server. A new URL with the old key would hand that
-// key to the new server, so the key goes unless the change brings one for it.
-function withKeyForUrl(before, patch) {
-  if (patch.storageUrl === undefined || !before || patch.storageUrl === before.storageUrl) return patch;
-  if (patch.storageKey !== undefined && patch.storageKey !== before.storageKey) return patch;
-  return { ...patch, storageKey: '' };
+// A storage key belongs to the server it was given for, and only goes to that
+// one: another URL with the old key would hand the key to that server. A change
+// that brings a new key ties it to the URL it comes with. The same key coming back
+// (a field the window didn't clear) stays tied to its old URL.
+function mergeStoragePrefs(before, cleaned) {
+  const { storageKeyUrl: _fromWindow, ...patch } = cleaned;
+  const next = { ...before, ...patch };
+  if (patch.storageKey !== undefined && patch.storageKey !== (before?.storageKey || '')) {
+    next.storageKeyUrl = patch.storageKey ? next.storageUrl || '' : '';
+  }
+  return next;
+}
+
+// The storage key, only while the URL is the one it was given for.
+function storageKey(p = prefs) {
+  return p?.storageKey && p.storageKeyUrl === p.storageUrl ? p.storageKey : '';
 }
 
 async function setPrefs(patch) {
   const prevStorage = prefs
-    ? `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${prefs.storageKey}|${prefs.storageHostEnabled}|${prefs.storageHostDir}|${prefs.friendHostEnabled}`
+    ? `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${storageKey()}|${prefs.storageHostEnabled}|${prefs.storageHostDir}|${prefs.friendHostEnabled}`
     : '';
-  const cleaned = cleanPrefs(patch);
-  prefs = { ...prefs, ...withKeyForUrl(prefs, cleaned) };
+  prefs = mergeStoragePrefs(prefs, cleanPrefs(patch));
   applyTheme();
   devices?.update({ sharing: prefs.shareEngine, claimedServerUrl: ownedServerUrl() });
   writePrefsFile();
   await Promise.all([syncStorageHost(), syncFriendHost()]);
-  const nextStorage = `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${prefs.storageKey}|${prefs.storageHostEnabled}|${prefs.storageHostDir}|${prefs.friendHostEnabled}`;
+  const nextStorage = `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${storageKey()}|${prefs.storageHostEnabled}|${prefs.storageHostDir}|${prefs.friendHostEnabled}`;
   if (nextStorage !== prevStorage) library?.refresh();
   return prefs;
 }
@@ -1096,17 +1110,39 @@ app.whenReady().then(() => {
     return { ok: true, path: res.filePaths[0] };
   });
   ipcMain.handle('storage:test', async (_event, draft) => {
-    const candidate = draft && typeof draft === 'object' ? { ...prefs, ...withKeyForUrl(prefs, cleanPrefs(draft)) } : prefs;
+    const merged = draft && typeof draft === 'object' ? mergeStoragePrefs(prefs, cleanPrefs(draft)) : prefs;
+    const candidate = { ...merged, storageKey: storageKey(merged) };
     if (candidate.storageMode === 'none') return { ok: true, mode: 'none', message: 'Account cloud sync only.' };
     try {
       const backend = createStorageBackend(candidate);
       if (!backend) return { ok: false, message: 'Enter a NAS folder path or remote server URL first.' };
       const result = await backend.testConnection();
+      if (result.mode === 'remote' && result.role === 'owner') return { ok: true, ...result, ...(await adoptOwnedServer(candidate, result)) };
       return { ok: true, ...result };
     } catch (err) {
       return { ok: false, message: err.message || 'Could not connect to storage target.' };
     }
   });
+  // A server you typed the owner key for (another computer's "Host storage server",
+  // say) becomes this account's server, so lectures back up there, unless the
+  // account already has a different one. Only for a key you gave, never one a
+  // server handed out when you signed up as a friend.
+  async function adoptOwnedServer(candidate, result) {
+    const url = String(candidate.storageUrl || '').replace(/\/+$/, '');
+    const key = candidate.storageKey;
+    const claimed = account?.claimedServer?.();
+    if (!claimed || !url || !key || key.startsWith('tnt-usr:') || prefs.storageUrl !== url || storageKey() !== key) return {};
+    if (claimed.url && claimed.url !== url) {
+      return { note: `Connected as owner. Lectures back up to ${claimed.name || claimed.url}, the server your account claimed.` };
+    }
+    if (claimed.url === url && claimed.key === key) return {};
+    const saved = await account.setClaimedServer({ url, name: result.serverName || '', key });
+    if (!saved?.ok) return {};
+    devices?.update({ claimedServerUrl: ownedServerUrl() });
+    library?.refresh();
+    return { note: 'Connected as owner. Your lectures back up here, from all your computers.' };
+  }
+
   ipcMain.handle('storage:host-status', () => storageHostSnapshot());
   ipcMain.handle('storage:regenerate-key', async () => {
     prefs.storageHostKey = crypto.randomBytes(18).toString('base64url');
@@ -1124,11 +1160,11 @@ app.whenReady().then(() => {
     if (!url) return null;
     let token = '';
     if (overrideUrl) {
-      if (overrideUrl === prefs.storageUrl) token = prefs.storageKey || '';
+      if (overrideUrl === prefs.storageUrl) token = storageKey();
       else if (prefs.storageHostEnabled && overrideUrl === storageHostState.url) token = prefs.storageHostKey || '';
       else if (prefs.friendHostEnabled && overrideUrl === friendHostState.url) token = prefs.friendHostKey || '';
     } else {
-      token = (prefs.storageMode === 'remote' && prefs.storageUrl ? prefs.storageKey : '')
+      token = (prefs.storageMode === 'remote' && prefs.storageUrl ? storageKey() : '')
         || (prefs.storageHostEnabled ? prefs.storageHostKey : '')
         || (prefs.friendHostEnabled ? prefs.friendHostKey : '');
     }
@@ -1166,7 +1202,7 @@ app.whenReady().then(() => {
   async function ensureTokenOnServer(targetUrl, { register = true } = {}) {
     const clean = String(targetUrl || '').trim().replace(/\/+$/, '');
     if (!clean) return '';
-    if (clean === prefs.storageUrl && prefs.storageKey) return prefs.storageKey;
+    if (clean === prefs.storageUrl && storageKey()) return storageKey();
     if (prefs.storageHostEnabled && clean === storageHostState.url && prefs.storageHostKey) return prefs.storageHostKey;
     if (prefs.friendHostEnabled && clean === friendHostState.url && prefs.friendHostKey) return prefs.friendHostKey;
     const store = loadPeerStore();
@@ -1199,7 +1235,7 @@ app.whenReady().then(() => {
     try {
       const res = await createRemoteStore(clean, { token: key }).getServerConfig();
       if (res?.role !== 'owner') return null;
-      if (prefs.storageMode !== 'remote' || prefs.storageUrl !== clean || prefs.storageKey !== key) {
+      if (prefs.storageMode !== 'remote' || prefs.storageUrl !== clean || storageKey() !== key) {
         await setPrefs({ storageMode: 'remote', storageUrl: clean, storageKey: key });
         send('prefs:updated', prefs);
       }
@@ -1216,11 +1252,12 @@ app.whenReady().then(() => {
   // `config` is what the server said with this computer's key, as its owner.
   async function rememberOwnedServer(config) {
     const claimed = account?.claimedServer?.();
-    if (!claimed || prefs.storageMode !== 'remote' || !prefs.storageUrl || !prefs.storageKey) return;
-    if (claimed.url !== prefs.storageUrl || (claimed.key && claimed.key !== prefs.storageKey)) return;
+    const key = storageKey();
+    if (!claimed || prefs.storageMode !== 'remote' || !prefs.storageUrl || !key) return;
+    if (claimed.url !== prefs.storageUrl || (claimed.key && claimed.key !== key)) return;
     const name = config?.serverName || '';
-    if (claimed.key === prefs.storageKey && (!name || claimed.name === name)) return;
-    await account.setClaimedServer({ url: prefs.storageUrl, name, key: prefs.storageKey });
+    if (claimed.key === key && (!name || claimed.name === name)) return;
+    await account.setClaimedServer({ url: prefs.storageUrl, name, key });
     devices?.update({ claimedServerUrl: ownedServerUrl() });
   }
 
@@ -1235,16 +1272,16 @@ app.whenReady().then(() => {
       if (claimed.url && claimed.key) {
         // Never overwrite a user's explicit NAS folder or a different already-configured server.
         const canAutoAttach = prefs.storageMode === 'none'
-          || (prefs.storageMode === 'remote' && (!prefs.storageUrl || (prefs.storageUrl === claimed.url && prefs.storageKey !== claimed.key)));
+          || (prefs.storageMode === 'remote' && (!prefs.storageUrl || (prefs.storageUrl === claimed.url && storageKey() !== claimed.key)));
         if (canAutoAttach) await tryAccountOwnerUnlock(claimed.url);
       }
       // The account names this computer's server but has no key for it yet (claimed
       // before this version): checked once with this computer's key, then saved.
-      const mineNow = `${prefs.storageUrl}|${prefs.storageKey}`;
-      if (prefs.storageMode === 'remote' && prefs.storageUrl && prefs.storageKey && ownerChecked !== mineNow
+      const mineNow = `${prefs.storageUrl}|${storageKey()}`;
+      if (prefs.storageMode === 'remote' && prefs.storageUrl && storageKey() && ownerChecked !== mineNow
         && claimed.url === prefs.storageUrl && !claimed.key) {
         ownerChecked = mineNow;
-        const res = await createRemoteStore(prefs.storageUrl, { token: prefs.storageKey }).getServerConfig().catch(() => null);
+        const res = await createRemoteStore(prefs.storageUrl, { token: storageKey() }).getServerConfig().catch(() => null);
         if (res?.role === 'owner') await rememberOwnedServer(res.config);
       }
     } catch {
@@ -1354,14 +1391,14 @@ app.whenReady().then(() => {
   // one asked, so a server can't send your recordings somewhere else.
   async function joinApproved(store, url, shareId, invite) {
     const key = `${url}|${shareId}`;
-    if (!store.joins[key]) return;
+    if (!store.joins[key]) return false;
     const parsed = decodeClassInvite(invite);
-    if (!parsed || parsed.shareId !== String(shareId || '').toLowerCase()) return;
+    if (!parsed || parsed.shareId !== String(shareId || '').toLowerCase()) return false;
     const res = await library.joinSharedClass({ ...parsed, storageUrl: url }).catch(() => null);
-    if (res?.ok) {
-      delete store.joins[key];
-      savePeerStore(store);
-    }
+    if (!res?.ok) return false;
+    delete store.joins[key];
+    savePeerStore(store);
+    return true;
   }
 
   ipcMain.handle('friends:status', async () => {
@@ -1431,8 +1468,8 @@ app.whenReady().then(() => {
         for (const req of jData?.incoming || []) joinIncoming.push({ ...req, serverUrl: url });
         for (const req of jData?.outgoing || []) {
           if (req.status === 'approved' && req.invite) {
-            await joinApproved(store, url, req.shareId, req.invite);
-            await c.dismissJoinRequest(req.id).catch(() => {});
+            // Cleared from the server only once joined, so an approval isn't lost.
+            if (await joinApproved(store, url, req.shareId, req.invite)) await c.dismissJoinRequest(req.id).catch(() => {});
           } else if (req.status === 'pending') {
             joinOutgoing.push({ ...req, serverUrl: url });
           }
@@ -1613,7 +1650,7 @@ app.whenReady().then(() => {
     // Where this account's own lectures are backed up: a folder, or the server this
     // account claimed. Never a friend's server, even one that takes backups.
     getStorage: () => {
-      const configured = prefs?.storageMode === 'remote' && !ownedServerUrl() ? null : createStorageBackend(prefs);
+      const configured = prefs?.storageMode === 'remote' && !ownedServerUrl() ? null : createStorageBackend({ ...prefs, storageKey: storageKey() });
       if (configured) return configured;
       if (prefs?.storageHostEnabled && storageServer) {
         return createStorageBackend({ storageMode: 'folder', storageFolder: activeHostRoot() });
@@ -1621,6 +1658,7 @@ app.whenReady().then(() => {
       return null;
     },
     getAuthor: () => ({ name: resolveAuthorName() }),
+    getWriterKey: () => account?.writerKey?.() || '',
     getHostInfo: () => activeShareHostSnapshot(),
     onChange: (status) => {
       send('library:status', status);
@@ -1647,6 +1685,7 @@ app.whenReady().then(() => {
         devices.start(next.user.id);
         maybeAutoConnectClaimedServer();
         devices.update({ claimedServerUrl: ownedServerUrl() });
+        if (!account.writerKey()) account.ensureWriterKey().then((key) => key && library.refresh());
       } else if (next.state !== 'loading') {
         library.stop();
         devices.stop();

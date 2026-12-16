@@ -45,7 +45,8 @@ const publicUrl = argValue('--public-url') || process.env.TNT_PUBLIC_URL || '';
 // Whether a server already answers on this port (the systemd service, say).
 function portInUse() {
   return new Promise((resolve) => {
-    const socket = net.connect({ port, host: '127.0.0.1' });
+    const probe = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
+    const socket = net.connect({ port, host: probe });
     socket.once('connect', () => {
       socket.destroy();
       resolve(true);

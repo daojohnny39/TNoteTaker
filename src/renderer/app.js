@@ -2726,7 +2726,10 @@ function renderStoragePrefs() {
   if (document.activeElement !== $('display-name-input')) $('display-name-input').value = prefs.displayName || '';
   if (document.activeElement !== $('storage-folder-input')) $('storage-folder-input').value = prefs.storageFolder || '';
   if (document.activeElement !== $('storage-url-input')) $('storage-url-input').value = prefs.storageUrl || '';
-  if (document.activeElement !== $('storage-key-input')) $('storage-key-input').value = prefs.storageKey || '';
+  // A key saved for another URL isn't used for this one (main.js), so it isn't shown.
+  if (document.activeElement !== $('storage-key-input')) {
+    $('storage-key-input').value = prefs.storageKeyUrl === prefs.storageUrl ? prefs.storageKey || '' : '';
+  }
 
   const hostOn = Boolean(prefs.storageHostEnabled);
   $('storage-host-toggle').checked = hostOn;
@@ -2845,7 +2848,11 @@ $('storage-mode-segmented').addEventListener('change', (event) => {
   }
 });
 $('storage-folder-input').addEventListener('change', (event) => setPrefs({ storageFolder: event.target.value.trim() }));
-$('storage-url-input').addEventListener('change', (event) => setPrefs({ storageUrl: event.target.value.trim() }));
+$('storage-url-input').addEventListener('change', (event) => {
+  // A new server needs its own key: the old one isn't sent to it.
+  if (event.target.value.trim().replace(/\/+$/, '') !== prefs.storageUrl) $('storage-key-input').value = '';
+  setPrefs({ storageUrl: event.target.value.trim() });
+});
 $('storage-key-input').addEventListener('change', (event) => setPrefs({ storageKey: event.target.value.trim() }));
 $('storage-browse-btn').addEventListener('click', async () => {
   const res = await window.tnt.pickStorageFolder();
@@ -2864,7 +2871,7 @@ async function testStorageConnection() {
   await setPrefs(draft);
   const res = await window.tnt.testStorage(draft);
   if (res.ok) {
-    note.textContent = res.mode === 'remote' ? `Connected to ${res.origin}${res.role ? ` (${res.role})` : ''}.` : `Connected to ${res.root || 'archive folder'}.`;
+    note.textContent = res.note || (res.mode === 'remote' ? `Connected to ${res.origin}${res.role ? ` (${res.role})` : ''}.` : `Connected to ${res.root || 'archive folder'}.`);
     note.dataset.kind = 'ok';
   } else {
     note.textContent = res.message || 'Connection failed.';
@@ -2900,6 +2907,7 @@ $('remote-claim-submit-btn').addEventListener('click', async () => {
   prefs.storageMode = 'remote';
   prefs.storageUrl = url.replace(/\/+$/, '');
   prefs.storageKey = res.ownerKey || '';
+  prefs.storageKeyUrl = prefs.storageUrl;
   renderStoragePrefs();
   $('remote-claim-box').hidden = true;
   $('remote-claim-code-input').value = '';
@@ -2926,6 +2934,7 @@ $('remote-register-friend-btn').addEventListener('click', async () => {
   prefs.storageMode = 'remote';
   prefs.storageUrl = url.replace(/\/+$/, '');
   prefs.storageKey = res.token || '';
+  prefs.storageKeyUrl = prefs.storageUrl;
   renderStoragePrefs();
   note.textContent = `Connected to server · Friend code: ${res.user?.friendCode || ''}`;
   note.dataset.kind = 'ok';
@@ -2951,6 +2960,7 @@ async function connectWithAccount(urlOverride = '') {
   prefs.storageMode = 'remote';
   prefs.storageUrl = url.replace(/\/+$/, '');
   prefs.storageKey = res.ownerKey || '';
+  prefs.storageKeyUrl = prefs.storageUrl;
   renderStoragePrefs();
   note.textContent = `Connected as owner (${res.config?.serverName || url}).`;
   note.dataset.kind = 'ok';

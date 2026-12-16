@@ -325,7 +325,10 @@ function createFolderStore(rootDir) {
 const REQUEST_TIMEOUT = 20_000;
 const BODY_TIMEOUT = 5 * 60_000;
 
-function createRemoteStore(baseUrl, { token = '', onFetch = globalThis.fetch } = {}) {
+// `writerKey` is the app's own secret for its lectures in classes joined by invite:
+// one invite is often shared by a whole class, so the invite alone can't say whose
+// lecture is whose. The server keeps only a hash of it.
+function createRemoteStore(baseUrl, { token = '', writerKey = '', onFetch = globalThis.fetch } = {}) {
   const origin = String(baseUrl || '').trim().replace(/\/+$/, '');
   if (!origin) throw new Error('Remote storage URL is required');
   if (typeof onFetch !== 'function') throw new Error('fetch is unavailable in this runtime');
@@ -334,6 +337,7 @@ function createRemoteStore(baseUrl, { token = '', onFetch = globalThis.fetch } =
     const authToken = tokenOverride ?? token;
     const reqHeaders = { ...headers };
     if (authToken) reqHeaders.Authorization = `Bearer ${authToken}`;
+    if (writerKey) reqHeaders['X-TNT-Writer'] = writerKey;
     let body;
     if (json !== undefined) {
       reqHeaders['Content-Type'] = 'application/json';
@@ -365,6 +369,7 @@ function createRemoteStore(baseUrl, { token = '', onFetch = globalThis.fetch } =
   return {
     kind: 'remote',
     origin,
+    writerKey,
 
     async testConnection(tokenOverride) {
       const health = await request('GET', '/v1/health', { tokenOverride });
@@ -635,6 +640,7 @@ function createStorageServer(options = {}) {
       joinRequests: Array.isArray(saved?.joinRequests) ? saved.joinRequests : [],
     };
     if (SHARE_POLICIES.includes(options.sharePolicy)) state.config.sharePolicy = options.sharePolicy;
+    lowercaseIds(state);
     // Ensure pre-claimed owner has a user record so friend requests with owner work cleanly.
     if (state.claimedBy && !state.users[state.claimedBy]) {
       state.users[state.claimedBy] = {
@@ -648,6 +654,65 @@ function createStorageServer(options = {}) {
     }
     if (persistStateSync(state) && fromLegacy) fs.rmSync(legacyStateFile(), { force: true });
     return state;
+  }
+
+  // State saved before ids were lowercased. Each id becomes lowercase. Where two
+  // users differ only in case, the one already lowercase (Supabase ids are) keeps
+  // it, else the first made; the others are dropped and their tokens stop working,
+  // so nobody takes over another user's folder. Folders move to their lowercase
+  // names, unless one is already there.
+  function lowercaseIds(st) {
+    const lower = (v) => String(v || '').toLowerCase();
+    const rank = (u) => [u.role === 'owner' ? 0 : 1, u.userId === lower(u.userId) ? 0 : 1, String(u.createdAt || '')];
+    const byRank = (a, b) => {
+      const [x, y] = [rank(a), rank(b)];
+      return x[0] - y[0] || x[1] - y[1] || x[2].localeCompare(y[2]);
+    };
+    const users = {};
+    for (const u of Object.values(st.users).filter((v) => v && typeof v.userId === 'string').sort(byRank)) {
+      const key = lower(u.userId);
+      if (!users[key]) users[key] = { ...u, userId: key };
+    }
+    st.users = users;
+    st.claimedBy = lower(st.claimedBy);
+    st.friendships = st.friendships
+      .map((f) => ({ ...f, fromId: lower(f.fromId), toId: lower(f.toId) }))
+      .filter((f) => users[f.fromId] && users[f.toId]);
+    const classes = {};
+    for (const [key, c] of Object.entries(st.classes)) {
+      const id = lower(key);
+      if (classes[id] && key !== id) continue; // the lowercase one was there first
+      classes[id] = {
+        ...c,
+        shareId: id,
+        ownerId: lower(c.ownerId),
+        members: [...new Set((Array.isArray(c.members) ? c.members : []).map(lower))],
+      };
+    }
+    st.classes = classes;
+    st.joinRequests = st.joinRequests.map((r) => ({
+      ...r,
+      shareId: lower(r.shareId),
+      classOwnerId: lower(r.classOwnerId),
+      fromId: lower(r.fromId),
+    }));
+    for (const area of ['personal', 'shared']) {
+      let names = [];
+      try {
+        names = fs.readdirSync(path.join(rootDir, area));
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        const want = lower(name);
+        if (want === name || names.includes(want)) continue;
+        try {
+          fs.renameSync(path.join(rootDir, area, name), path.join(rootDir, area, want));
+        } catch {
+          // Left where it is: not reachable under its old name any more.
+        }
+      }
+    }
   }
 
   function persistStateSync(targetState = state) {
@@ -783,9 +848,12 @@ function createStorageServer(options = {}) {
     if (!claims) return { ok: false, status: 403, error: 'Invalid or expired class share token' };
     const check = canAccessSharedClass({ role: 'classmate', fromInvite: true, shareId: claims.shareId }, target.shareId);
     if (check !== true) return check;
-    // Invite holders have no account here; the invite itself is who they are.
-    const tokenHash = crypto.createHash('sha256').update(bearer).digest('base64url');
-    return { ok: true, role: 'classmate', shareId: claims.shareId, tokenHash };
+    // Invite holders have no account here: who they are is their writer key, or for
+    // an app without one, the invite itself.
+    const hash = (value) => crypto.createHash('sha256').update(value).digest('base64url');
+    const writer = String(req.headers['x-tnt-writer'] || '');
+    const writerHash = writer.length >= 16 && writer.length <= 256 ? hash(writer) : '';
+    return { ok: true, role: 'classmate', shareId: claims.shareId, tokenHash: hash(bearer), writerHash };
   }
 
   // Who wrote a shared lecture, kept with it on the server so only they (or the
@@ -793,6 +861,7 @@ function createStorageServer(options = {}) {
   function writerOf(auth) {
     if (auth.role === 'owner') return 'owner';
     if (auth.userId) return `user:${auth.userId}`;
+    if (auth.writerHash) return `writer:${auth.writerHash}`;
     return `invite:${auth.tokenHash}`;
   }
 
@@ -867,6 +936,16 @@ function createStorageServer(options = {}) {
             createdAt: new Date().toISOString(),
           };
           state.users[ownerId] = ownerUser;
+          // Classes left by an owner before a reset go to the new owner.
+          for (const cls of Object.values(state.classes)) {
+            if (state.users[cls.ownerId]) continue;
+            const was = cls.ownerId;
+            cls.ownerId = ownerId;
+            cls.ownerName = ownerName;
+            cls.members = [...new Set([...(cls.members || []).filter((m) => m !== was), ownerId])];
+            for (const r of state.joinRequests) if (r.shareId === cls.shareId) r.classOwnerId = ownerId;
+            await folder.putClassInfo(cls.shareId, cls).catch(() => {});
+          }
           persistStateSync();
           return sendJson(res, 200, { ok: true, ownerKey, user: sanitizeUser(ownerUser), config: state.config });
         }
@@ -958,6 +1037,12 @@ function createStorageServer(options = {}) {
             existing.displayName = displayName;
             persistStateSync();
             return sendJson(res, 200, { ok: true, token: existing.token, user: sanitizeUser(existing) });
+          }
+          // An id that was someone's here before (the owner before a reset, say) still
+          // owns their classes and backups, so it can't be signed up for again.
+          const ownsClasses = Object.values(state.classes).some((c) => c.ownerId === userId);
+          if (ownsClasses || fs.existsSync(path.join(folder.root, 'personal', userId))) {
+            return sendJson(res, 403, { error: 'That account was used on this server before and can’t be registered again.' });
           }
           const user = {
             userId,

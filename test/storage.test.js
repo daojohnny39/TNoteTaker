@@ -454,11 +454,15 @@ test('shared lectures can be changed only by whoever added them', async () => {
     const owner = createRemoteStore(url, { token: 'k-owner' });
     await owner.putClassInfo('bio', { name: 'Bio' });
     await owner.putSharedLecture('bio', 'by-owner', { id: 'by-owner', authorId: 'owner' }, Buffer.from('o'));
-    const alex = createRemoteStore(url, { token: createClassToken('s-2', { shareId: 'bio', issuedAt: 1 }) });
-    const sam = createRemoteStore(url, { token: createClassToken('s-2', { shareId: 'bio', issuedAt: 2 }) });
+    // One invite, pasted into a group chat: each app's own writer key tells them apart.
+    const groupInvite = createClassToken('s-2', { shareId: 'bio', issuedAt: 1 });
+    const alex = createRemoteStore(url, { token: groupInvite, writerKey: 'alex-writer-key-0123456789' });
+    const sam = createRemoteStore(url, { token: groupInvite, writerKey: 'sam-writer-key-0123456789' });
+    // Alex again, through a newer invite (another computer, an approved join): still Alex.
+    const alexAgain = createRemoteStore(url, { token: createClassToken('s-2', { shareId: 'bio', issuedAt: 9 }), writerKey: 'alex-writer-key-0123456789' });
     await alex.putSharedLecture('bio', 'by-alex', { id: 'by-alex', authorId: 'u-alex', title: 'v1' }, Buffer.from('a1'));
     // Alex can update his own; Sam can't touch it, nor the owner's.
-    await alex.putSharedLecture('bio', 'by-alex', { id: 'by-alex', authorId: 'u-alex', title: 'v2' }, Buffer.from('a2'));
+    await alexAgain.putSharedLecture('bio', 'by-alex', { id: 'by-alex', authorId: 'u-alex', title: 'v2' }, Buffer.from('a2'));
     await assert.rejects(() => sam.putSharedLecture('bio', 'by-alex', { id: 'by-alex', title: 'hijack' }, Buffer.from('s')), (err) => err.status === 403);
     await assert.rejects(() => sam.deleteSharedLecture('bio', 'by-alex'), (err) => err.status === 403);
     await assert.rejects(() => sam.deleteSharedLecture('bio', 'by-owner'), (err) => err.status === 403);
@@ -522,6 +526,64 @@ test('a lecture file only counts for the lecture it is named after', async () =>
     fs.writeFileSync(path.join(dir, 'shared', 'bio', 'lectures', 'fake.json'), JSON.stringify({ id: 'real', title: 'Fake' }));
     assert.deepEqual((await store.listSharedLectures('bio')).map((l) => l.title), ['Real']);
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ids saved before they were lowercased are lowercased on load, and a case twin is dropped', async () => {
+  const dir = tempDir();
+  const write = (rel, data) => {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), data);
+  };
+  write('server-state.json', JSON.stringify({
+    secret: 's', claimedBy: 'Owner-Id', ownerKey: 'k-owner',
+    users: {
+      'Owner-Id': { userId: 'Owner-Id', token: 'k-owner', role: 'owner', createdAt: '2026-01-01' },
+      'VICTIM-ID': { userId: 'VICTIM-ID', token: 'tnt-usr:twin', role: 'member', createdAt: '2026-01-02' },
+      'victim-id': { userId: 'victim-id', token: 'tnt-usr:real', role: 'member', createdAt: '2026-01-03' },
+      'Solo-Id': { userId: 'Solo-Id', token: 'tnt-usr:solo', role: 'member', createdAt: '2026-01-04' },
+    },
+    classes: { 'BIO': { shareId: 'BIO', ownerId: 'Owner-Id', members: ['Owner-Id', 'Solo-Id'] } },
+    config: { allowFriendPersonalBackups: true },
+  }));
+  write('personal/Solo-Id/lectures/p1.json', JSON.stringify({ id: 'p1' }));
+  const server = createStorageServer({ rootDir: dir });
+  try {
+    const st = server.state();
+    assert.deepEqual(Object.keys(st.users).sort(), ['owner-id', 'solo-id', 'victim-id']);
+    assert.equal(st.users['victim-id'].token, 'tnt-usr:real');
+    assert.equal(st.claimedBy, 'owner-id');
+    assert.deepEqual(st.classes.bio.members, ['owner-id', 'solo-id']);
+    const { port } = await server.listen(0, '127.0.0.1');
+    const url = `http://127.0.0.1:${port}`;
+    await assert.rejects(() => createRemoteStore(url, { token: 'tnt-usr:twin' }).getMe(), (err) => err.status === 403);
+    // Solo keeps their backups under the lowercase id.
+    assert.equal((await createRemoteStore(url, { token: 'tnt-usr:solo' }).listPersonalLectures('solo-id')).length, 1);
+  } finally {
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('after a reset, the old owner id can’t sign up again, and its classes go to the new owner', async () => {
+  const dir = tempDir();
+  const server = createStorageServer({ rootDir: dir, allowFriendPersonalBackups: true });
+  try {
+    const { port } = await server.listen(0, '127.0.0.1');
+    const url = `http://127.0.0.1:${port}`;
+    const anon = createRemoteStore(url);
+    const first = await anon.claimServer({ claimCode: server.state().claimCode, ownerId: 'u-old' });
+    const old = createRemoteStore(url, { token: first.ownerKey });
+    await old.putClassInfo('bio', { name: 'Bio' });
+    await old.putPersonalLecture('u-old', 'p1', { id: 'p1' }, Buffer.from('SECRET'));
+    const code = server.resetClaim();
+    const fresh = await anon.claimServer({ claimCode: code, ownerId: 'u-new' });
+    assert.equal(server.state().classes.bio.ownerId, 'u-new');
+    assert.equal((await createRemoteStore(url, { token: fresh.ownerKey }).createClassInvite('bio')).ok, true);
+    await assert.rejects(() => anon.registerUser({ userId: 'u-old' }), (err) => err.status === 403);
+  } finally {
+    await server.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

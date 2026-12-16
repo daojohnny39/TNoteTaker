@@ -1136,6 +1136,7 @@ test('friends link a shared class via remote storage server, see attribution, an
       dataDir: dirB,
       getClient: () => accountB.client,
       getAuthor: () => ({ name: 'Bob' }),
+      getWriterKey: () => 'bob-writer-key-0123456789abcdef',
       timers: timersB,
     });
     libB.start(OTHER);
@@ -1227,7 +1228,13 @@ test('shared classes: a join never takes over a same-named class, and shared cop
     assert.ok(await until(async () => (await onServer()).length === 2, timersA));
 
     // Bob's own "Biology" (with a private lecture) stays his: the invite makes a class of its own.
-    const libB = createLibrary({ dataDir: dirB, getClient: () => accountB.client, getAuthor: () => ({ name: 'Bob' }), timers: timersB });
+    const libB = createLibrary({
+      dataDir: dirB,
+      getClient: () => accountB.client,
+      getAuthor: () => ({ name: 'Bob' }),
+      getWriterKey: () => 'bob-writer-key-0123456789abcdef',
+      timers: timersB,
+    });
     libB.start(OTHER);
     const bobBio = id(40);
     libB.addClass({ id: bobBio, name: 'Biology', color: 'clay' });
@@ -1240,6 +1247,11 @@ test('shared classes: a join never takes over a same-named class, and shared cop
     await until(() => libB.status().lectures.filter((l) => l.readOnly).length === 2, timersB);
     assert.ok(!(await onServer()).some((l) => l.id === id(3)), 'Bob’s private lecture never went to Alice’s server');
     assert.equal(server.state().classes[shared.shareId].ownerId, USER, 'a join never rewrites the class');
+    // An invite for a class Bob already has, pointing somewhere else, doesn't relink it.
+    const { encodeClassInvite } = require('../src/storage.js');
+    const hijack = encodeClassInvite({ shareId: shared.shareId, name: 'Biology', ownerId: OTHER, storageUrl: 'http://127.0.0.1:9', shareToken: 'tnt-tok:x.y' });
+    assert.equal((await libB.joinSharedClass(hijack)).ok, false);
+    assert.equal(libB.status().classes.find((c) => c.id === joined.id).shareUrl, url);
 
     // A restart doesn't send everything again.
     const before = puts;
