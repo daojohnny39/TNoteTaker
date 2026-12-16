@@ -14,7 +14,7 @@ if ! command -v node >/dev/null 2>&1; then
 fi
 
 sudo mkdir -p "$APP_DIR/src" "$DATA_DIR"
-sudo cp "$ROOT_SRC/src/storage.js" "$ROOT_SRC/src/server.js" "$APP_DIR/src/"
+sudo cp "$ROOT_SRC/src/storage.js" "$ROOT_SRC/src/tls.js" "$ROOT_SRC/src/server.js" "$APP_DIR/src/"
 sudo chmod +x "$APP_DIR/src/server.js"
 
 if command -v systemctl >/dev/null 2>&1; then

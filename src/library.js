@@ -35,6 +35,7 @@ const {
   createClassToken,
   encodeClassInvite,
   decodeClassInvite,
+  probeCertificate,
 } = require('./storage.js');
 const { promisify } = require('node:util');
 
@@ -165,6 +166,7 @@ function createLibrary({
   getAuthor = null,
   getHostInfo = null,
   getWriterKeys = null,
+  getPinFor = null,
   onChange,
   timers = globalThis,
 }) {
@@ -213,7 +215,9 @@ function createLibrary({
       // sees the one for its class, so it can't use it for the account's lectures elsewhere.
       const secrets = typeof getWriterKeys === 'function' ? getWriterKeys() || [] : [];
       const writerKey = secrets.map((secret) => crypto.createHmac('sha256', secret).update(`tnt-writer:${cls.shareId}`).digest('base64url'));
-      return Object.assign(createRemoteStore(origin, { token: cls.shareToken, writerKey }), { byInvite: true });
+      // The invite's fingerprint, else one the user trusted for that address.
+      const pin = cls.sharePin || (typeof getPinFor === 'function' ? getPinFor(origin, cls) || '' : '');
+      return Object.assign(createRemoteStore(origin, { token: cls.shareToken, writerKey, pin }), { byInvite: true });
     }
     return configured || null;
   }
@@ -228,6 +232,7 @@ function createLibrary({
       shareId: cls.shareId,
       shareUrl: cls.shareUrl || '',
       shareToken: cls.shareToken || '',
+      sharePin: cls.sharePin || '',
       shareOwnerId: cls.shareOwnerId || '',
     });
     index.sharedDeletes = queue;
@@ -296,6 +301,9 @@ function createLibrary({
           shareId: String(info.shareId || ''),
           shareUrl: String(info.shareUrl || ''),
           shareToken: String(info.shareToken || ''),
+          // The class server's certificate fingerprint (see tls.js), from the invite.
+          sharePin: /^[0-9A-F]{64}$/.test(String(info.sharePin || '')) ? info.sharePin : '',
+          shareNeedsInvite: info.shareNeedsInvite === true,
           shareOwnerId: String(info.shareOwnerId || ''),
           shareOwnerName: text(info.shareOwnerName || '', 80),
           hidden: Boolean(info.hidden),
@@ -325,6 +333,7 @@ function createLibrary({
             shareId: String(d.shareId),
             shareUrl: String(d.shareUrl || ''),
             shareToken: String(d.shareToken || ''),
+            sharePin: /^[0-9A-F]{64}$/.test(String(d.sharePin || '')) ? d.sharePin : '',
             shareOwnerId: String(d.shareOwnerId || ''),
           })),
         hiddenShared: ids(saved.hiddenShared),
@@ -421,6 +430,8 @@ function createLibrary({
       shareOwnerId: c.shareOwnerId || '',
       shareOwnerName: c.shareOwnerName || '',
       hidden: Boolean(c.hidden),
+      // Its server now takes https only, and its certificate couldn't be checked.
+      shareNeedsInvite: c.shareNeedsInvite === true,
     }));
     // classesSynced: false while the account's database hasn't got classes, so
     // they (and moves) stay on this computer for now.
@@ -1134,8 +1145,64 @@ function createLibrary({
     return 'ok';
   }
 
-  async function syncOneSharedClass(cls, forUser) {
+  // A class whose server now takes https only (it answered 426 at its http address):
+  // moved to its https address when its certificate can be trusted (one from an
+  // authority, or a fingerprint known for it: this computer's own server, or the
+  // owner's, from their profile). Otherwise it waits for a new invite.
+  // Returns true when moved, 'unreachable' when nothing answered at https, else false.
+  async function moveShareToHttps(cls, forUser) {
+    const secureUrl = cls.shareUrl.replace(/^http:/i, 'https:');
+    const known = typeof getPinFor === 'function' ? getPinFor(secureUrl, cls) || '' : '';
+    let seen = null;
+    try {
+      // A short wait: a server that's off shouldn't hold up the classes after it.
+      seen = await probeCertificate(secureUrl, { timeout: 3000 });
+    } catch {
+      // Can't reach https there now (offline, the server down, or someone dropping
+      // it): the class stays marked, so its token never goes back to plain http. A
+      // new invite, or a later try that works, clears it.
+      if (!cls.shareNeedsInvite && user === forUser && index) {
+        cls.shareNeedsInvite = true;
+        writeIndex();
+        emit();
+      }
+      return 'unreachable';
+    }
+    if (user !== forUser || !index) return false;
+    if (seen.trusted || (known && known === seen.fingerprint)) {
+      Object.assign(cls, { shareUrl: secureUrl, sharePin: seen.trusted ? '' : known, shareNeedsInvite: false });
+    } else {
+      cls.shareNeedsInvite = true;
+    }
+    writeIndex();
+    emit();
+    return !cls.shareNeedsInvite;
+  }
+
+  const retriedMove = new Set(); // classes whose new-invite mark was retried this session
+
+  async function syncOneSharedClass(cls, forUser, { moved = false } = {}) {
     if (!cls?.shareId || !index || user !== forUser) return { added: 0 };
+    if (cls.shareNeedsInvite) {
+      // Tried again once per start, and whenever its certificate becomes known (the
+      // owner's profile can arrive after the first sync). Never over http meanwhile.
+      const known = typeof getPinFor === 'function' && getPinFor(cls.shareUrl.replace(/^http:/i, 'https:'), cls);
+      if (retriedMove.has(cls.id) && !known) return { added: 0 };
+      // A try that reached nothing (offline, say) doesn't use up this start's try.
+      if ((await moveShareToHttps(cls, forUser)) !== 'unreachable') retriedMove.add(cls.id);
+      if (cls.shareNeedsInvite || user !== forUser || !index) return { added: 0 };
+    }
+    try {
+      return await syncSharedClassNow(cls, forUser);
+    } catch (err) {
+      const httpsOnly = err?.status === 426 || err?.code === 'TNT_NEEDS_HTTPS';
+      if (!httpsOnly || moved || !/^http:/i.test(cls.shareUrl || '')) throw err;
+      if ((await moveShareToHttps(cls, forUser)) !== true) return { added: 0 };
+      return syncOneSharedClass(cls, forUser, { moved: true });
+    }
+  }
+
+  async function syncSharedClassNow(cls, forUser) {
     const store = storageForClass(cls);
     if (!store) return { added: 0 };
     const me = authorInfo();
@@ -1377,12 +1444,15 @@ function createLibrary({
     }
     if (hostInfo?.enabled && hostInfo.sharePolicy !== 'owner-only' && hostInfo.secret) {
       cls.shareUrl = String(hostInfo.url || '').replace(/\/+$/, '');
+      cls.sharePin = hostInfo.pin || '';
       cls.shareToken = createClassToken(hostInfo.secret, { shareId: cls.shareId, ownerId: cls.shareOwnerId });
     } else if (!hostInfo?.enabled && storage?.kind === 'remote') {
       cls.shareUrl = storage.origin || '';
+      cls.sharePin = storage.pin || '';
     } else if (hostInfo?.sharePolicy === 'owner-only') {
       cls.shareUrl = '';
       cls.shareToken = '';
+      cls.sharePin = '';
     }
     writeIndex();
     emit();
@@ -1391,7 +1461,12 @@ function createLibrary({
       try {
         const minted = await storage.createClassInvite(cls.shareId);
         if (minted?.shareToken) {
-          cls.shareUrl = minted.storageUrl || storage.origin || cls.shareUrl;
+          // The server's public address (with a certificate from an authority) if it
+          // has one, else the address this computer reaches it on, with the
+          // certificate it checked there.
+          const publicAddress = minted.storageUrl && minted.storageUrl !== storage.origin && !minted.pin;
+          cls.shareUrl = publicAddress ? minted.storageUrl : storage.origin || cls.shareUrl;
+          cls.sharePin = publicAddress ? '' : storage.pin || '';
           cls.shareToken = minted.shareToken;
           writeIndex();
         }
@@ -1408,6 +1483,7 @@ function createLibrary({
       ownerName: cls.shareOwnerName,
       storageUrl: cls.shareUrl,
       shareToken: cls.shareToken,
+      pin: cls.sharePin,
     });
     return { ok: true, id: cls.id, shareId: cls.shareId, invite };
   }
@@ -1418,15 +1494,19 @@ function createLibrary({
     const hostInfo = typeof getHostInfo === 'function' ? getHostInfo() : null;
     let storageUrl = cls.shareUrl || '';
     let shareToken = cls.shareToken || '';
+    let pin = cls.sharePin || '';
     if (hostInfo?.enabled && hostInfo.sharePolicy !== 'owner-only' && hostInfo.secret) {
       storageUrl = String(hostInfo.url || '').replace(/\/+$/, '');
       shareToken = createClassToken(hostInfo.secret, { shareId: cls.shareId, ownerId: cls.shareOwnerId || user });
+      pin = hostInfo.pin || '';
       cls.shareUrl = storageUrl;
       cls.shareToken = shareToken;
+      cls.sharePin = pin;
       writeIndex();
     } else if (hostInfo?.sharePolicy === 'owner-only') {
       storageUrl = '';
       shareToken = '';
+      pin = '';
     }
     return {
       ok: true,
@@ -1439,6 +1519,7 @@ function createLibrary({
         ownerName: cls.shareOwnerName,
         storageUrl,
         shareToken,
+        pin,
       }),
     };
   }
@@ -1464,7 +1545,10 @@ function createLibrary({
     // Anything else would send this class's lectures somewhere new.
     if (existing) {
       const yours = !existing.shareOwnerId || existing.shareOwnerId === user;
-      const elsewhere = (existing.shareUrl || '') !== (parsed.storageUrl || '') || existing.shareOwnerId !== parsed.ownerId;
+      // (Its server moving from http to https at the same address is the same server.)
+      const before = existing.shareUrl || '';
+      const sameServer = before === (parsed.storageUrl || '') || (/^http:/i.test(before) && before.replace(/^http:/i, 'https:') === parsed.storageUrl);
+      const elsewhere = !sameServer || existing.shareOwnerId !== parsed.ownerId;
       if (yours || elsewhere) {
         return { ok: false, message: 'You already have this class. Unlink it first to use a different invite for it.' };
       }
@@ -1496,6 +1580,8 @@ function createLibrary({
       shareId: parsed.shareId,
       shareUrl: parsed.storageUrl || '',
       shareToken: parsed.shareToken || '',
+      sharePin: parsed.pin || '',
+      shareNeedsInvite: false,
       shareOwnerId: parsed.ownerId || '',
       shareOwnerName: parsed.ownerName || '',
     });
@@ -1526,6 +1612,7 @@ function createLibrary({
     cls.shareId = '';
     cls.shareUrl = '';
     cls.shareToken = '';
+    cls.sharePin = '';
     cls.shareOwnerId = '';
     cls.shareOwnerName = '';
     writeIndex();

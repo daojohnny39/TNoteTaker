@@ -17,6 +17,7 @@
 // session down.
 
 const crypto = require('node:crypto');
+const { makeDeviceKey, signWithDevice } = require('./storage.js');
 const fs = require('node:fs');
 const http = require('node:http');
 const path = require('node:path');
@@ -286,6 +287,7 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
   // The owner key of the storage server this account claimed (user_metadata, so
   // only this account can read it). Kept out of status(): the window doesn't need it.
   let claimedKey = '';
+  let claimedPin = ''; // its certificate fingerprint (tls.js), for a self-made certificate
   // This account's secret for its lectures in classes joined by invite (see
   // storage.js createRemoteStore), the same on all its computers. Two computers
   // making one at the same moment can't be ruled out (user_metadata has no
@@ -306,6 +308,8 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
     user = describeUser(next);
     const key = next?.user_metadata?.claimedServerKey;
     claimedKey = user && typeof key === 'string' ? key.trim().slice(0, 256) : '';
+    const pin = next?.user_metadata?.claimedServerPin;
+    claimedPin = user && typeof pin === 'string' && /^[0-9A-F]{64}$/.test(pin) ? pin : '';
     const writer = next?.user_metadata?.shareWriterKey;
     writerKey = user && writerKeyOk(writer) ? writer : '';
     oldWriterKeys = [];
@@ -636,19 +640,20 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
   }
 
   // The claimed server, for this account's other computers to connect to.
-  const claimedServer = () => (user ? { url: user.claimedServerUrl, name: user.claimedServerName, key: claimedKey } : null);
+  const claimedServer = () => (user ? { url: user.claimedServerUrl, name: user.claimedServerName, key: claimedKey, pin: claimedPin } : null);
 
-  async function setClaimedServer({ url = '', name = '', key = '' } = {}) {
+  async function setClaimedServer({ url = '', name = '', key = '', pin = '' } = {}) {
     if (!client || !user) return { ok: false, message: 'Not signed in' };
     const cleanUrl = String(url || '').trim().replace(/\/+$/, '');
     const cleanName = String(name || '').trim().slice(0, 80) || (cleanUrl === user.claimedServerUrl ? user.claimedServerName : '');
     const cleanKey = String(key || '').trim().slice(0, 256);
-    if (user.claimedServerUrl === cleanUrl && user.claimedServerName === cleanName && claimedKey === cleanKey) {
+    const cleanPin = /^[0-9A-F]{64}$/.test(String(pin || '')) ? pin : '';
+    if (user.claimedServerUrl === cleanUrl && user.claimedServerName === cleanName && claimedKey === cleanKey && claimedPin === cleanPin) {
       return { ok: true, claimedServerUrl: cleanUrl, claimedServerName: cleanName };
     }
     try {
       const { data, error } = await client.auth.updateUser({
-        data: { claimedServerUrl: cleanUrl, claimedServerName: cleanName, claimedServerKey: cleanKey },
+        data: { claimedServerUrl: cleanUrl, claimedServerName: cleanName, claimedServerKey: cleanKey, claimedServerPin: cleanPin },
       });
       if (error) return { ok: false, message: error.message };
       if (data?.user) {
@@ -661,8 +666,104 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
     }
   }
 
+  // --- friends, by sign-up email (supabase/setup.sql) -----------------------------
+
+  // This computer's key for the account: made once per account, kept encrypted
+  // here, its public half listed in the account (add_device_key) so the account's
+  // friends' storage servers know it's really this account signing in.
+  const deviceStore = createStore(path.join(dataDir, 'device-keys.bin'), safeStorage);
+  let deviceKeys = null; // user id → { publicKey, privateKey, listed }
+
+  async function deviceKey() {
+    if (!client || !user) return null;
+    const forUser = user.id;
+    deviceKeys ||= (await deviceStore.getItem('keys').catch(() => null)) || {};
+    let entry = deviceKeys[forUser];
+    if (!entry?.publicKey || !entry?.privateKey) {
+      entry = { ...makeDeviceKey(), listed: false };
+      deviceKeys = { ...deviceKeys, [forUser]: entry };
+      await deviceStore.setItem('keys', deviceKeys);
+    }
+    if (!entry.listed) {
+      const { error } = await client.rpc('add_device_key', { new_key: entry.publicKey });
+      if (!error && user?.id === forUser) {
+        entry = { ...entry, listed: true };
+        deviceKeys = { ...deviceKeys, [forUser]: entry };
+        await deviceStore.setItem('keys', deviceKeys).catch(() => {});
+      }
+    }
+    const { privateKey } = entry;
+    return { userId: forUser, publicKey: entry.publicKey, sign: (message) => signWithDevice(privateKey, message) };
+  }
+
+  const FRIEND_ERRORS = {
+    TNT_BAD_EMAIL: 'That doesn’t look like an email address.',
+    TNT_OWN_EMAIL: 'That’s your own email.',
+    TNT_TOO_MANY_REQUESTS: 'You have 100 friend requests waiting. Cancel some first.',
+    TNT_EMAIL_NOT_CONFIRMED: 'Confirm your email address first (check your inbox).',
+    TNT_NOT_SIGNED_IN: 'Sign in first.',
+  };
+  function friendError(error) {
+    const code = Object.keys(FRIEND_ERRORS).find((c) => String(error?.message || '').includes(c));
+    if (code) return FRIEND_ERRORS[code];
+    if (classifyRpc(error) === 'unavailable') return 'Friends aren’t set up on the TNoteTaker server yet.';
+    return friendly(error) || String(error?.message || error);
+  }
+  const classifyRpc = (error) => (/PGRST202|42883|could not find the function/i.test(`${error?.code || ''} ${error?.message || ''}`) ? 'unavailable' : 'error');
+
+  // Your friends, requests waiting for you, and requests you sent.
+  async function friends() {
+    if (!client || !user) return { ok: false, message: 'Sign in first.' };
+    const { data, error } = await client.rpc('my_friends');
+    if (error) return { ok: false, message: friendError(error), unavailable: classifyRpc(error) === 'unavailable' };
+    const rows = Array.isArray(data) ? data : [];
+    const keyList = (keys) => (Array.isArray(keys) ? keys.filter((k) => typeof k === 'string').slice(0, 10) : []);
+    return {
+      ok: true,
+      friends: rows.filter((r) => r.kind === 'friend').map((r) => ({
+        userId: String(r.user_id || ''),
+        email: String(r.email || ''),
+        displayName: String(r.display_name || ''),
+        keys: keyList(r.device_keys),
+        serverUrl: String(r.server_url || ''),
+        serverPin: String(r.server_pin || ''),
+        since: r.since,
+      })),
+      incoming: rows.filter((r) => r.kind === 'incoming').map((r) => ({ id: r.request_id, email: String(r.email || ''), displayName: String(r.display_name || '') })),
+      outgoing: rows.filter((r) => r.kind === 'outgoing').map((r) => ({ id: r.request_id, email: String(r.email || '') })),
+    };
+  }
+
+  async function friendCall(fn, args) {
+    if (!client || !user) return { ok: false, message: 'Sign in first.' };
+    const { error } = await client.rpc(fn, args);
+    return error ? { ok: false, message: friendError(error) } : { ok: true };
+  }
+
+  const requestFriend = (email) => friendCall('request_friend', { friend_email: String(email || '').trim() });
+  const answerFriend = (id, accept) => friendCall('answer_friend', { request: id, accept: Boolean(accept) });
+  const cancelFriendRequest = (id) => friendCall('cancel_friend_request', { request: id });
+  const removeFriend = (userId) => friendCall('remove_friend', { friend: userId });
+  // Your name and storage server, as your friends see them.
+  const setProfile = ({ name = '', url = '', pin = '' } = {}) =>
+    friendCall('set_profile', { new_name: String(name).slice(0, 60), new_url: String(url).slice(0, 300), new_pin: String(pin) });
+
+  // Just the name, leaving the server another computer published.
+  const setProfileName = (name = '') => friendCall('set_profile_name', { new_name: String(name).slice(0, 60) });
+  // Takes the server out of the profile only if it's still `url` (checked in one step).
+  const clearProfileServer = (url) => friendCall('clear_profile_server', { old_url: String(url || '') });
+
   return {
     client,
+    deviceKey,
+    friends,
+    requestFriend,
+    answerFriend,
+    cancelFriendRequest,
+    removeFriend,
+    setProfile,
+    setProfileName,
+    clearProfileServer,
     claimedServer,
     // The writer keys, newest first.
     writerKeys: () => (writerKey ? [writerKey, ...oldWriterKeys.filter((k) => k !== writerKey)].slice(0, 5) : []),

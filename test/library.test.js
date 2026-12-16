@@ -1088,22 +1088,27 @@ test('a table or column that setup.sql makes but the account lacks reads as not 
   assert.equal(classify({ code: 'PGRST205', message: "Could not find the table 'public.classes' in the schema cache" }), 'unavailable');
 });
 
-test('friends link a shared class via remote storage server, see attribution, and open classmate transcripts', async () => {
+test('friends link a shared class via remote storage server (https), see attribution, and open classmate transcripts', async () => {
   const { createStorageServer, createRemoteStore } = require('../src/storage.js');
+  const { makeCertificate, fingerprintOf } = require('../src/tls.js');
   const storageDir = tempDir();
   const ownerKey = 'owner-secret-key';
   const hmacSecret = 'hmac-secret-key';
+  const tls = makeCertificate();
+  const pin = fingerprintOf(tls.cert);
   const server = createStorageServer({
     rootDir: storageDir,
     ownerKey,
     secret: hmacSecret,
     sharePolicy: 'shared-classes',
+    tls,
+    httpsOnly: true,
   });
   const addr = await server.listen(0, '127.0.0.1');
-  const url = `http://127.0.0.1:${addr.port}`;
+  const url = `https://127.0.0.1:${addr.port}`;
 
   try {
-    const ownerStore = createRemoteStore(url, { token: ownerKey });
+    const ownerStore = createRemoteStore(url, { token: ownerKey, pin });
     const accountA = fakeAccount();
     const accountB = fakeAccount();
     const timersA = fakeTimers();
@@ -1117,7 +1122,7 @@ test('friends link a shared class via remote storage server, see attribution, an
       getClient: () => accountA.client,
       getStorage: () => ownerStore,
       getAuthor: () => ({ name: 'Alice' }),
-      getHostInfo: () => ({ enabled: true, url, secret: hmacSecret, sharePolicy: 'shared-classes' }),
+      getHostInfo: () => ({ enabled: true, url, secret: hmacSecret, sharePolicy: 'shared-classes', pin }),
       timers: timersA,
     });
     libA.start(USER);
@@ -1130,6 +1135,8 @@ test('friends link a shared class via remote storage server, see attribution, an
     const shared = await libA.shareClass(sharedBio);
     assert.equal(shared.ok, true);
     assert.ok(shared.invite.startsWith('tnt-class:'));
+    // The invite carries the server's certificate, so Bob connects over https without asking.
+    assert.equal(require('../src/storage.js').decodeClassInvite(shared.invite).pin, pin);
 
     // Friend B joins using only the invite (their personal account doesn't use the remote host).
     const libB = createLibrary({
@@ -1289,6 +1296,102 @@ test('shared classes: a join never takes over a same-named class, and shared cop
   } finally {
     await server.close();
     for (const dir of [storageDir, dirA, dirB]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a class joined over http moves to https when its server does, if its certificate can be checked', async () => {
+  const { createStorageServer, createRemoteStore } = require('../src/storage.js');
+  const { makeCertificate, fingerprintOf } = require('../src/tls.js');
+  const tls = makeCertificate();
+  const pin = fingerprintOf(tls.cert);
+  const storageDir = tempDir();
+  const opts = { rootDir: storageDir, ownerKey: 'k-owner', claimedBy: OTHER, secret: 's-up', tls };
+  let server = createStorageServer({ ...opts, httpsOnly: false });
+  const { port } = await server.listen(0, '127.0.0.1');
+  const dirs = [tempDir(), tempDir()];
+  try {
+    const owner = createRemoteStore(`http://127.0.0.1:${port}`, { token: 'k-owner' });
+    const bio = 'cccccccc-0000-4000-8000-00000000c1a5';
+    await owner.putClassInfo(bio, { name: 'Bio', ownerId: OTHER, ownerName: 'Owner' });
+    const minted = await owner.createClassInvite(bio);
+    assert.ok(minted.storageUrl.startsWith('http:'));
+    // Two classmates: one whose app knows the certificate (say from the owner's
+    // profile), one whose app doesn't.
+    const pins = [pin, ''];
+    const timers = [fakeTimers(), fakeTimers()];
+    const make = (dir, n) => {
+      const account = fakeAccount();
+      const lib = createLibrary({
+        dataDir: dir,
+        getClient: () => account.client,
+        getAuthor: () => ({ name: 'Mate' }),
+        getWriterKeys: () => ['mate-writer-key-0123456789abcdef-secret'],
+        getPinFor: () => pins[n],
+        timers: timers[n],
+      });
+      lib.start(USER);
+      return lib;
+    };
+    const knows = make(dirs[0], 0);
+    const doesnt = make(dirs[1], 1);
+    assert.equal((await knows.joinSharedClass(minted.invite)).ok, true);
+    assert.equal((await doesnt.joinSharedClass(minted.invite)).ok, true);
+    // The server goes https only.
+    await server.close();
+    server = createStorageServer({ ...opts, httpsOnly: true });
+    await server.listen(port, '127.0.0.1');
+    const secureOwner = createRemoteStore(`https://127.0.0.1:${port}`, { token: 'k-owner', pin });
+    await secureOwner.putSharedLecture(bio, 'aaaaaaaa-0000-4000-8000-00000000c1a5', { id: 'aaaaaaaa-0000-4000-8000-00000000c1a5', title: 'Cells', authorId: OTHER }, Buffer.from('x'));
+    const classOf = (lib) => lib.status().classes.find((c) => c.shareId === bio);
+    const joinedId = (lib) => classOf(lib).id;
+    // A join again (or any sync) meets the 426.
+    await knows.joinSharedClass({ ...require('../src/storage.js').decodeClassInvite(minted.invite) });
+    await doesnt.joinSharedClass({ ...require('../src/storage.js').decodeClassInvite(minted.invite) });
+    assert.ok(classOf(knows).shareUrl.startsWith('https:'), 'moved to https with the known certificate');
+    assert.ok(knows.status().lectures.some((l) => l.title === 'Cells'), 'and syncs there');
+    assert.equal(classOf(doesnt).shareNeedsInvite, true, 'the other waits for a new invite');
+    assert.ok(classOf(doesnt).shareUrl.startsWith('http:'));
+    assert.ok(joinedId(knows) && joinedId(doesnt));
+    const syncs = async (lib, n) => {
+      lib.refresh();
+      for (let i = 0; i < 30; i++) {
+        await timers[n].flush();
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+    // A later start tries once more; still unknown, it stays marked (and nothing goes over http).
+    await syncs(doesnt, 1);
+    assert.equal(classOf(doesnt).shareNeedsInvite, true);
+    // The certificate becomes known while the server can't be reached: still marked
+    // (its token doesn't go back to plain http).
+    await server.close();
+    pins[1] = pin;
+    await syncs(doesnt, 1);
+    assert.equal(classOf(doesnt).shareNeedsInvite, true, 'a failed try keeps it marked');
+    assert.ok(classOf(doesnt).shareUrl.startsWith('http:'));
+    server = createStorageServer({ ...opts, httpsOnly: true });
+    await server.listen(port, '127.0.0.1');
+    // Reachable again: the next sync moves it.
+    doesnt.refresh();
+    for (let i = 0; i < 100 && classOf(doesnt).shareNeedsInvite; i++) {
+      await timers[1].flush();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.equal(classOf(doesnt).shareNeedsInvite, false, 'retried once the certificate is known');
+    assert.ok(classOf(doesnt).shareUrl.startsWith('https:'));
+    // Back to a classmate who doesn't know it, for the new-invite case below.
+    pins[1] = '';
+    doesnt.unlinkSharedClass(joinedId(doesnt));
+    assert.equal((await doesnt.joinSharedClass(minted.invite)).ok, true);
+    assert.equal(classOf(doesnt).shareNeedsInvite, true);
+    // A new https invite for the same class is taken, and it syncs again.
+    const fresh = await secureOwner.createClassInvite(bio);
+    assert.equal((await doesnt.joinSharedClass(fresh.invite)).ok, true);
+    assert.equal(classOf(doesnt).shareNeedsInvite, false);
+    assert.ok(doesnt.status().lectures.some((l) => l.title === 'Cells'));
+  } finally {
+    await server.close();
+    for (const dir of [storageDir, ...dirs]) fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

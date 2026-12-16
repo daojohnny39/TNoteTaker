@@ -604,21 +604,18 @@
     </header>
     <p id="friends-status-msg" class="friends-status" role="status"></p>
     <div id="friends-content">
-      <div class="friends-card" id="friends-identity-card" hidden>
+      <div class="friends-card" id="friends-identity-card">
         <div class="friends-code-line">
-          <span class="field-label">Friend code</span>
-          <code class="friend-code-pill" id="my-friend-code">—</code>
+          <span class="field-label">Your email</span>
+          <span class="friend-email" id="my-friend-email">—</span>
         </div>
-        <div class="friends-card-actions">
-          <button class="btn" id="copy-friend-code-btn" type="button">Copy code</button>
-          <button class="btn" id="copy-friend-card-btn" type="button">Copy card</button>
-        </div>
+        <span class="help">Friends add you by the email you signed up with. Only people you accept can see your classes.</span>
       </div>
 
       <label class="friends-card friends-host-card" id="friend-host-card" hidden>
         <div class="friends-host-copy">
-          <span class="field-label">Direct friend link</span>
-          <span class="help">Share your friend key and chosen classes directly — no remote drive shared.</span>
+          <span class="field-label">Share classes from this computer</span>
+          <span class="help">Your friends can see the classes you share and ask to join, without a server. Your lectures stay private.</span>
         </div>
         <input type="checkbox" id="friend-host-toggle" class="switch" role="switch">
       </label>
@@ -626,8 +623,8 @@
       <form class="friends-add-form" id="friend-add-form" novalidate>
         <label class="field-label" for="friend-add-input">Add a friend</label>
         <div class="input-row">
-          <input class="input" id="friend-add-input" type="text" placeholder="Friend code or invite card" spellcheck="false" autocomplete="off">
-          <button class="btn primary" id="friend-add-btn" type="submit">Add friend</button>
+          <input class="input" id="friend-add-input" type="email" placeholder="Their TNoteTaker email" spellcheck="false" autocomplete="off">
+          <button class="btn primary" id="friend-add-btn" type="submit">Send request</button>
         </div>
       </form>
       <p class="field-problem" id="friends-problem" role="status"></p>
@@ -637,6 +634,11 @@
         <ul class="friends-list" id="friends-incoming-list"></ul>
       </div>
 
+      <div id="friends-outgoing-wrap" hidden>
+        <h3 class="friends-subhead">Sent</h3>
+        <ul class="friends-list" id="friends-outgoing-list"></ul>
+      </div>
+
       <div id="join-incoming-wrap" hidden>
         <h3 class="friends-subhead">Class join requests</h3>
         <ul class="friends-list" id="join-incoming-list"></ul>
@@ -644,7 +646,7 @@
 
       <div id="friends-approved-wrap">
         <h3 class="friends-subhead">Friends</h3>
-        <p class="help" id="friends-empty-help">Add a friend to see their visible classes and request to join.</p>
+        <p class="help" id="friends-empty-help">Add a friend by their email to see their shared classes and ask to join.</p>
         <ul class="friends-list" id="friends-list"></ul>
       </div>
 
@@ -752,11 +754,9 @@
           </div>
         </div>
         <div class="server-switches">
-          <label class="row"><span><span class="label">Allow friends to register</span></span><input type="checkbox" id="remote-cfg-reg" class="switch" role="switch"></label>
           <label class="row"><span><span class="label">Allow friends in shared classes</span></span><input type="checkbox" id="remote-cfg-shared" class="switch" role="switch"></label>
           <label class="row"><span><span class="label">Allow friends’ personal backups</span></span><input type="checkbox" id="remote-cfg-personal" class="switch" role="switch"></label>
           <label class="row"><span><span class="label">Require approval for class joins</span></span><input type="checkbox" id="remote-cfg-join-approval" class="switch" role="switch"></label>
-          <label class="row"><span><span class="label">Require approval for friend requests</span></span><input type="checkbox" id="remote-cfg-friend-approval" class="switch" role="switch"></label>
         </div>
         <div class="host-meta-grid server-friend-quota-row">
           <div>
@@ -928,6 +928,25 @@
           <input class="input" id="display-name-input" type="text" maxlength="60" placeholder="Your name (shown on shared lectures)" autocomplete="off">
         </div>
 
+        <!-- Shown in basic Settings too: a server connection others can read. -->
+        <div class="storage-security" id="storage-security" data-kind="warn" role="status" hidden>
+          <svg class="i" aria-hidden="true"><use href="#i-alert"/></svg>
+          <div class="storage-security-copy">
+            <span class="label" id="storage-security-title">This connection isn’t encrypted</span>
+            <span class="help" id="storage-security-text"></span>
+          </div>
+          <button class="btn primary" id="storage-make-secure-btn" type="button">Make it secure</button>
+        </div>
+        <div class="storage-host-panel server-trust-box" id="server-trust-box" role="group" aria-labelledby="server-trust-title" hidden>
+          <span class="label" id="server-trust-title">Check this server’s certificate</span>
+          <span class="help" id="server-trust-help">Your server shows its fingerprint when it starts. Trust it only if every group matches.</span>
+          <code class="server-fingerprint" id="server-trust-fp"></code>
+          <div class="input-row">
+            <button class="btn primary" id="server-trust-yes" type="button">They match, trust it</button>
+            <button class="btn" id="server-trust-no" type="button">Cancel</button>
+          </div>
+        </div>
+
         <div class="adv-only">
           <h4>Long-term archive destination</h4>
           <p class="help">
@@ -958,7 +977,7 @@
               </div>
             </div>
             <label class="label" for="storage-url-input">Remote storage server URL</label>
-            <input class="input" id="storage-url-input" type="url" placeholder="http://192.168.1.116:47832" spellcheck="false" autocomplete="off">
+            <input class="input" id="storage-url-input" type="url" placeholder="https://192.168.1.116:47832" spellcheck="false" autocomplete="off">
             <label class="label" for="storage-key-input">Access key (owner key or member token)</label>
             <div class="input-row">
               <input class="input" id="storage-key-input" type="password" placeholder="Owner or access key" autocomplete="off">
@@ -967,11 +986,10 @@
             <div class="remote-actions-row">
               <button class="btn" id="remote-claim-toggle" type="button">Claim server…</button>
               <button class="btn" id="remote-auth-account-btn" type="button" title="Sign in as owner using your TNoteTaker account">Connect as owner</button>
-              <button class="btn" id="remote-register-friend-btn" type="button">Join as friend</button>
             </div>
             <div class="storage-host-panel" id="remote-claim-box" hidden>
-              <label class="label" for="remote-claim-code-input">One-time Claim Code (from your Ubuntu server terminal)</label>
-              <input class="input" id="remote-claim-code-input" type="text" placeholder="TNT-CLAIM-XXXX-XXXX-XXXX" spellcheck="false" autocomplete="off">
+              <label class="label" for="remote-claim-code-input">Claim link or code (your server prints it when it starts)</label>
+              <input class="input" id="remote-claim-code-input" type="text" placeholder="tnt-claim:… or TNT-CLAIM-XXXX-XXXX-XXXX" spellcheck="false" autocomplete="off">
               <label class="label" for="remote-claim-name-input">Server name (optional)</label>
               <div class="input-row">
                 <input class="input" id="remote-claim-name-input" type="text" placeholder="Ubuntu Home Server" autocomplete="off">

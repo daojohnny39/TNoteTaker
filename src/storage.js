@@ -6,21 +6,19 @@
 const crypto = require('node:crypto');
 const fs = require('node:fs');
 const http = require('node:http');
+const https = require('node:https');
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const tls = require('node:tls');
+const { fingerprintOf, cleanFingerprint } = require('./tls.js');
 
 const INVITE_PREFIX = 'tnt-class:';
-const FRIEND_PREFIX = 'tnt-friend:';
 const TOKEN_PREFIX = 'tnt-tok:';
-const USER_TOKEN_PREFIX = 'tnt-usr:';
+const SESSION_PREFIX = 'tnt-ses:';
 const SHARE_POLICIES = ['owner-only', 'shared-classes', 'anyone-with-key'];
 const MAX_JSON_BYTES = 1024 * 1024;
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
-
-function makeFriendCode() {
-  const bytes = crypto.randomBytes(4).toString('hex').toUpperCase();
-  return `FR-${bytes.slice(0, 4)}-${bytes.slice(4, 8)}`;
-}
 
 function makeClaimCode() {
   const hex = crypto.randomBytes(6).toString('hex').toUpperCase();
@@ -59,9 +57,13 @@ function timingSafeEqualStr(a, b) {
 
 // Create a class-scoped HMAC token so the storage host can verify that a
 // classmate was invited to one exact `shareId` without exposing the owner's key.
-function createClassToken(secret, { shareId, ownerId = '', issuedAt = Date.now() }) {
+// `forUser`: a token for one friend (an approved join), which stops working when
+// they're no longer the owner's friend. Without it, an invite anyone holding it can use.
+function createClassToken(secret, { shareId, ownerId = '', issuedAt = Date.now(), forUser = '' }) {
   if (!secret) throw new Error('Storage server secret is required to mint a class token');
-  const payload = b64uEncode(JSON.stringify({ shareId: idSegment(shareId, 'shareId'), ownerId, iat: issuedAt }));
+  const claims = { shareId: idSegment(shareId, 'shareId'), ownerId, iat: issuedAt };
+  if (forUser) claims.uid = idSegment(forUser, 'userId');
+  const payload = b64uEncode(JSON.stringify(claims));
   const sig = crypto.createHmac('sha256', String(secret)).update(payload).digest('base64url');
   return `${TOKEN_PREFIX}${payload}.${sig}`;
 }
@@ -96,6 +98,8 @@ function encodeClassInvite(invite) {
     ownerName: String(invite.ownerName || '').trim().slice(0, 80),
     storageUrl: String(invite.storageUrl || '').trim().replace(/\/+$/, ''),
     shareToken: String(invite.shareToken || '').trim(),
+    // The server's certificate fingerprint, so joining is over https from the start.
+    pin: cleanFingerprint(invite.pin),
   };
   return `${INVITE_PREFIX}${b64uEncode(JSON.stringify(clean))}`;
 }
@@ -129,41 +133,68 @@ function decodeClassInvite(raw) {
     ownerName: String(parsed.ownerName || '').trim().slice(0, 80),
     storageUrl: String(parsed.storageUrl || '').trim().replace(/\/+$/, ''),
     shareToken: String(parsed.shareToken || '').trim(),
+    pin: cleanFingerprint(parsed.pin),
   };
 }
 
-function encodeFriendCard(card) {
-  const clean = {
-    v: 1,
-    storageUrl: String(card.storageUrl || '').trim().replace(/\/+$/, ''),
-    userId: String(card.userId || '').trim(),
-    displayName: String(card.displayName || '').trim().slice(0, 60),
-    friendCode: String(card.friendCode || '').trim().toUpperCase(),
-  };
-  return `${FRIEND_PREFIX}${b64uEncode(JSON.stringify(clean))}`;
+// What a server prints for its owner to paste into the app: its address, claim code
+// and certificate fingerprint in one string, so the first connection is already
+// checked (nobody in between can pretend to be the server and take the code).
+const CLAIM_PREFIX = 'tnt-claim:';
+
+function encodeClaimLink({ url, code, pin }) {
+  const clean = { v: 1, url: String(url || '').trim().replace(/\/+$/, ''), code: String(code || '').trim(), pin: cleanFingerprint(pin) };
+  return `${CLAIM_PREFIX}${b64uEncode(JSON.stringify(clean))}`;
 }
 
-function decodeFriendCard(raw) {
+function decodeClaimLink(raw) {
   const text = String(raw || '').trim();
-  if (!text) return null;
-  if (!text.startsWith(FRIEND_PREFIX) && !text.startsWith('{')) {
-    // Allow pasting just a raw friend code like FR-1A2B-3C4D.
-    return { v: 1, storageUrl: '', userId: '', displayName: '', friendCode: text.toUpperCase() };
-  }
+  if (!text.startsWith(CLAIM_PREFIX)) return null;
   try {
-    const parsed = JSON.parse(
-      text.startsWith(FRIEND_PREFIX) ? b64uDecode(text.slice(FRIEND_PREFIX.length)).toString('utf8') : text,
-    );
-    if (!parsed || typeof parsed !== 'object') return null;
-    return {
-      v: 1,
-      storageUrl: String(parsed.storageUrl || '').trim().replace(/\/+$/, ''),
-      userId: String(parsed.userId || '').trim(),
-      displayName: String(parsed.displayName || '').trim().slice(0, 60),
-      friendCode: String(parsed.friendCode || '').trim().toUpperCase(),
-    };
+    const parsed = JSON.parse(b64uDecode(text.slice(CLAIM_PREFIX.length)).toString('utf8'));
+    const url = String(parsed?.url || '').trim().replace(/\/+$/, '');
+    const code = String(parsed?.code || '').trim().toUpperCase();
+    if (!/^https?:\/\//i.test(url) || !code) return null;
+    return { url, code, pin: cleanFingerprint(parsed.pin) };
   } catch {
     return null;
+  }
+}
+
+// --- Device keys -------------------------------------------------------------------
+// Each computer signed in to an account has its own Ed25519 key. The public half is
+// listed in the account (Supabase `profiles`), so a friend's server can check that
+// a sign-in really is that account's computer; the private half never leaves it.
+
+function makeDeviceKey() {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+  return {
+    publicKey: publicKey.export({ type: 'spki', format: 'der' }).toString('base64url'),
+    privateKey: privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64url'),
+  };
+}
+
+function isDeviceKey(publicKey) {
+  if (typeof publicKey !== 'string' || publicKey.length > 100) return false;
+  try {
+    return crypto.createPublicKey({ key: Buffer.from(publicKey, 'base64url'), format: 'der', type: 'spki' }).asymmetricKeyType === 'ed25519';
+  } catch {
+    return false;
+  }
+}
+
+function signWithDevice(privateKey, message) {
+  const key = crypto.createPrivateKey({ key: Buffer.from(privateKey, 'base64url'), format: 'der', type: 'pkcs8' });
+  return crypto.sign(null, Buffer.from(message, 'utf8'), key).toString('base64url');
+}
+
+function verifyDevice(publicKey, message, signature) {
+  if (!isDeviceKey(publicKey) || typeof signature !== 'string' || signature.length > 200) return false;
+  try {
+    const key = crypto.createPublicKey({ key: Buffer.from(publicKey, 'base64url'), format: 'der', type: 'spki' });
+    return crypto.verify(null, Buffer.from(message, 'utf8'), key, Buffer.from(signature, 'base64url'));
+  } catch {
+    return false;
   }
 }
 
@@ -319,29 +350,144 @@ function createFolderStore(rootDir) {
   };
 }
 
-// Remote HTTP client speaking TNoteTaker's Storage Server API (/v1/...).
+// Remote client speaking TNoteTaker's Storage Server API (/v1/...).
 // How long a request may take before it's given up: a server that's off or
 // unreachable shouldn't hold up anything waiting on it.
 const REQUEST_TIMEOUT = 20_000;
 const BODY_TIMEOUT = 5 * 60_000;
+const MAX_ANSWER_BYTES = MAX_BODY_BYTES + 1024 * 1024;
 
+const CERT_UNTRUSTED = new Set([
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'CERT_HAS_EXPIRED',
+]);
+
+// The certificate a server shows, without trusting it: its fingerprint, and
+// whether the computer's own trusted certificates vouch for it (for its name).
+function probeCertificate(url, { timeout = 10_000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const target = new URL(url);
+    if (target.protocol !== 'https:') return reject(new Error('Not an https address'));
+    const socket = tls.connect({
+      host: target.hostname,
+      port: Number(target.port) || 443,
+      servername: net.isIP(target.hostname) ? undefined : target.hostname,
+      rejectUnauthorized: false,
+    });
+    socket.setTimeout(timeout, () => socket.destroy(Object.assign(new Error('The server took too long to answer.'), { code: 'TNT_TIMEOUT' })));
+    socket.once('secureConnect', () => {
+      const fingerprint = fingerprintOf(socket.getPeerCertificate(true)?.raw);
+      const trusted = socket.authorized === true;
+      socket.end();
+      resolve({ fingerprint, trusted });
+    });
+    socket.once('error', reject);
+  });
+}
+
+// One request. Over https the server's certificate is checked before anything is
+// sent: against `pin` (a fingerprint) when there is one, otherwise against the
+// certificates the computer trusts. A certificate that fails says so
+// (TNT_CERT_MISMATCH, TNT_UNTRUSTED_CERT), with its fingerprint.
+function send(url, { method = 'GET', headers = {}, body = null, timeout = REQUEST_TIMEOUT, pin = '' } = {}) {
+  return new Promise((resolve, reject) => {
+    let target;
+    try {
+      target = new URL(url);
+    } catch {
+      reject(new Error(`Not a server address: ${url}`));
+      return;
+    }
+    const secure = target.protocol === 'https:';
+    if (!secure && target.protocol !== 'http:') {
+      reject(new Error(`Not a server address: ${url}`));
+      return;
+    }
+    const options = { method, headers: { ...headers }, timeout };
+    if (body != null) options.headers['Content-Length'] = Buffer.byteLength(body);
+    const want = cleanFingerprint(pin);
+    let mismatch = null;
+    if (secure && want) {
+      options.createConnection = (_opts, done) => {
+        let settled = false;
+        const finish = (err, socket) => {
+          if (settled) return;
+          settled = true;
+          done(err, socket);
+        };
+        const socket = tls.connect({
+          host: target.hostname,
+          port: Number(target.port) || 443,
+          servername: net.isIP(target.hostname) ? undefined : target.hostname,
+          rejectUnauthorized: false,
+          ALPNProtocols: ['http/1.1'],
+        });
+        socket.once('secureConnect', () => {
+          const got = fingerprintOf(socket.getPeerCertificate(true)?.raw);
+          if (got === want) return finish(null, socket);
+          mismatch = got;
+          socket.destroy();
+          finish(Object.assign(new Error('This server’s certificate isn’t the one this app trusts for it. Someone may be in between, or the server got a new certificate.'), {
+            code: 'TNT_CERT_MISMATCH',
+            fingerprint: got,
+          }));
+        });
+        socket.once('error', (err) => finish(err));
+      };
+    }
+    const req = (secure ? https : http).request(target, options, (res) => {
+      const chunks = [];
+      let size = 0;
+      res.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > MAX_ANSWER_BYTES) req.destroy(new Error('The server’s answer is too big.'));
+        else chunks.push(chunk);
+      });
+      // The certificate this answer came over (for signIn(): which server it really is).
+      const peer = secure ? fingerprintOf(res.socket?.getPeerCertificate?.(true)?.raw) : '';
+      res.on('end', () => resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks), peerFingerprint: peer }));
+      res.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(Object.assign(new Error('The server took too long to answer.'), { code: 'TNT_TIMEOUT' })));
+    req.on('error', async (err) => {
+      if (mismatch || err.code === 'TNT_CERT_MISMATCH') return reject(err);
+      if (secure && CERT_UNTRUSTED.has(err.code)) {
+        const seen = await probeCertificate(url).catch(() => null);
+        return reject(Object.assign(new Error('This server’s certificate isn’t one this computer trusts yet. Check its fingerprint against the one the server shows.'), {
+          code: 'TNT_UNTRUSTED_CERT',
+          fingerprint: seen?.fingerprint || '',
+        }));
+      }
+      reject(err);
+    });
+    if (body != null) req.write(body);
+    req.end();
+  });
+}
+
+// `pin` is the server's certificate fingerprint, for a server with a certificate
+// it made itself (see tls.js). `onRequest(method, url, headers)` is for tests.
 // `writerKey` is the app's own secret for its lectures in classes joined by invite:
 // one invite is often shared by a whole class, so the invite alone can't say whose
 // lecture is whose. The server keeps only a hash of it. It may be a list, newest
 // first: an older key still opens lectures sent with it (and moves them to the newest).
-function createRemoteStore(baseUrl, { token = '', writerKey = '', onFetch = globalThis.fetch } = {}) {
+function createRemoteStore(baseUrl, { token = '', writerKey = '', pin = '', onRequest = null } = {}) {
   const writerKeys = (Array.isArray(writerKey) ? writerKey : [writerKey]).filter(Boolean).slice(0, 5);
   const origin = String(baseUrl || '').trim().replace(/\/+$/, '');
   if (!origin) throw new Error('Remote storage URL is required');
-  if (typeof onFetch !== 'function') throw new Error('fetch is unavailable in this runtime');
+  const pinned = cleanFingerprint(pin);
 
-  async function request(method, pathname, { json, buffer, headers = {}, tokenOverride } = {}) {
+  async function request(method, pathname, { json, buffer, headers = {}, tokenOverride, withPeer = false } = {}) {
     const authToken = tokenOverride ?? token;
     const reqHeaders = { ...headers };
     if (authToken) reqHeaders.Authorization = `Bearer ${authToken}`;
     // Only with changes: reading needs no writer key.
     if (writerKeys.length && method !== 'GET') reqHeaders['X-TNT-Writer'] = writerKeys.join(',');
-    let body;
+    let body = null;
     if (json !== undefined) {
       reqHeaders['Content-Type'] = 'application/json';
       body = JSON.stringify(json);
@@ -350,12 +496,17 @@ function createRemoteStore(baseUrl, { token = '', writerKey = '', onFetch = glob
       body = buffer;
     }
     const timeout = buffer !== undefined || pathname.endsWith('/body') ? BODY_TIMEOUT : REQUEST_TIMEOUT;
-    const res = await onFetch(`${origin}${pathname}`, { method, headers: reqHeaders, body, signal: AbortSignal.timeout(timeout) });
+    if (httpsOnlyOrigins.has(origin)) {
+      throw Object.assign(new Error('This server only takes secure (https) connections now.'), { status: 426, code: 'TNT_NEEDS_HTTPS' });
+    }
+    onRequest?.(method, `${origin}${pathname}`, reqHeaders);
+    const res = await send(`${origin}${pathname}`, { method, headers: reqHeaders, body, timeout, pin: pinned });
     if (res.status === 404) return null;
-    if (!res.ok) {
+    if (res.status === 426 && origin.startsWith('http:')) httpsOnlyOrigins.add(origin);
+    if (res.status < 200 || res.status >= 300) {
       let message = `${method} ${pathname} failed (${res.status})`;
       try {
-        const errJson = await res.json();
+        const errJson = JSON.parse(res.body.toString('utf8'));
         if (errJson?.error) message = errJson.error;
       } catch {
         // Ignore parse error on non-JSON error responses.
@@ -364,14 +515,15 @@ function createRemoteStore(baseUrl, { token = '', writerKey = '', onFetch = glob
       err.status = res.status;
       throw err;
     }
-    const ct = res.headers.get('content-type') || '';
-    if (ct.includes('application/json')) return res.json();
-    return Buffer.from(await res.arrayBuffer());
+    const ct = String(res.headers['content-type'] || '');
+    const data = ct.includes('application/json') ? JSON.parse(res.body.toString('utf8')) : res.body;
+    return withPeer ? { data, peerFingerprint: res.peerFingerprint } : data;
   }
 
   return {
     kind: 'remote',
     origin,
+    pin: pinned,
     writerKey: writerKeys[0] || '',
 
     async testConnection(tokenOverride) {
@@ -402,35 +554,44 @@ function createRemoteStore(baseUrl, { token = '', writerKey = '', onFetch = glob
       return request('POST', '/v1/server/rotate-key', { json: {}, tokenOverride });
     },
 
-    async registerUser({ userId, displayName }, tokenOverride) {
-      return request('POST', '/v1/users/register', { json: { userId, displayName }, tokenOverride });
+    // The owner's friends (from their TNoteTaker account) are who may sign in here.
+    async syncFriends(friends, tokenOverride) {
+      return request('PUT', '/v1/server/friends', { json: { friends }, tokenOverride });
+    },
+
+    // Signs in as `userId` with one of that account's device keys: `sign(message)`
+    // returns the signature (base64url) and `publicKey` is the key's SPKI (base64url).
+    // Returns a session token for this server.
+    async signIn({ userId, publicKey, sign }) {
+      const { data, peerFingerprint } = await request('POST', '/v1/auth/challenge', { json: {}, tokenOverride: '', withPeer: true });
+      const { nonce, server } = data || {};
+      // Only what this connection really is gets signed: the certificate it came over.
+      // A server naming another server (to pass the signature on and sign in there as
+      // you) gets nothing.
+      // Over https only: plain http says nothing about which server answered (anyone
+      // can name any host), so a signature there could be passed on.
+      if (!peerFingerprint) {
+        throw Object.assign(new Error('Signing in to a friend’s server needs a secure (https) connection.'), { code: 'TNT_NEEDS_HTTPS' });
+      }
+      if (server !== `sha256:${peerFingerprint}` || typeof nonce !== 'string') {
+        throw Object.assign(new Error('This server asked to be signed in to as a different server, so it wasn’t.'), { code: 'TNT_WRONG_SERVER' });
+      }
+      const signature = await sign(loginMessage(server, nonce, userId));
+      const res = await request('POST', '/v1/auth/login', {
+        json: { userId, publicKey, nonce, signature },
+        tokenOverride: '',
+      });
+      return res?.token || '';
     },
 
     async getMe(tokenOverride) {
       return request('GET', '/v1/users/me', { tokenOverride });
     },
 
-    async listFriends(tokenOverride) {
-      return request('GET', '/v1/friends', { tokenOverride });
-    },
-
-    async requestFriend(target, tokenOverride) {
-      return request('POST', '/v1/friends/request', { json: target, tokenOverride });
-    },
-
-    async respondFriend(id, action, tokenOverride) {
-      return request('POST', `/v1/friends/${safeSegment(id, 'friend request')}/respond`, {
-        json: { action },
-        tokenOverride,
-      });
-    },
-
-    async removeFriend(id, tokenOverride) {
-      return request('DELETE', `/v1/friends/${safeSegment(id, 'friend id')}`, { tokenOverride });
-    },
-
-    async getFriendClasses(friendId, tokenOverride) {
-      return request('GET', `/v1/friends/${safeSegment(friendId, 'friend id')}/classes`, { tokenOverride });
+    // The server owner's classes a friend may see (not hidden ones), with whether
+    // you're in each or asked to be.
+    async classDirectory(tokenOverride) {
+      return request('GET', '/v1/classes/directory', { tokenOverride });
     },
 
     async requestJoinClass(shareId, tokenOverride) {
@@ -521,6 +682,15 @@ function createRemoteStore(baseUrl, { token = '', writerKey = '', onFetch = glob
   };
 }
 
+// Servers that answered "https only" (426) at their http address: nothing more is
+// sent there, keys included, until the app moves to https.
+const httpsOnlyOrigins = new Set();
+
+// What a device signs to sign in to a server: bound to that server (its certificate
+// fingerprint, or its address over plain http), so a server can't pass the
+// signature on to another one.
+const loginMessage = (server, nonce, userId) => `tnt-login\n${server}\n${nonce}\n${userId}`;
+
 function readBody(req, limit) {
   return new Promise((resolve, reject) => {
     const chunks = [];
@@ -552,13 +722,11 @@ function defaultServerConfig(options = {}) {
   return {
     serverName: String(options.serverName || 'TNoteTaker Storage Server').slice(0, 80),
     sharePolicy: SHARE_POLICIES.includes(options.sharePolicy) ? options.sharePolicy : 'shared-classes',
-    allowFriendRegistration: options.allowFriendRegistration !== false,
     allowFriendSharedClasses: options.allowFriendSharedClasses !== false,
     allowFriendPersonalBackups: Boolean(options.allowFriendPersonalBackups),
     maxStoragePerFriendBytes: Math.max(0, Number(options.maxStoragePerFriendBytes) || 0),
     maxServerStorageBytes: Math.max(0, Number(options.maxServerStorageBytes) || 0),
     requireJoinApproval: options.requireJoinApproval !== false,
-    requireFriendApproval: options.requireFriendApproval !== false,
   };
 }
 
@@ -599,7 +767,14 @@ async function folderBytes(dir) {
 
 // Built-in HTTP Storage Server used both by the desktop app ("Host storage server")
 // and standalone headless Ubuntu servers (`src/server.js`).
+// `tls` ({ cert, key }, see tls.js) makes it answer https as well, on the same
+// port; `httpsOnly` turns plain http away. Who may sign in besides the owner is
+// the owner's friends, from their TNoteTaker account (PUT /v1/server/friends),
+// each with the public keys of their devices.
 function createStorageServer(options = {}) {
+  const tlsOptions = options.tls?.cert && options.tls?.key ? { cert: options.tls.cert, key: options.tls.key } : null;
+  const fingerprint = tlsOptions ? fingerprintOf(tlsOptions.cert) : '';
+  const httpsOnly = Boolean(tlsOptions && options.httpsOnly);
   let rootDir = path.resolve(String(options.rootDir || ''));
   let folder = createFolderStore(rootDir);
   let allowedShareIds = options.allowedShareIds ? new Set(options.allowedShareIds) : null;
@@ -638,19 +813,22 @@ function createStorageServer(options = {}) {
       claimCode: saved?.claimCode || (hasExplicitOwner || saved?.claimedBy ? '' : makeClaimCode()),
       config: { ...baseCfg, ...(saved?.config || {}) },
       users: saved?.users && typeof saved.users === 'object' ? saved.users : {},
-      friendships: Array.isArray(saved?.friendships) ? saved.friendships : [],
+      sessions: saved?.sessions && typeof saved.sessions === 'object' ? saved.sessions : {},
       classes: saved?.classes && typeof saved.classes === 'object' ? saved.classes : {},
       joinRequests: Array.isArray(saved?.joinRequests) ? saved.joinRequests : [],
     };
     if (SHARE_POLICIES.includes(options.sharePolicy)) state.config.sharePolicy = options.sharePolicy;
     lowercaseIds(state);
-    // Ensure pre-claimed owner has a user record so friend requests with owner work cleanly.
+    // Members from before friends came from the owner's account (they chose their own
+    // ids) are dropped; the owner's app adds its friends back.
+    for (const [id, u] of Object.entries(state.users)) {
+      if (u.role !== 'owner' && !Array.isArray(u.keys)) delete state.users[id];
+    }
+    // The owner's record, for their name on classes and join requests.
     if (state.claimedBy && !state.users[state.claimedBy]) {
       state.users[state.claimedBy] = {
         userId: state.claimedBy,
         displayName: state.ownerName || 'Owner',
-        friendCode: makeFriendCode(),
-        token: state.ownerKey,
         role: 'owner',
         createdAt: new Date().toISOString(),
       };
@@ -678,9 +856,6 @@ function createStorageServer(options = {}) {
     }
     st.users = users;
     st.claimedBy = lower(st.claimedBy);
-    st.friendships = st.friendships
-      .map((f) => ({ ...f, fromId: lower(f.fromId), toId: lower(f.toId) }))
-      .filter((f) => users[f.fromId] && users[f.toId]);
     const classes = {};
     for (const [key, c] of Object.entries(st.classes)) {
       const id = lower(key);
@@ -772,12 +947,19 @@ function createStorageServer(options = {}) {
     return { ok: true };
   }
 
-  function areFriends(a, b) {
-    if (!a || !b || a === b) return false;
-    return state.friendships.some(
-      (f) => f.status === 'approved' && ((f.fromId === a && f.toId === b) || (f.fromId === b && f.toId === a)),
-    );
-  }
+  // A friend of the owner's (from the owner's account), who may sign in here.
+  const isFriend = (userId) => state.users[userId]?.role === 'member';
+
+  const tokenHash = (token) => crypto.createHash('sha256').update(token).digest('base64url');
+  const SESSION_DAYS = 30;
+
+  // Sign-in challenges handed out and not used yet: nonce → expiry.
+  const challenges = new Map();
+  const CHALLENGE_MS = 2 * 60_000;
+
+  // What this server is, in what a device signs to sign in here (see loginMessage):
+  // its certificate. Sign-ins are over https only (see the challenge below).
+  const serverIdentity = () => `sha256:${fingerprint}`;
 
   function canAccessSharedClass(auth, shareId) {
     if (auth.role === 'owner') return true;
@@ -814,11 +996,12 @@ function createStorageServer(options = {}) {
       return { ok: true, role: 'owner', userId: state.claimedBy || 'owner' };
     }
 
-    // Owner records sign in with the owner key above only, so a rotated or reset
-    // owner key stops working everywhere.
-    const matchedUser = Object.values(state.users).find(
-      (u) => u.role !== 'owner' && u.token && timingSafeEqualStr(bearer, u.token),
-    );
+    // A friend signed in with a device key (POST /v1/auth/login). Owner records sign
+    // in with the owner key above only, so a rotated or reset owner key stops working.
+    const session = bearer.startsWith(SESSION_PREFIX) ? state.sessions[tokenHash(bearer)] : null;
+    const matchedUser = session && Date.parse(session.expiresAt) > Date.now() && isFriend(session.userId)
+      ? state.users[session.userId]
+      : null;
     if (matchedUser) {
       if (target.kind === 'owner') return { ok: false, status: 403, error: 'Server owner key required' };
       if (target.kind === 'personal') {
@@ -838,17 +1021,22 @@ function createStorageServer(options = {}) {
     }
 
     if (target.kind === 'owner') return { ok: false, status: 403, error: 'Server owner key required' };
-    if (target.kind === 'user') return { ok: false, status: 403, error: 'Registered user token required' };
+    if (target.kind === 'user') return { ok: false, status: 401, error: 'Sign in again: this session ended, or you’re no longer friends with the owner.' };
     if (target.kind === 'personal') return { ok: false, status: 403, error: 'Personal backups require the owner key' };
 
     if (target.kind === 'health') {
       const parsed = verifyClassToken(state.secret, bearer);
-      if (parsed && state.config.sharePolicy !== 'owner-only') return { ok: true, role: 'classmate', shareId: parsed.shareId };
+      const stillIn = !parsed?.uid || (isFriend(parsed.uid) && state.classes[parsed.shareId]?.members?.includes(parsed.uid));
+      if (parsed && stillIn && state.config.sharePolicy !== 'owner-only') return { ok: true, role: 'classmate', shareId: parsed.shareId };
       return { ok: false, status: 403, error: 'Invalid storage key' };
     }
 
     const claims = verifyClassToken(state.secret, bearer);
     if (!claims) return { ok: false, status: 403, error: 'Invalid or expired class share token' };
+    // A friend's join: only while they're the owner's friend and in the class.
+    if (claims.uid && (!isFriend(claims.uid) || !state.classes[claims.shareId]?.members?.includes(claims.uid))) {
+      return { ok: false, status: 403, error: 'You’re no longer in this class. Ask the owner to add you again.' };
+    }
     const check = canAccessSharedClass({ role: 'classmate', fromInvite: true, shareId: claims.shareId }, target.shareId);
     if (check !== true) return check;
     // Invite holders have no account here: who they are is their writer key, or for
@@ -888,23 +1076,35 @@ function createStorageServer(options = {}) {
     return {
       userId: u.userId,
       displayName: u.displayName,
-      friendCode: u.friendCode,
       role: u.role || 'member',
     };
   }
 
+  // The certificate to pin for the address in effectiveOrigin(): this server's own,
+  // when it made it itself (`tlsTrusted`: one from an authority, which needs no pin).
+  const originPin = (req) => (req.socket.encrypted && !options.tlsTrusted ? fingerprint : '');
+
   function effectiveOrigin(req) {
     if (publicUrl) return publicUrl;
     const host = req.headers.host;
-    if (host) return `http://${host}`;
+    if (host) return `${req.socket.encrypted ? 'https' : 'http'}://${host}`;
     const port = server.address()?.port || 47832;
     return suggestServerUrl(port);
   }
 
-  const server = http.createServer(async (req, res) => {
+  async function handle(req, res) {
     try {
       const url = new URL(req.url || '/', 'http://localhost');
       const parts = url.pathname.split('/').filter(Boolean);
+
+      // Plain http turned away: keys and lectures only go over https here.
+      if (httpsOnly && !req.socket.encrypted) {
+        return sendJson(res, 426, {
+          error: 'This server only takes secure (https) connections.',
+          https: true,
+          fingerprint,
+        });
+      }
 
       // --- Server discovery, claiming, and owner rule configuration ---
       if (parts[0] === 'v1' && parts[1] === 'server') {
@@ -914,7 +1114,9 @@ function createStorageServer(options = {}) {
             claimed: Boolean(state.claimedBy),
             serverName: state.config.serverName,
             sharePolicy: state.config.sharePolicy,
-            allowFriendRegistration: state.config.allowFriendRegistration,
+            // Whether it answers https, and its certificate (only a hint when asked over http).
+            tls: Boolean(tlsOptions),
+            fingerprint,
             allowFriendSharedClasses: state.config.allowFriendSharedClasses,
             allowFriendPersonalBackups: state.config.allowFriendPersonalBackups,
             maxStoragePerFriendBytes: state.config.maxStoragePerFriendBytes,
@@ -939,8 +1141,6 @@ function createStorageServer(options = {}) {
           const ownerUser = {
             userId: ownerId,
             displayName: ownerName,
-            friendCode: makeFriendCode(),
-            token: ownerKey,
             role: 'owner',
             createdAt: new Date().toISOString(),
           };
@@ -973,7 +1173,7 @@ function createStorageServer(options = {}) {
               stats: {
                 users: Object.keys(state.users).length,
                 classes: Object.keys(state.classes).length,
-                friendships: state.friendships.filter((f) => f.status === 'approved').length,
+                friends: Object.values(state.users).filter((u) => u.role === 'member').length,
               },
             });
           }
@@ -983,13 +1183,7 @@ function createStorageServer(options = {}) {
               state.config.serverName = patch.serverName.trim().slice(0, 80);
             }
             if (SHARE_POLICIES.includes(patch.sharePolicy)) state.config.sharePolicy = patch.sharePolicy;
-            for (const key of [
-              'allowFriendRegistration',
-              'allowFriendSharedClasses',
-              'allowFriendPersonalBackups',
-              'requireJoinApproval',
-              'requireFriendApproval',
-            ]) {
+            for (const key of ['allowFriendSharedClasses', 'allowFriendPersonalBackups', 'requireJoinApproval']) {
               if (typeof patch[key] === 'boolean') state.config[key] = patch[key];
             }
             if (Number.isFinite(Number(patch.maxStoragePerFriendBytes))) {
@@ -1027,172 +1221,123 @@ function createStorageServer(options = {}) {
         });
       }
 
-      // --- Users & identity on this server ---
-      if (parts[0] === 'v1' && parts[1] === 'users') {
-        if (parts[2] === 'register' && req.method === 'POST') {
-          if (!state.claimedBy) return sendJson(res, 409, { error: 'Server must be claimed before users register.' });
-          const auth = authorize(req, { kind: 'health' });
-          const body = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString('utf8'));
-          if (!auth.ok && !state.config.allowFriendRegistration) {
-            return sendJson(res, 403, { error: 'The server owner has disabled new friend registrations.' });
+      // --- The owner's friends, and how they sign in ---
+      if (parts[0] === 'v1' && parts[1] === 'server' && parts[2] === 'friends' && req.method === 'PUT') {
+        const auth = authorize(req, { kind: 'owner' });
+        if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+        const body = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString('utf8'));
+        const list = Array.isArray(body?.friends) ? body.friends.slice(0, 500) : [];
+        const next = {};
+        for (const f of list) {
+          let userId;
+          try {
+            userId = idSegment(f?.userId, 'userId');
+          } catch {
+            continue;
           }
-          const userId = idSegment(body.userId || crypto.randomUUID(), 'userId');
-          const displayName = String(body.displayName || '').trim().slice(0, 60) || 'Student';
-          let existing = state.users[userId];
-          if (existing) {
-            if (!auth.ok || (auth.userId !== userId && auth.role !== 'owner')) {
-              return sendJson(res, 403, { error: 'User account already exists; use your saved token.' });
-            }
-            existing.displayName = displayName;
-            persistStateSync();
-            return sendJson(res, 200, { ok: true, token: existing.token, user: sanitizeUser(existing) });
-          }
-          // An id that was someone's here before (the owner before a reset, say) still
-          // owns their classes and backups, so it can't be signed up for again.
-          const ownsClasses = Object.values(state.classes).some((c) => c.ownerId === userId);
-          if (ownsClasses || fs.existsSync(path.join(folder.root, 'personal', userId))) {
-            return sendJson(res, 403, { error: 'That account was used on this server before and can’t be registered again.' });
-          }
-          const user = {
+          // The owner, or one already listed (ids are lowercased: a case twin is dropped).
+          if (userId === state.claimedBy || next[userId]) continue;
+          const keys = (Array.isArray(f.keys) ? f.keys : []).filter(isDeviceKey).slice(0, 10);
+          const before = state.users[userId];
+          next[userId] = {
             userId,
-            displayName,
-            friendCode: makeFriendCode(),
-            token: `${USER_TOKEN_PREFIX}${crypto.randomBytes(24).toString('base64url')}`,
+            displayName: String(f.displayName || '').trim().slice(0, 60) || 'Friend',
+            keys,
             role: 'member',
-            createdAt: new Date().toISOString(),
+            createdAt: before?.createdAt || new Date().toISOString(),
           };
-          state.users[userId] = user;
-          persistStateSync();
-          return sendJson(res, 200, { ok: true, token: user.token, user: sanitizeUser(user) });
         }
-        if (parts[2] === 'me' && req.method === 'GET') {
-          const auth = authorize(req, { kind: 'user' });
-          if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
-          const user = state.users[auth.userId];
-          if (!user) return sendJson(res, 404, { error: 'User not registered' });
-          return sendJson(res, 200, { user: sanitizeUser(user), config: state.config });
+        // Everyone else (unfriended, or from before) is out, sessions and all.
+        for (const [id, u] of Object.entries(state.users)) {
+          if (u.role === 'owner') next[id] = u;
         }
+        state.users = next;
+        for (const [hash, sess] of Object.entries(state.sessions)) {
+          if (!isFriend(sess.userId)) delete state.sessions[hash];
+        }
+        persistStateSync();
+        return sendJson(res, 200, { ok: true, friends: Object.values(next).filter((u) => u.role === 'member').length });
       }
 
-      // --- Friends, visible class directory, and join requests ---
-      if (parts[0] === 'v1' && parts[1] === 'friends') {
+      // Friends sign in over https only, where the certificate says which server this is.
+      // (Over http a server's name is whatever the request says, so another server
+      // could pass a sign-in on.) A server behind a proxy that adds TLS can't take them.
+      if (parts[0] === 'v1' && parts[1] === 'auth' && !(req.socket.encrypted && fingerprint)) {
+        return sendJson(res, 403, { error: 'Sign in to this server over https.', https: true });
+      }
+
+      if (parts[0] === 'v1' && parts[1] === 'auth' && parts[2] === 'challenge' && req.method === 'POST') {
+        const now = Date.now();
+        const from = req.socket.remoteAddress || '';
+        for (const [nonce, c] of challenges) if (c.expires < now) challenges.delete(nonce);
+        // 20 waiting per address; past 1,000 in all, the oldest go. So nobody can
+        // use them up and keep everyone else from signing in.
+        if ([...challenges.values()].filter((c) => c.from === from).length >= 20) {
+          return sendJson(res, 429, { error: 'Too many sign-ins at once. Try again in a minute.' });
+        }
+        while (challenges.size >= 1000) challenges.delete(challenges.keys().next().value);
+        const nonce = crypto.randomBytes(24).toString('base64url');
+        challenges.set(nonce, { expires: now + CHALLENGE_MS, from });
+        return sendJson(res, 200, { nonce, server: serverIdentity(req) });
+      }
+
+      if (parts[0] === 'v1' && parts[1] === 'auth' && parts[2] === 'login' && req.method === 'POST') {
+        const body = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString('utf8'));
+        const nonce = String(body?.nonce || '');
+        const expires = challenges.get(nonce)?.expires;
+        challenges.delete(nonce); // one try per challenge
+        let userId = '';
+        try {
+          userId = idSegment(body?.userId, 'userId');
+        } catch {
+          // Refused below.
+        }
+        const user = state.users[userId];
+        const key = String(body?.publicKey || '');
+        const ok = expires > Date.now()
+          && isFriend(userId)
+          && user.keys.includes(key)
+          && verifyDevice(key, loginMessage(serverIdentity(req), nonce, userId), String(body?.signature || ''));
+        if (!ok) return sendJson(res, 403, { error: 'Only the server owner’s friends can sign in here. Ask them to add your TNoteTaker email as a friend.' });
+        const token = `${SESSION_PREFIX}${crypto.randomBytes(24).toString('base64url')}`;
+        const expiresAt = new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000).toISOString();
+        for (const [hash, sess] of Object.entries(state.sessions)) {
+          if (Date.parse(sess.expiresAt) <= Date.now()) delete state.sessions[hash];
+        }
+        state.sessions[tokenHash(token)] = { userId, expiresAt };
+        persistStateSync();
+        return sendJson(res, 200, { ok: true, token, expiresAt, user: sanitizeUser(user) });
+      }
+
+      if (parts[0] === 'v1' && parts[1] === 'users' && parts[2] === 'me' && req.method === 'GET') {
+        const auth = authorize(req, { kind: 'user' });
+        if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
+        const user = state.users[auth.userId];
+        if (!user) return sendJson(res, 404, { error: 'User not found' });
+        return sendJson(res, 200, { user: sanitizeUser(user), config: state.config });
+      }
+
+      // The owner's classes a friend may see: names only, never what's in them, and
+      // never hidden ones.
+      if (parts[0] === 'v1' && parts[1] === 'classes' && parts[2] === 'directory' && req.method === 'GET') {
         const auth = authorize(req, { kind: 'user' });
         if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
         const me = auth.userId;
-
-        if (parts.length === 2 && req.method === 'GET') {
-          const friends = [];
-          const incoming = [];
-          const outgoing = [];
-          for (const f of state.friendships) {
-            if (f.fromId !== me && f.toId !== me) continue;
-            const otherId = f.fromId === me ? f.toId : f.fromId;
-            const otherUser = state.users[otherId];
-            const entry = {
-              id: f.id,
-              userId: otherId,
-              displayName: otherUser?.displayName || (f.fromId === me ? f.toName : f.fromName),
-              friendCode: otherUser?.friendCode || '',
-              peerServerUrl: f.fromId === me ? (f.toServerUrl || '') : (f.fromServerUrl || ''),
-              status: f.status,
-              createdAt: f.createdAt,
+        const visible = Object.values(state.classes)
+          .filter((c) => !c.hidden && c.ownerId === state.claimedBy)
+          .map((c) => {
+            const reqRow = state.joinRequests.find((r) => r.shareId === c.shareId && r.fromId === me);
+            return {
+              shareId: c.shareId,
+              name: c.name,
+              color: c.color,
+              ownerId: c.ownerId,
+              ownerName: c.ownerName,
+              alreadyMember: c.ownerId === me || (Array.isArray(c.members) && c.members.includes(me)),
+              requestStatus: reqRow?.status || '',
             };
-            if (f.status === 'approved') friends.push(entry);
-            else if (f.toId === me) incoming.push(entry);
-            else outgoing.push(entry);
-          }
-          return sendJson(res, 200, { me: sanitizeUser(state.users[me]), friends, incoming, outgoing });
-        }
-
-        if (parts.length === 3 && parts[2] === 'request' && req.method === 'POST') {
-          const body = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString('utf8'));
-          const code = String(body.friendCode || body.targetFriendCode || '').trim().toUpperCase();
-          const targetId = String(body.targetUserId || '').trim().toLowerCase();
-          const target = Object.values(state.users).find(
-            (u) => (code && u.friendCode === code) || (targetId && u.userId === targetId),
-          );
-          if (!target) return sendJson(res, 404, { error: 'Friend code or user not found on this server.' });
-          if (target.userId === me) return sendJson(res, 400, { error: 'Cannot add yourself as a friend.' });
-          const existing = state.friendships.find(
-            (f) => (f.fromId === me && f.toId === target.userId) || (f.fromId === target.userId && f.toId === me),
-          );
-          if (existing) {
-            // Mutual request automatically approves.
-            if (existing.status === 'pending' && existing.toId === me) {
-              existing.status = 'approved';
-              existing.updatedAt = new Date().toISOString();
-              persistStateSync();
-            }
-            return sendJson(res, 200, { ok: true, friendship: existing });
-          }
-          const myUser = state.users[me];
-          const fromServerUrl = String(body.fromServerUrl || '').trim().replace(/\/+$/, '');
-          const friendship = {
-            id: crypto.randomUUID(),
-            fromId: me,
-            fromName: myUser?.displayName || 'Student',
-            fromServerUrl,
-            toId: target.userId,
-            toName: target.displayName,
-            toServerUrl: '',
-            status: state.config.requireFriendApproval ? 'pending' : 'approved',
-            createdAt: new Date().toISOString(),
-            updatedAt: new Date().toISOString(),
-          };
-          state.friendships.push(friendship);
-          persistStateSync();
-          return sendJson(res, 200, { ok: true, friendship });
-        }
-
-        if (parts.length === 4 && parts[3] === 'respond' && req.method === 'POST') {
-          const reqId = idSegment(parts[2], 'friend request');
-          const body = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString('utf8'));
-          const f = state.friendships.find((item) => item.id === reqId);
-          if (!f) return sendJson(res, 404, { error: 'Friend request not found' });
-          if (f.toId !== me) return sendJson(res, 403, { error: 'Only the recipient can respond to this request' });
-          if (body.action === 'approve') {
-            f.status = 'approved';
-            f.updatedAt = new Date().toISOString();
-          } else {
-            state.friendships = state.friendships.filter((item) => item.id !== reqId);
-          }
-          persistStateSync();
-          return sendJson(res, 200, { ok: true });
-        }
-
-        if (parts.length === 3 && req.method === 'DELETE') {
-          const targetId = idSegment(parts[2], 'friend id');
-          // Only friendships you're part of, found by their id or by the other person's id.
-          state.friendships = state.friendships.filter((f) => {
-            const mine = f.fromId === me || f.toId === me;
-            return !(mine && (f.id === targetId || f.fromId === targetId || f.toId === targetId));
           });
-          persistStateSync();
-          return sendJson(res, 200, { ok: true });
-        }
-
-        // List ONLY non-hidden classes belonging to an approved friend — NEVER contents!
-        if (parts.length === 4 && parts[3] === 'classes' && req.method === 'GET') {
-          const friendId = idSegment(parts[2], 'friend id');
-          if (!areFriends(me, friendId)) {
-            return sendJson(res, 403, { error: 'You must be approved friends to see their classes.' });
-          }
-          const visible = Object.values(state.classes)
-            .filter((c) => !c.hidden && (c.ownerId === friendId || (Array.isArray(c.members) && c.members.includes(friendId))))
-            .map((c) => {
-              const reqRow = state.joinRequests.find((r) => r.shareId === c.shareId && r.fromId === me);
-              return {
-                shareId: c.shareId,
-                name: c.name,
-                color: c.color,
-                ownerId: c.ownerId,
-                ownerName: c.ownerName,
-                alreadyMember: c.ownerId === me || (Array.isArray(c.members) && c.members.includes(me)),
-                requestStatus: reqRow?.status || '',
-              };
-            });
-          return sendJson(res, 200, { classes: visible });
-        }
+        return sendJson(res, 200, { classes: visible });
       }
 
       // --- Friend join requests for visible classes ---
@@ -1224,9 +1369,10 @@ function createStorageServer(options = {}) {
             ownerId: cls.ownerId,
             ownerName: cls.ownerName,
             storageUrl: effectiveOrigin(req),
+            pin: originPin(req),
             shareToken,
           });
-          return sendJson(res, 200, { ok: true, shareToken, storageUrl: effectiveOrigin(req), invite });
+          return sendJson(res, 200, { ok: true, shareToken, storageUrl: effectiveOrigin(req), pin: originPin(req), invite });
         }
 
         if (parts.length === 4 && parts[3] === 'request-join' && req.method === 'POST') {
@@ -1235,7 +1381,7 @@ function createStorageServer(options = {}) {
           if (!cls || cls.hidden) {
             return sendJson(res, 403, { error: 'This class is hidden or unavailable. An invite code is required.' });
           }
-          if (!areFriends(me, cls.ownerId) && cls.ownerId !== me) {
+          if (cls.ownerId !== state.claimedBy || (!isFriend(me) && cls.ownerId !== me)) {
             return sendJson(res, 403, { error: 'Only approved friends can request to join without an invite code.' });
           }
           if (!cls.members) cls.members = [];
@@ -1243,7 +1389,7 @@ function createStorageServer(options = {}) {
           if (existing) return sendJson(res, 200, { ok: true, status: 'pending', request: existing });
 
           const myUser = state.users[me];
-          const shareToken = createClassToken(state.secret, { shareId, ownerId: cls.ownerId });
+          const shareToken = createClassToken(state.secret, { shareId, ownerId: cls.ownerId, forUser: me });
           const invite = encodeClassInvite({
             shareId: cls.shareId,
             name: cls.name,
@@ -1251,6 +1397,7 @@ function createStorageServer(options = {}) {
             ownerId: cls.ownerId,
             ownerName: cls.ownerName,
             storageUrl: effectiveOrigin(req),
+            pin: originPin(req),
             shareToken,
           });
           if (!state.config.requireJoinApproval) {
@@ -1299,7 +1446,7 @@ function createStorageServer(options = {}) {
           const cls = state.classes[reqEntry.shareId];
           if (body.action === 'approve' && cls) {
             cls.members = [...new Set([...(cls.members || []), reqEntry.fromId])];
-            const shareToken = createClassToken(state.secret, { shareId: cls.shareId, ownerId: cls.ownerId });
+            const shareToken = createClassToken(state.secret, { shareId: cls.shareId, ownerId: cls.ownerId, forUser: reqEntry.fromId });
             reqEntry.status = 'approved';
             reqEntry.invite = encodeClassInvite({
               shareId: cls.shareId,
@@ -1308,6 +1455,7 @@ function createStorageServer(options = {}) {
               ownerId: cls.ownerId,
               ownerName: cls.ownerName,
               storageUrl: effectiveOrigin(req),
+              pin: originPin(req),
               shareToken,
             });
             reqEntry.updatedAt = new Date().toISOString();
@@ -1468,16 +1616,34 @@ function createStorageServer(options = {}) {
     } catch (err) {
       return sendJson(res, err.status || 400, { error: err.message || 'Bad request' });
     }
-  });
+  }
+
+  // One port for both: a connection that opens with a TLS handshake (first byte
+  // 0x16) goes to the https server, anything else to the http one.
+  const plain = http.createServer(handle);
+  const secure = tlsOptions ? https.createServer(tlsOptions, handle) : null;
+  const server = secure
+    ? net.createServer((socket) => {
+      socket.setTimeout(30_000, () => socket.destroy());
+      socket.once('data', (first) => {
+        socket.setTimeout(0);
+        socket.pause();
+        socket.unshift(first);
+        (first[0] === 0x16 ? secure : plain).emit('connection', socket);
+        process.nextTick(() => socket.resume());
+      });
+      socket.on('error', () => {});
+    })
+    : plain;
 
   return {
     state: () => state,
     // Hands the server to a new owner: the old owner's key and record go, and a new
     // signing secret means every class invite made before the reset stops working.
     resetClaim() {
-      for (const [id, u] of Object.entries(state.users)) {
-        if (u.role === 'owner' || id === state.claimedBy) delete state.users[id];
-      }
+      // The old owner's friends go too: the new owner's app sends its own.
+      state.users = {};
+      state.sessions = {};
       state.claimedBy = '';
       state.ownerKey = '';
       state.secret = crypto.randomBytes(24).toString('base64url');
@@ -1511,13 +1677,16 @@ function createStorageServer(options = {}) {
     },
     close() {
       return new Promise((resolve) => {
-        server.closeIdleConnections?.();
+        plain.closeIdleConnections?.();
+        secure?.closeIdleConnections?.();
         server.close(() => resolve());
       });
     },
     address() {
       return server.address();
     },
+    // The certificate's SHA-256 (tls.js fingerprintOf), or '' without https.
+    fingerprint: () => fingerprint,
   };
 }
 
@@ -1540,22 +1709,27 @@ function createStorageBackend(prefs = {}) {
     return createFolderStore(prefs.storageFolder);
   }
   if (prefs.storageMode === 'remote' && prefs.storageUrl) {
-    return createRemoteStore(prefs.storageUrl, { token: prefs.storageKey || '' });
+    return createRemoteStore(prefs.storageUrl, { token: prefs.storageKey || '', pin: prefs.storagePin || '' });
   }
   return null;
 }
 
 module.exports = {
   INVITE_PREFIX,
-  FRIEND_PREFIX,
+  CLAIM_PREFIX,
   SHARE_POLICIES,
   safeSegment,
   createClassToken,
   verifyClassToken,
   encodeClassInvite,
   decodeClassInvite,
-  encodeFriendCard,
-  decodeFriendCard,
+  encodeClaimLink,
+  decodeClaimLink,
+  makeDeviceKey,
+  isDeviceKey,
+  signWithDevice,
+  verifyDevice,
+  probeCertificate,
   createFolderStore,
   createRemoteStore,
   createStorageServer,
