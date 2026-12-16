@@ -10,7 +10,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { createLibrary, cleanMeta, classify, sizeOf, DEFAULT_QUOTA } = require('../src/library.js');
+const { createLibrary, cleanMeta, cleanClass, classify, sizeOf, DEFAULT_QUOTA, MAX_CLASSES } = require('../src/library.js');
 const { parseSetup } = require('../scripts/check-supabase.js');
 
 const SCHEMA = parseSetup(fs.readFileSync(path.join(__dirname, '..', 'supabase', 'setup.sql'), 'utf8'));
@@ -33,53 +33,77 @@ function strayNames(q) {
 }
 
 function fakeAccount({ quota = DEFAULT_QUOTA } = {}) {
-  const rows = new Map();
+  const rows = new Map(); // the lectures table
+  const classes = new Map(); // the classes table
   let clock = 0;
-  const account = { rows, quota, offline: false, missing: false, requests: [] };
+  const account = { rows, classes, quota, offline: false, missing: false, requests: [] };
   const bytes = (s) => Buffer.byteLength(s || '');
-  function write(row, existing) {
+  const stamp = () => `2026-12-02T00:${String(Math.floor(++clock / 60)).padStart(2, '0')}:${String(clock % 60).padStart(2, '0')}Z`;
+  function write(table, row, existing) {
     const next = { ...existing, ...row };
-    next.size = 256 + bytes(next.title) + bytes(next.preview) + bytes(next.body);
-    const others = [...rows.values()].filter((r) => r.id !== next.id).reduce((sum, r) => sum + r.size, 0);
-    if (next.size > (existing?.size ?? 0) && others + next.size > account.quota) {
-      return { error: { code: 'P0001', message: 'TNT_STORAGE_FULL' } };
+    if (table === rows) {
+      next.size = 256 + bytes(next.title) + bytes(next.preview) + bytes(next.body);
+      const others = [...rows.values()].filter((r) => r.id !== next.id).reduce((sum, r) => sum + r.size, 0);
+      if (next.size > (existing?.size ?? 0) && others + next.size > account.quota) {
+        return { error: { code: 'P0001', message: 'TNT_STORAGE_FULL' } };
+      }
     }
-    next.updated_at = `2026-12-02T00:00:${String(++clock).padStart(2, '0')}Z`;
-    rows.set(next.id, next);
+    // As the trigger: a lecture whose class alone changed keeps its version.
+    const same = table === rows && existing && ['title', 'started_at', 'duration', 'preview', 'note_count', 'body'].every((c) => next[c] === existing[c]);
+    next.updated_at = same ? existing.updated_at : stamp();
+    table.set(next.id, next);
     return { data: [next] };
   }
   function run(q) {
-    account.requests.push(q.op);
+    account.requests.push(q.table === 'classes' ? `${q.op} classes` : q.op);
+    // A database that hasn't had setup.sql since classes came.
+    if (account.noClasses) {
+      if (q.table === 'classes') return { data: null, error: { code: 'PGRST205', message: "Could not find the table 'public.classes' in the schema cache" } };
+      const named = [...(q.columns ? q.columns.split(',') : []), ...Object.keys(q.row ?? {})];
+      if (named.includes('class_id')) return { data: null, error: { code: '42703', message: 'column lectures.class_id does not exist' } };
+    }
     const stray = strayNames(q);
+    // The write happens, but its answer never arrives.
+    const lost = account.loseNextReply && ['upsert', 'update'].includes(q.op);
+    if (lost) {
+      account.loseNextReply = false;
+      const result = run({ ...q });
+      account.requests.pop();
+      if (!result.error) {
+        account.afterLostReply?.();
+        return { data: null, error: { message: 'TypeError: fetch failed' } };
+      }
+    }
     if (stray.length) {
       for (const name of stray) strays.add(name);
       return { data: null, error: { code: stray[0].startsWith('column') ? '42703' : 'PGRST205', message: `${stray[0]} doesn't exist` } };
     }
     if (account.offline) return { data: null, error: { message: 'TypeError: fetch failed' } };
     if (account.missing) return { data: null, error: { code: 'PGRST205', message: "Could not find the table 'public.lectures'" } };
-    const pick = (row) => (q.columns ? Object.fromEntries(q.columns.split(',').map((c) => [c, row[c]])) : row);
+    const pick = (row) => (q.columns ? Object.fromEntries(q.columns.split(',').map((c) => [c, row[c] ?? null])) : row);
     if (q.op === 'rpc') return { data: account.quota };
+    const table = q.table === 'classes' ? classes : rows;
     const matches = (row) => Boolean(row) && Object.entries(q.filters).every(([column, value]) => row[column] === value);
     if (q.op === 'select') {
       if (q.filters.id) {
-        const row = rows.get(q.filters.id);
+        const row = table.get(q.filters.id);
         return { data: matches(row) ? pick(row) : null };
       }
-      const all = [...rows.values()].sort((a, b) => b.started_at.localeCompare(a.started_at));
+      const all = [...table.values()].sort((a, b) => (table === rows ? b.started_at.localeCompare(a.started_at) : a.created_at.localeCompare(b.created_at)));
       return { data: all.slice(q.range[0], q.range[1] + 1).map(pick) };
     }
     if (q.op === 'upsert') {
-      const result = write(q.row, rows.get(q.row.id));
+      const result = write(table, q.row, table.get(q.row.id));
       return result.error ? result : { data: result.data.map(pick) };
     }
     if (q.op === 'update') {
-      const existing = rows.get(q.filters.id);
+      const existing = table.get(q.filters.id);
       if (!matches(existing)) return { data: [] };
-      const result = write(q.row, existing);
+      const result = write(table, q.row, existing);
       return result.error ? result : { data: result.data.map(pick) };
     }
     if (q.op === 'delete') {
-      rows.delete(q.filters.id);
+      table.delete(q.filters.id);
       return { data: null };
     }
     throw new Error(`unexpected ${q.op}`);
@@ -119,7 +143,11 @@ function fakeAccount({ quota = DEFAULT_QUOTA } = {}) {
         return b;
       },
       maybeSingle: () => b,
-      then: (resolve, reject) => Promise.resolve().then(() => run(q)).then(resolve, reject),
+      // account.delays: { table: ms } holds that table's answers back, to try other orders.
+      then: (resolve, reject) => {
+        const ms = account.delays?.[q.table];
+        return (ms ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve()).then(() => run(q)).then(resolve, reject);
+      },
     };
     return b;
   }
@@ -588,6 +616,476 @@ test('the version open() gives is the one its body is, even if a refresh lands w
   assert.deepEqual(opened.data, body('second'));
   assert.equal(opened.version, '2026-12-09T00:00:00Z');
   assert.equal(library.adopted(id(1), opened.version).ok, false);
+});
+
+const cls = (n, extra = {}) => ({ id: `cccccccc-bbbb-4ccc-8ddd-${String(n).padStart(12, '0')}`, name: `Class ${n}`, color: 'teal', ...extra });
+
+// A second computer signed in to the same account as `first`.
+function secondComputer(t, first) {
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const timers = fakeTimers();
+  const library = createLibrary({ dataDir: dir, getClient: () => first.account.client, timers });
+  library.start(USER);
+  return { library, timers };
+}
+
+test('a class is kept here at once, uploaded, and other computers see it, its changes and its delete', async (t) => {
+  const first = setup(t);
+  first.library.start(USER);
+  assert.deepEqual(first.library.addClass(cls(1, { name: '  Programming   Languages ' })), { ok: true, id: cls(1).id });
+  assert.deepEqual(first.library.status().classes.map((c) => [c.name, c.color, c.local]), [['Programming Languages', 'teal', true]]);
+  await first.timers.flush();
+  assert.equal(first.library.status().classes[0].local, false);
+  assert.equal(first.account.classes.get(cls(1).id).name, 'Programming Languages');
+
+  const second = secondComputer(t, first);
+  await second.timers.flush();
+  assert.deepEqual(second.library.status().classes.map((c) => [c.id, c.name, c.color]), [[cls(1).id, 'Programming Languages', 'teal']]);
+
+  assert.equal(second.library.changeClass(cls(1).id, { name: 'PL', color: 'plum' }).ok, true);
+  await second.timers.flush();
+  first.library.refresh();
+  await first.timers.flush();
+  assert.deepEqual(first.library.status().classes.map((c) => [c.name, c.color]), [['PL', 'plum']]);
+
+  second.library.removeClass(cls(1).id);
+  await second.timers.flush();
+  assert.equal(first.account.classes.size, 0);
+  first.library.refresh();
+  await first.timers.flush();
+  assert.deepEqual(first.library.status().classes, []);
+});
+
+test('class names and colors from the window are checked and trimmed', () => {
+  assert.equal(cleanClass({ id: '../x', name: 'A' }), null);
+  assert.equal(cleanClass({ id: cls(1).id, name: '   ' }), null);
+  const clean = cleanClass({ id: cls(1).id.toUpperCase(), name: 'x'.repeat(80), color: 'not a color!' });
+  assert.equal(clean.id, cls(1).id);
+  assert.equal(clean.name.length, 60);
+  assert.equal(clean.color, 'indigo');
+  assert.equal(cleanClass({ id: cls(1).id, name: 'A', color: { toString: () => 'teal' } }).color, 'indigo');
+  // A color this version doesn't know yet (a newer one added it) is kept.
+  assert.equal(cleanClass({ id: cls(1).id, name: 'A', color: 'saffron' }).color, 'saffron');
+});
+
+test('a lecture keeps the class it was started in; later saves do not change it, a move does', async (t) => {
+  const first = setup(t);
+  first.library.start(USER);
+  first.library.addClass(cls(1));
+  first.library.addClass(cls(2));
+  await first.library.save({ meta: meta(1, { classId: cls(1).id }), data: body() });
+  assert.equal(first.library.status().lectures[0].classId, cls(1).id);
+  // A save sent with another class (one the window built before a move) doesn't move it.
+  await first.library.save({ meta: meta(1, { classId: cls(2).id, title: 'Renamed' }), data: body() });
+  assert.equal(first.library.status().lectures[0].classId, cls(1).id);
+  await first.timers.flush();
+  assert.equal(first.account.rows.get(id(1)).class_id, cls(1).id);
+  // The classes went up first, so the lecture never names a class the account hasn't got.
+  assert.ok(first.account.requests.indexOf('upsert classes') < first.account.requests.indexOf('upsert'));
+
+  assert.deepEqual(await first.library.move([id(1)], cls(2).id), { ok: true, moved: [id(1)] });
+  assert.equal(first.library.status().lectures[0].classId, cls(2).id);
+  first.account.requests.length = 0;
+  const bodyBefore = first.account.rows.get(id(1)).body;
+  await first.timers.flush();
+  assert.equal(first.account.rows.get(id(1)).class_id, cls(2).id);
+  // Only the class went up, not the lecture again.
+  assert.deepEqual(first.account.requests, ['update']);
+  assert.equal(first.account.rows.get(id(1)).body, bodyBefore);
+  // Its new version is this computer's: a later edit here isn't taken for a change elsewhere.
+  await first.library.save({ meta: meta(1, { title: 'Edited after the move' }), data: body('edited') });
+  await first.timers.flush();
+  assert.equal(first.library.status().lectures.length, 1);
+  assert.equal(first.account.rows.get(id(1)).title, 'Edited after the move');
+  assert.equal(first.account.rows.get(id(1)).class_id, cls(2).id);
+
+  const second = secondComputer(t, first);
+  await second.timers.flush();
+  assert.equal(second.library.status().lectures[0].classId, cls(2).id);
+  // Moved there without opening it (no body on that computer): only its class goes up.
+  assert.deepEqual(await second.library.move([id(1)], null), { ok: true, moved: [id(1)] });
+  await second.timers.flush();
+  assert.equal(first.account.rows.get(id(1)).class_id, null);
+  assert.equal(first.account.rows.get(id(1)).title, 'Edited after the move');
+});
+
+test('a move on a computer with an older card moves the newer lecture, without writing over it', async (t) => {
+  const first = setup(t);
+  first.library.start(USER);
+  first.library.addClass(cls(1));
+  await first.library.save({ meta: meta(1), data: body('first version') });
+  await first.timers.flush();
+  // The second computer lists it (no body) and opens nothing.
+  const second = secondComputer(t, first);
+  await second.timers.flush();
+  // The first edits it: newer title, preview, notes and body.
+  await first.library.save({ meta: meta(1, { title: 'Newer title', preview: 'Newer topics', noteCount: 9 }), data: body('second version') });
+  await first.timers.flush();
+  const newer = { ...first.account.rows.get(id(1)) };
+  // The second, still showing the older card, moves it.
+  await second.library.move([id(1)], cls(1).id);
+  await second.timers.flush();
+  const row = first.account.rows.get(id(1));
+  assert.equal(row.class_id, cls(1).id);
+  assert.equal(row.title, 'Newer title');
+  assert.equal(row.preview, 'Newer topics');
+  assert.equal(row.note_count, 9);
+  assert.equal(row.body, newer.body);
+  // Its next list brings the newer card, still in the class.
+  second.library.refresh();
+  await second.timers.flush();
+  assert.deepEqual(second.library.status().lectures.map((l) => [l.title, l.classId]), [['Newer title', cls(1).id]]);
+});
+
+test('a move on a computer that opened an older version moves the lecture, and makes no copy', async (t) => {
+  const first = setup(t);
+  first.library.start(USER);
+  first.library.addClass(cls(1));
+  await first.library.save({ meta: meta(1), data: body('first version') });
+  await first.timers.flush();
+  const second = secondComputer(t, first);
+  await second.timers.flush();
+  assert.equal((await second.library.open(id(1))).ok, true); // its body is on the second computer now
+  await first.library.save({ meta: meta(1, { title: 'Newer title' }), data: body('second version') });
+  await first.timers.flush();
+  await second.library.move([id(1)], cls(1).id);
+  await second.timers.flush();
+  assert.equal(first.account.rows.size, 1); // no "(this computer's copy)"
+  assert.equal(first.account.rows.get(id(1)).class_id, cls(1).id);
+  assert.equal(first.account.rows.get(id(1)).title, 'Newer title');
+  second.library.refresh();
+  await second.timers.flush();
+  assert.deepEqual(second.library.status().lectures.map((l) => [l.title, l.classId]), [['Newer title', cls(1).id]]);
+  assert.deepEqual((await second.library.open(id(1))).data, body('second version'));
+});
+
+test('a move not yet uploaded stays when the list brings a newer version', async (t) => {
+  const first = setup(t);
+  first.library.start(USER);
+  first.library.addClass(cls(1));
+  await first.library.save({ meta: meta(1), data: body() });
+  await first.timers.flush();
+  const second = secondComputer(t, first);
+  await second.timers.flush();
+  await first.library.rename(id(1), 'Renamed on the first');
+  await first.timers.flush();
+  first.account.offline = true;
+  await second.library.move([id(1)], cls(1).id);
+  await second.timers.flush(); // offline: the move waits
+  first.account.offline = false;
+  second.library.refresh();
+  await second.timers.flush();
+  assert.deepEqual(second.library.status().lectures.map((l) => [l.title, l.classId]), [['Renamed on the first', cls(1).id]]);
+  assert.equal(first.account.rows.get(id(1)).class_id, cls(1).id);
+});
+
+test('a lecture opened before its move uploads stays moved', async (t) => {
+  const first = setup(t);
+  first.library.start(USER);
+  first.library.addClass(cls(1));
+  await first.library.save({ meta: meta(1), data: body() });
+  await first.timers.flush();
+  const second = secondComputer(t, first);
+  await second.timers.flush();
+  first.account.offline = true;
+  await second.library.move([id(1)], cls(1).id);
+  await second.timers.flush(); // offline: the move waits
+  first.account.offline = false;
+  // Opened (downloaded) before the move went up.
+  assert.equal((await second.library.open(id(1))).meta.classId, cls(1).id);
+  second.library.refresh();
+  await second.timers.flush();
+  assert.equal(second.library.status().lectures[0].classId, cls(1).id);
+  assert.equal(first.account.rows.get(id(1)).class_id, cls(1).id);
+});
+
+test('a move on another computer keeps this computer’s copy of the lecture, and its edits make no copy', async (t) => {
+  const first = setup(t);
+  first.library.start(USER);
+  first.library.addClass(cls(1));
+  await first.library.save({ meta: meta(1), data: body('first version') });
+  await first.timers.flush();
+  const second = secondComputer(t, first);
+  await second.timers.flush();
+  assert.equal((await second.library.open(id(1))).ok, true);
+  const stamp = first.account.rows.get(id(1)).updated_at;
+  // Moved on the first computer: only its class changes, not its version.
+  await first.library.move([id(1)], cls(1).id);
+  await first.timers.flush();
+  assert.equal(first.account.rows.get(id(1)).updated_at, stamp);
+  // The second computer, editing it meanwhile, saves over it: no copy, and the class stays.
+  await second.library.save({ meta: meta(1, { title: 'Edited on the second' }), data: body('second version') });
+  second.library.refresh();
+  await second.timers.flush();
+  assert.equal(first.account.rows.size, 1);
+  const row = first.account.rows.get(id(1));
+  assert.equal(row.title, 'Edited on the second');
+  assert.equal(row.class_id, cls(1).id);
+  assert.deepEqual(second.library.status().lectures.map((l) => [l.title, l.classId, l.changedAt]), [['Edited on the second', cls(1).id, 0]]);
+  // Its body stayed on the second computer the whole time (it opens offline).
+  first.account.offline = true;
+  assert.deepEqual((await second.library.open(id(1))).data, body('second version'));
+});
+
+test('a move on another computer shows here at the next list, without the lecture counting as changed', async (t) => {
+  const first = setup(t);
+  first.library.start(USER);
+  first.library.addClass(cls(1));
+  await first.library.save({ meta: meta(1), data: body() });
+  await first.timers.flush();
+  const second = secondComputer(t, first);
+  await second.timers.flush();
+  await second.library.open(id(1));
+  await first.library.move([id(1)], cls(1).id);
+  await first.timers.flush();
+  second.library.refresh();
+  await second.timers.flush();
+  const [lecture] = second.library.status().lectures;
+  assert.equal(lecture.classId, cls(1).id);
+  assert.equal(lecture.changedAt, 0); // not "changed on another computer"
+  first.account.offline = true;
+  assert.equal((await second.library.open(id(1))).ok, true); // still on this computer
+});
+
+// Runs a computer's syncs until none is under way (the stand-in's delayed
+// answers use real time, so this waits on the state, not the clock).
+async function settled({ library, timers }) {
+  for (let i = 0; i < 400; i++) {
+    await timers.flush();
+    if (library.status().sync.state !== 'syncing') return;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  throw new Error('still syncing');
+}
+
+test('without classes on the account, lectures sync whichever answer comes first, and an open() alongside a list works', async (t) => {
+  const first = setup(t);
+  first.account.noClasses = true;
+  first.library.start(USER);
+  await first.library.save({ meta: meta(1), data: body('one') });
+  await settled(first);
+  // The classes table's error comes back before the lectures' missing-column error.
+  first.account.delays = { lectures: 15 };
+  await first.library.save({ meta: meta(2), data: body('two') });
+  first.library.refresh();
+  await settled(first);
+  assert.equal(first.library.status().sync.state, 'synced');
+  assert.equal(first.account.rows.size, 2);
+  // Another computer, restarted: an open() and its first list at once, in either order.
+  const second = secondComputer(t, first);
+  await settled(second);
+  second.library.stop();
+  second.library.start(USER);
+  const opening = second.library.open(id(1));
+  await second.timers.flush();
+  assert.deepEqual((await opening).data, body('one'));
+  await settled(second);
+  assert.equal(second.library.status().sync.state, 'synced');
+  assert.equal(second.library.status().classesSynced, false);
+});
+
+test('a first upload whose answer was lost, without classes on the account, still sends its class later', async (t) => {
+  const { account, timers, library } = setup(t);
+  account.noClasses = true;
+  library.start(USER);
+  await timers.flush();
+  library.addClass(cls(1));
+  account.loseNextReply = true;
+  await library.save({ meta: meta(1, { classId: cls(1).id }), data: body() });
+  await timers.flush(); // the row lands, its answer is lost, and it's tried again later
+  assert.equal(account.rows.size, 1);
+  library.refresh();
+  await timers.flush();
+  account.noClasses = false;
+  library.refresh();
+  await timers.flush();
+  assert.equal(account.rows.get(id(1)).class_id, cls(1).id);
+  assert.equal(library.status().lectures[0].classId, cls(1).id);
+});
+
+test('a first upload whose answer was lost just before the account got classes still sends its class', async (t) => {
+  const { account, timers, library } = setup(t);
+  account.noClasses = true;
+  library.start(USER);
+  await timers.flush();
+  library.addClass(cls(1));
+  account.loseNextReply = true;
+  // The row lands without class_id, its answer is lost, and setup.sql is run
+  // right then: the retry's list is the first to see the column.
+  account.afterLostReply = () => {
+    account.noClasses = false;
+  };
+  await library.save({ meta: meta(1, { classId: cls(1).id }), data: body() });
+  await timers.flush();
+  library.refresh();
+  await timers.flush();
+  library.refresh();
+  await timers.flush();
+  assert.equal(account.rows.get(id(1)).class_id, cls(1).id);
+  assert.equal(library.status().lectures[0].classId, cls(1).id);
+});
+
+test('a rename on a computer without the body sends only the name', async (t) => {
+  const first = setup(t);
+  first.library.start(USER);
+  await first.library.save({ meta: meta(1), data: body() });
+  await first.timers.flush();
+  const second = secondComputer(t, first);
+  await second.timers.flush();
+  await first.library.save({ meta: meta(1, { preview: 'Newer topics', noteCount: 7 }), data: body('newer') });
+  await first.timers.flush();
+  await second.library.rename(id(1), 'Named on the second');
+  await second.timers.flush();
+  const row = first.account.rows.get(id(1));
+  assert.equal(row.title, 'Named on the second');
+  assert.equal(row.preview, 'Newer topics');
+  assert.equal(row.note_count, 7);
+});
+
+test('an account whose database has no classes yet still syncs lectures; classes wait here until it does', async (t) => {
+  const { account, timers, library } = setup(t);
+  account.noClasses = true;
+  library.start(USER);
+  library.addClass(cls(1));
+  await library.save({ meta: meta(1, { classId: cls(1).id }), data: body() });
+  await library.save({ meta: meta(2), data: body() });
+  await timers.flush();
+  assert.equal(library.status().sync.state, 'synced');
+  assert.equal(account.rows.size, 2);
+  assert.equal('class_id' in account.rows.get(id(1)), false);
+  await library.move([id(2)], cls(1).id);
+  library.refresh();
+  await timers.flush();
+  assert.equal(library.status().sync.state, 'synced');
+  // Here, the class and both lectures in it are kept.
+  assert.deepEqual(library.status().classes.map((c) => [c.name, c.local]), [['Class 1', true]]);
+  assert.deepEqual(library.status().lectures.map((l) => l.classId), [cls(1).id, cls(1).id]);
+  // setup.sql is run: the class and both lectures' class go up.
+  account.noClasses = false;
+  library.refresh();
+  await timers.flush();
+  assert.equal(account.classes.get(cls(1).id).name, 'Class 1');
+  assert.equal(account.rows.get(id(1)).class_id, cls(1).id);
+  assert.equal(account.rows.get(id(2)).class_id, cls(1).id);
+  assert.equal(library.status().classes[0].local, false);
+  assert.equal(library.status().classesSynced, true);
+});
+
+test('without classes on the account, a lecture still downloads on another computer, and the window is told', async (t) => {
+  const first = setup(t);
+  first.account.noClasses = true;
+  first.library.start(USER);
+  await first.library.save({ meta: meta(1), data: body('on the first') });
+  await first.timers.flush();
+  assert.equal(first.library.status().classesSynced, false);
+  const second = secondComputer(t, first);
+  await second.timers.flush();
+  // Restarted, and opened before its first list: open() finds out for itself.
+  second.library.stop();
+  second.library.start(USER);
+  assert.equal(second.library.status().classesSynced, true);
+  assert.deepEqual((await second.library.open(id(1))).data, body('on the first'));
+});
+
+test('a move waits for a save of the lecture under way, so its first save moves too', async (t) => {
+  const { library } = setup(t);
+  library.start(USER);
+  library.addClass(cls(1));
+  const saving = library.save({ meta: meta(1), data: body() });
+  const moving = library.move([id(1), id(9)], cls(1).id);
+  await saving;
+  // id(9) isn't a lecture: it's left out.
+  assert.deepEqual(await moving, { ok: true, moved: [id(1)] });
+  assert.equal(library.status().lectures[0].classId, cls(1).id);
+  assert.deepEqual(await library.move([id(1)], 'not an id'), { ok: false });
+});
+
+test('deleting a class keeps its lectures, which name a class that is gone', async (t) => {
+  const { account, timers, library } = setup(t);
+  library.start(USER);
+  library.addClass(cls(1));
+  await library.save({ meta: meta(1, { classId: cls(1).id }), data: body() });
+  await timers.flush();
+  account.requests.length = 0;
+  library.removeClass(cls(1).id);
+  await timers.flush();
+  assert.deepEqual(library.status().classes, []);
+  assert.equal(library.status().lectures.length, 1);
+  assert.equal(account.rows.size, 1);
+  assert.equal(account.classes.size, 0);
+  // Nothing about the lecture itself was sent: it isn't changed.
+  assert.deepEqual(account.requests, ['delete classes']);
+  // The window shows it in no class; moving it puts it in one again.
+  assert.equal(library.status().lectures[0].classId, cls(1).id);
+});
+
+test('a class changed here and not yet uploaded keeps its name; one deleted elsewhere goes unless changed here', async (t) => {
+  const first = setup(t);
+  first.library.start(USER);
+  first.library.addClass(cls(1));
+  first.library.addClass(cls(2));
+  await first.timers.flush();
+  // Renamed elsewhere, and here while offline.
+  first.account.classes.set(cls(1).id, { ...first.account.classes.get(cls(1).id), name: 'From elsewhere', updated_at: '2026-12-09T00:00:00Z' });
+  first.account.offline = true;
+  first.library.changeClass(cls(1).id, { name: 'From here' });
+  await first.timers.flush();
+  first.account.offline = false;
+  first.library.refresh();
+  await first.timers.flush();
+  assert.equal(first.account.classes.get(cls(1).id).name, 'From here');
+  assert.equal(first.library.status().classes.find((c) => c.id === cls(1).id).name, 'From here');
+
+  // Deleted elsewhere: class 2 (unchanged here) goes; class 1, changed here while offline, goes back up.
+  first.account.classes.clear();
+  first.account.offline = true;
+  first.library.changeClass(cls(1).id, { color: 'clay' });
+  await first.timers.flush();
+  first.account.offline = false;
+  first.library.refresh();
+  await first.timers.flush();
+  assert.deepEqual(first.library.status().classes.map((c) => [c.id, c.color]), [[cls(1).id, 'clay']]);
+  assert.deepEqual([...first.account.classes.keys()], [cls(1).id]);
+});
+
+test('an account has at most so many classes', async (t) => {
+  const { library } = setup(t);
+  library.start(USER);
+  for (let n = 0; n < MAX_CLASSES; n++) assert.equal(library.addClass(cls(n)).ok, true);
+  const refused = library.addClass(cls(MAX_CLASSES));
+  assert.equal(refused.ok, false);
+  assert.match(refused.message, /up to 100 classes/);
+  // Adding one that's already there is fine.
+  assert.equal(library.addClass(cls(0)).ok, true);
+});
+
+test('classes and lecture classes survive a restart, and each account has its own', async (t) => {
+  const first = setup(t);
+  first.library.start(USER);
+  first.library.addClass(cls(1));
+  await first.library.save({ meta: meta(1, { classId: cls(1).id }), data: body() });
+  first.account.offline = true;
+  await first.timers.flush();
+  first.library.stop();
+  first.library.start(OTHER);
+  assert.deepEqual(first.library.status().classes, []);
+  first.library.stop();
+  const again = createLibrary({ dataDir: first.dir, getClient: () => first.account.client, timers: first.timers });
+  again.start(USER);
+  assert.deepEqual(again.status().classes.map((c) => [c.name, c.local]), [['Class 1', true]]);
+  assert.equal(again.status().lectures[0].classId, cls(1).id);
+  first.account.offline = false;
+  again.refresh();
+  await first.timers.flush();
+  assert.equal(first.account.classes.get(cls(1).id).name, 'Class 1');
+  assert.equal(first.account.rows.get(id(1)).class_id, cls(1).id);
+});
+
+test('a table or column that setup.sql makes but the account lacks reads as not set up', () => {
+  assert.equal(classify({ code: '42703', message: 'column lectures.class_id does not exist' }), 'unavailable');
+  assert.equal(classify({ code: 'PGRST204', message: "Could not find the 'class_id' column of 'lectures' in the schema cache" }), 'unavailable');
+  assert.equal(classify({ code: 'PGRST205', message: "Could not find the table 'public.classes' in the schema cache" }), 'unavailable');
 });
 
 // Last, so it sees every query the tests above made.

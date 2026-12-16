@@ -1,8 +1,8 @@
 'use strict';
 
 // The lecture list on the home screen, without the DOM: how much storage is
-// left, how lectures are grouped by date, and the words on each card. app.js
-// draws it; src/library.js keeps the lectures themselves.
+// left, how lectures are grouped by date, the words on each card, and the
+// classes' tiles. app.js draws it; src/library.js keeps the lectures themselves.
 //
 // No DOM here, so it also runs under Node for the tests in test/.
 
@@ -13,7 +13,7 @@
   const WARN_AT = 0.8; // the bar turns amber...
   const FULL_AT = 0.95; // ...and red
 
-  const plural = (n, word) => `${n.toLocaleString('en-US')} ${word}${n === 1 ? '' : 's'}`;
+  const plural = (n, word) => `${n.toLocaleString('en-US')} ${word}${n === 1 ? '' : /(s|sh|ch|x)$/.test(word) ? 'es' : 's'}`;
 
   // 0 KB, 850 KB, 14.2 MB, 50 MB.
   function formatBytes(bytes) {
@@ -91,28 +91,118 @@
     return Number.isFinite(t) ? t : 0;
   }
 
+  // "Tue, Dec 2"
+  const shortDate = (time) => new Date(time).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+
   // "Tue, Dec 2 · 10:14 AM · 52 min · 18 notes"
   function cardMeta(lecture) {
     const when = new Date(timeOf(lecture));
-    const parts = [
-      when.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' }),
-      when.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }),
-    ];
+    const parts = [shortDate(when), when.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })];
     const length = formatDuration(lecture.duration);
     if (length) parts.push(length);
     if (lecture.noteCount > 0) parts.push(plural(lecture.noteCount, 'note'));
     return parts.join(' · ');
   }
 
-  // Whether a lecture matches what's typed in the search box.
-  function matches(lecture, query) {
+  // Whether a lecture matches what's typed in the search box. `className`: the
+  // class it's in, so typing a class's name finds its lectures.
+  function matches(lecture, query, className = '') {
     const words = String(query || '').toLowerCase().split(/\s+/).filter(Boolean);
     if (!words.length) return true;
-    const text = `${lecture.title || ''} ${lecture.preview || ''} ${cardMeta(lecture)}`.toLowerCase();
+    const text = `${lecture.title || ''} ${lecture.preview || ''} ${cardMeta(lecture)} ${className || ''}`.toLowerCase();
     return words.every((word) => text.includes(word));
   }
 
-  const api = { formatBytes, formatDuration, bytesPerHour, storage, groupLectures, cardMeta, matches, DEFAULT_BYTES_PER_HOUR };
+  // --- Classes ---------------------------------------------------------------
+
+  // The swatches a class can have, in the order the New class dialog shows
+  // them. styles in home.css; src/library.js keeps any short word, so a color
+  // added here later survives an older version.
+  const CLASS_COLORS = [
+    { id: 'clay', name: 'Clay' },
+    { id: 'ochre', name: 'Ochre' },
+    { id: 'moss', name: 'Moss' },
+    { id: 'teal', name: 'Teal' },
+    { id: 'indigo', name: 'Indigo' },
+    { id: 'plum', name: 'Plum' },
+  ];
+  const MAX_CLASS_NAME = 60;
+
+  // The color a new class starts with: the first one no class has, or else
+  // the one the fewest have.
+  function nextColor(classes) {
+    const used = new Map(CLASS_COLORS.map((c) => [c.id, 0]));
+    for (const c of classes) if (used.has(c.color)) used.set(c.color, used.get(c.color) + 1);
+    let best = CLASS_COLORS[0].id;
+    for (const [id, count] of used) if (count < used.get(best)) best = id;
+    return best;
+  }
+
+  // How many lectures each class has, how long they run, and when the newest
+  // was. `classOf(lecture)` says which class a lecture is in (an id, or null).
+  function classStats(classes, lectures, classOf) {
+    const stats = new Map(classes.map((c) => [c.id, { count: 0, duration: 0, last: 0 }]));
+    const none = { count: 0, duration: 0, last: 0 };
+    for (const lecture of lectures) {
+      const entry = stats.get(classOf(lecture)) || none;
+      entry.count++;
+      entry.duration += Math.max(0, Number(lecture.duration) || 0);
+      entry.last = Math.max(entry.last, timeOf(lecture));
+    }
+    return { stats, none };
+  }
+
+  // The order of the class tiles: the class with the newest lecture first, so
+  // this term's classes lead and old ones sink. A class made after its newest
+  // lecture (or with none yet) counts from when it was made.
+  function sortClasses(classes, stats) {
+    const made = (c) => {
+      const t = Date.parse(c.createdAt || '');
+      return Number.isFinite(t) ? t : 0;
+    };
+    const key = (c) => Math.max(stats.get(c.id)?.last || 0, made(c));
+    return [...classes].sort((a, b) => key(b) - key(a) || a.name.localeCompare(b.name));
+  }
+
+  // Under a class tile's name: "3 lectures · last one Mon, Dec 7".
+  function tileMeta({ count, last }) {
+    if (!count) return 'No lectures yet';
+    return `${plural(count, 'lecture')} · last one ${shortDate(last)}`;
+  }
+
+  // Under a class screen's name: "3 lectures · 1 h 16 min".
+  function classMeta({ count, duration }) {
+    if (!count) return 'No lectures yet';
+    const length = formatDuration(duration);
+    return length ? `${plural(count, 'lecture')} · ${length}` : plural(count, 'lecture');
+  }
+
+  // A class with this name, whatever its case and spacing, or null.
+  function sameName(classes, name) {
+    const key = String(name || '').replace(/\s+/g, ' ').trim().toLowerCase();
+    return (key && classes.find((c) => c.name.toLowerCase() === key)) || null;
+  }
+
+  const api = {
+    formatBytes,
+    formatDuration,
+    bytesPerHour,
+    storage,
+    groupLectures,
+    shortDate,
+    cardMeta,
+    matches,
+    CLASS_COLORS,
+    MAX_CLASS_NAME,
+    nextColor,
+    classStats,
+    sortClasses,
+    tileMeta,
+    classMeta,
+    sameName,
+    plural,
+    DEFAULT_BYTES_PER_HOUR,
+  };
   if (typeof module === 'object' && module.exports) module.exports = api;
   else root.LibraryCore = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

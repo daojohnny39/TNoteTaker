@@ -38,6 +38,8 @@
   // lay them out: sizes as in notes.css.
   const LABEL_SIZE = 16;
   const EDGE_SIZE = 13.5;
+  const EDGE_LINE = 18;
+  const EDGE_WRAP = 150; // an arrow label longer than this goes on two lines
   const CHART_LABEL_SIZE = 13;
   const LABEL_LINE = 22;
   const LABEL_MAX = 160;
@@ -57,6 +59,7 @@
     example: 'Example',
     tip: 'Tip',
     question: 'Question',
+    announcement: 'Announcement', // with its kind and day: announcementLabel()
   };
 
   // How fast the pen writes, and how long one note may take at most.
@@ -118,10 +121,13 @@
   const BLOCKISH = new Set(['DIV', 'SECTION', 'ARTICLE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'BLOCKQUOTE', 'HEADER', 'FOOTER', 'DL', 'DT', 'DD']);
   const DROP = new Set([
     'SCRIPT', 'STYLE', 'IFRAME', 'OBJECT', 'EMBED', 'SVG', 'MATH', 'TEMPLATE', 'NOSCRIPT', 'TEXTAREA', 'SELECT',
-    'BUTTON', 'INPUT', 'IMG', 'VIDEO', 'AUDIO', 'CANVAS', 'LINK', 'META', 'NODE', 'EDGE', 'POINT', 'TITLE', 'HEAD',
+    'BUTTON', 'INPUT', 'IMG', 'VIDEO', 'AUDIO', 'CANVAS', 'LINK', 'META', 'NODE', 'EDGE', 'POINT', 'TITLE', 'HEAD', 'SAID',
   ]);
   const SHAPES = ['box', 'round', 'diamond', 'circle'];
   const CHART_KINDS = ['bar', 'line', 'pie'];
+  // A drawing (DRAWING_TYPES) can take the place of one of these (redrawNote).
+  const DRAWING_TYPES = ['diagram', 'table', 'chart'];
+  const REDRAWABLE = ['summary', 'definition', 'example'];
 
   // Copies `from`'s children into `to`, keeping only what notes may contain.
   // Rendered formulas (data-tex) go back to their LaTeX.
@@ -169,9 +175,17 @@
     return to;
   }
 
-  // A note's data: { type, title, html, diagram, chart, code }. `html` is the
-  // cleaned body (text, lists, formulas, tables, a caption).
-  function parseNote(markup) {
+  // A note's data: { type, title, html, diagram, chart, code, announce }. `html`
+  // is the cleaned body (text, lists, formulas, tables, a caption). An
+  // announcement's `announce` is { kind, date, was, said, at }: exam, quiz or
+  // project; its day and the day it was before it moved ("YYYY-MM-DD" or '');
+  // what the instructor said, [{ at: seconds, text }] (the app quotes the
+  // transcript; see Board.quoteOf); and `at`, the model's pointer to where it
+  // was said ("31:05"), used once when the note comes in. An arrow to a box
+  // the diagram doesn't name gets a box of that name, and arrow labels are cut
+  // to fit, unless it's an `addition` to a diagram: that may name boxes already
+  // there, and mergeDiagram decides what fits on an arrow.
+  function parseNote(markup, { addition = false } = {}) {
     const doc = new DOMParser().parseFromString(`<body>${Core.prepareMarkup(markup)}</body>`, 'text/html');
     const noteEl = doc.querySelector('note') || doc.body;
     const type = Core.NOTE_TYPES.includes(noteEl.getAttribute?.('type')) ? noteEl.getAttribute('type') : 'summary';
@@ -184,14 +198,14 @@
         while (seen.has(id)) id += "'";
         seen.add(id);
         const shape = SHAPES.includes(n.getAttribute('shape')) ? n.getAttribute('shape') : 'box';
-        nodes.push({ id, label: clip(oneLine(n.textContent) || oneLine(n.getAttribute('label')) || id, 80), shape });
+        nodes.push({ id, label: clip(plainLabel(n) || oneLine(n.getAttribute('label')) || id, 80), shape });
       });
       const edges = [...noteEl.querySelectorAll('edge')].map((e) => ({
         from: oneLine(e.getAttribute('from')),
         to: oneLine(e.getAttribute('to')),
-        label: clip(oneLine(e.getAttribute('label') || e.textContent), 40),
+        label: addition ? oneLine(e.getAttribute('label') || e.textContent) : clip(oneLine(e.getAttribute('label') || e.textContent), Core.MAX_EDGE_LABEL),
       }));
-      for (const edge of edges) {
+      for (const edge of addition ? [] : edges) {
         for (const id of [edge.from, edge.to]) {
           if (id && !seen.has(id)) {
             seen.add(id);
@@ -201,8 +215,8 @@
       }
       data.diagram = {
         direction: noteEl.getAttribute('direction') === 'right' ? 'right' : 'down',
-        nodes: nodes.slice(0, 24),
-        edges: edges.filter((e) => e.from && e.to).slice(0, 48),
+        nodes: nodes.slice(0, Core.MAX_NODES),
+        edges: edges.filter((e) => e.from && e.to).slice(0, Core.MAX_EDGES),
       };
     }
     if (type === 'chart') {
@@ -224,12 +238,48 @@
         text: (pre ? pre.textContent : noteEl.textContent).replace(/^\n+/, '').replace(/\s+$/, '').replace(/\t/g, '    ').slice(0, 4000),
       };
     }
-    for (const el of noteEl.querySelectorAll('node, edge, point, pre')) el.remove();
+    if (type === 'announcement') {
+      const kind = oneLine(noteEl.getAttribute('kind')).toLowerCase();
+      const date = Core.parseDay(noteEl.getAttribute('date'));
+      const was = Core.parseDay(noteEl.getAttribute('was'));
+      data.announce = {
+        kind: Core.ANNOUNCEMENT_KINDS.includes(kind) ? kind : guessKind(`${kind} ${data.title}`),
+        date,
+        was: date && was !== date ? was : '',
+        said: [...noteEl.querySelectorAll('said')]
+          .map((q) => ({ at: Number(q.getAttribute('at')), text: clip(oneLine(q.textContent), 400) }))
+          .filter((q) => Number.isFinite(q.at) && q.at >= 0 && q.text)
+          .slice(-MAX_SAID),
+      };
+      const at = oneLine(noteEl.getAttribute('at'));
+      if (at) data.announce.at = at;
+    }
+    for (const el of noteEl.querySelectorAll('node, edge, point, pre, said')) el.remove();
     const body = cleanInto(noteEl, document.createElement('div'));
     // Loose text at the top level becomes a paragraph.
     tidyBlocks(body);
     data.html = body.innerHTML;
     return data;
+  }
+
+  // An announcement whose kind the model didn't give (or gave as "homework").
+  const guessKind = (text) => (/\bquiz/i.test(text) ? 'quiz' : /\b(exam|midterm|final|test)/i.test(text) ? 'exam' : 'project');
+  const MAX_SAID = 4; // quotes kept on an announcement, the newest
+
+  // The small label above an announcement's title: "Quiz", "Project · due",
+  // "Quiz · moved", "Exam · no date yet".
+  function announcementLabel(a) {
+    const base = { exam: 'Exam', quiz: 'Quiz', project: 'Project' }[a.kind] || 'Announcement';
+    if (a.was) return `${base} · moved`;
+    if (!a.date) return `${base} · no date yet`;
+    return a.kind === 'project' ? `${base} · due` : base;
+  }
+
+  // A box's label as plain text, with a formula in it written out (p ≤ α, not p \le \alpha).
+  function plainLabel(el) {
+    const copy = el.cloneNode(true);
+    for (const m of copy.querySelectorAll('m, eq')) m.replaceWith(Core.texToText(Core.parseTex(m.textContent)));
+    return oneLine(copy.textContent);
   }
 
   const INLINE = new Set(['B', 'I', 'U', 'MARK', 'CODE', 'M', 'BR', 'SUB', 'SUP']);
@@ -261,10 +311,18 @@
 
   const escapeAttr = (text) => String(text).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
 
-  // Back to the model's markup, for prompts (asking for changes, and the outline).
-  function toMarkup(data) {
+  // Back to the model's markup, for saving and for prompts (asking for changes).
+  // An announcement's quotes are the app's, so a prompt leaves them out (`said`).
+  function toMarkup(data, { said = true } = {}) {
     const attrs = [`type="${data.type}"`, `title="${escapeAttr(data.title)}"`];
     let inner = '';
+    if (data.announce) {
+      const a = data.announce;
+      attrs.push(`kind="${a.kind}"`);
+      if (a.date) attrs.push(`date="${a.date}"`);
+      if (a.was) attrs.push(`was="${a.was}"`);
+      if (said) inner += a.said.map((q) => `<said at="${q.at}">${Core.escapeText(q.text)}</said>`).join('');
+    }
     if (data.diagram) {
       attrs.push(`direction="${data.diagram.direction}"`);
       inner += data.diagram.nodes.map((n) => `<node id="${escapeAttr(n.id)}" shape="${n.shape}">${Core.escapeText(n.label)}</node>`).join('');
@@ -284,26 +342,67 @@
     return `<note ${attrs.join(' ')}>${inner}</note>`;
   }
 
-  // What a note says, in one line, for the outline the model gets.
+  // What a note says, in one line, for the outline the model gets. A diagram's
+  // boxes come with their ids and a table's rows with their columns, so the
+  // model can add to them.
   function gist(data) {
     const parts = [];
-    if (data.diagram) parts.push(data.diagram.edges.length ? data.diagram.edges.map((e) => `${labelOf(data, e.from)} → ${labelOf(data, e.to)}`).join('; ') : data.diagram.nodes.map((n) => n.label).join(', '));
+    if (data.announce) parts.push(`${data.announce.kind}, ${data.announce.date || 'no date'}:`);
+    if (data.diagram) parts.push(Core.describeDiagram(data.diagram));
     if (data.chart) parts.push(data.chart.points.map((p) => `${p.label} ${p.value}`).join(', '));
     if (data.code) parts.push(data.code.text.split('\n').slice(0, 3).join(' / '));
     const t = document.createElement('template');
     t.innerHTML = data.html;
-    for (const li of t.content.querySelectorAll('li')) li.prepend('• ');
+    for (const li of t.content.querySelectorAll('li')) {
+      li.prepend('• ');
+      li.append(' ');
+    }
     for (const m of t.content.querySelectorAll('m, eq')) m.textContent = ` ${m.textContent} `;
+    for (const tr of t.content.querySelectorAll('tr')) tr.replaceWith(` ${[...tr.children].map((cell) => oneLine(cell.textContent)).join(' | ')} / `);
+    for (const p of t.content.querySelectorAll('p')) p.append(' ');
     parts.push(t.content.textContent);
     return oneLine(parts.join(' '));
   }
   const labelOf = (data, id) => data.diagram.nodes.find((n) => n.id === id)?.label || id;
 
+  // A note's line in "Notes so far" when it's shown whole (describeOutline).
+  const outlineLine = (note) => {
+    const said = gist(note.data);
+    return `  [${note.id}] ${note.data.type} "${oneLine(note.data.title)}"${said ? `: ${said}` : ''}`;
+  };
+
+  // Two titles about the same thing: they share a word other than a common one.
+  // Words are the same when equal, or when one is the other plus up to 3 letters
+  // ("test", "tests", "testing"; not "collection" and "collecting"); a short
+  // word such as GC or TDD counts when it's equal. Common words, and words any
+  // drawing's title may have ("types", "stages", "comparison"), don't count.
+  const COMMON_WORDS = [
+    'a', 'an', 'the', 'of', 'in', 'on', 'to', 'for', 'by', 'and', 'or', 'vs', 'v', 'is', 'it', 'as', 'at', 'be', 'its', 'how', 'why', 'what', 'when',
+    'with', 'from', 'that', 'this', 'does', 'into', 'their', 'about', 'after', 'before', 'over', 'under', 'versus', 'using', 'more', 'some',
+    'type', 'kind', 'stage', 'step', 'part', 'process', 'comparison', 'compared', 'overview', 'example', 'way', 'main', 'key', 'basic',
+  ];
+  const sameWord = (a, b) => {
+    const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+    return short === long || (short.length >= 3 && long.startsWith(short) && long.length - short.length <= 3);
+  };
+  const titleWords = (title) =>
+    (oneLine(title).toLowerCase().match(/[\p{L}\p{N}]+/gu) || []).filter((w) => !COMMON_WORDS.some((c) => w === c || w === `${c}s` || w === `${c}es`));
+  function sameTopic(a, b) {
+    const words = titleWords(a);
+    return titleWords(b).some((w) => words.some((x) => sameWord(w, x)));
+  }
+
   // A note as plain text, for copying: one line per bullet, formulas written
   // out, tables as rows.
   function plainText(data) {
     const lines = [];
-    if (data.title) lines.push(data.type === 'tip' ? `! ${data.title}` : data.type === 'example' ? `Example: ${data.title}` : data.title);
+    if (data.announce) {
+      // "! Quiz: garbage collection (Quiz, Mon, Dec 14, was Fri, Dec 11)"
+      const a = data.announce;
+      const kind = { exam: 'Exam', quiz: 'Quiz', project: 'Project' }[a.kind];
+      const when = a.date ? `${a.kind === 'project' ? 'due ' : ''}${Core.formatDay(a.date)}${a.was ? `, was ${Core.formatDay(a.was)}` : ''}` : 'no date yet';
+      lines.push(`! ${data.title || kind} (${kind}, ${when})`);
+    } else if (data.title) lines.push(data.type === 'tip' ? `! ${data.title}` : data.type === 'example' ? `Example: ${data.title}` : data.title);
     if (data.diagram) {
       for (const e of data.diagram.edges) lines.push(`${labelOf(data, e.from)} → ${labelOf(data, e.to)}${e.label ? ` (${e.label})` : ''}`);
       if (!data.diagram.edges.length) lines.push(data.diagram.nodes.map((n) => n.label).join(', '));
@@ -342,6 +441,7 @@
       }
     };
     walk(t.content, 0);
+    for (const q of data.announce?.said || []) lines.push(`${Core.formatTime(q.at)} “${q.text}”`);
     return lines.join('\n');
   }
 
@@ -486,15 +586,17 @@
   }
 
   // A table, with its grid drawn by hand once the cells are laid out.
+  const MAX_ROWS = 20;
+  const MAX_CELLS = 8; // in a row
   function drawTable(table, d) {
     const wrap = h('div', 'hand-table');
     const out = h('table');
     wrap.append(out);
-    const rows = [...table.querySelectorAll('tr')].slice(0, 20);
+    const rows = [...table.querySelectorAll('tr')].slice(0, MAX_ROWS);
     const gridAt = d.ops.length; // the grid is drawn before the cells are written
     for (const tr of rows) {
       const row = h('tr');
-      for (const cell of [...tr.children].slice(0, 8)) {
+      for (const cell of [...tr.children].slice(0, MAX_CELLS)) {
         if (cell.tagName !== 'TD' && cell.tagName !== 'TH') continue;
         const c = h(cell.tagName.toLowerCase());
         for (const a of ['colspan', 'rowspan']) if (cell.getAttribute(a)) c.setAttribute(a, cell.getAttribute(a));
@@ -727,23 +829,59 @@
       return { ...n, lines, w, h: hh };
     });
     // Arrow labels need room between the rows (or columns) they sit between.
-    const labelW = Math.max(0, ...edges.map((e) => (e.label ? measureText(e.label, EDGE_SIZE) : 0)));
-    const lay = (dir) => Core.layoutGraph({ nodes: sized, edges, direction: dir, layerGap: dir === 'right' ? Math.max(46, labelW + 26) : labelW ? 54 : 46 });
-    // Too wide for the page: the other way round, if that fits better.
-    let layout = lay(direction);
+    // (The layout keeps the first of two arrows between the same boxes.)
+    const edgeLabels = new Map();
+    for (const e of edges) {
+      const key = `${e.from}\u0000${e.to}`;
+      if (!edgeLabels.has(key)) edgeLabels.set(key, e.label ? edgeLabel(e.label) : null);
+    }
+    const labelOf = (e) => edgeLabels.get(`${e.from}\u0000${e.to}`);
+    const labels = [...edgeLabels.values()].filter(Boolean);
+    const labelW = Math.max(0, ...labels.map((l) => l.w));
+    const labelH = Math.max(0, ...labels.map((l) => l.h));
+    const lay = (dir, more = 0) =>
+      Core.layoutGraph({
+        nodes: sized,
+        edges,
+        direction: dir,
+        layerGap: (dir === 'right' ? Math.max(46, labelW + 18) : labelW ? Math.max(54, labelH + 30) : 46) + more * (dir === 'right' ? 30 : 40),
+        nodeGap: 30 + more * 16,
+      });
+    // Too wide for the page: the other way round, if that fits better. One a
+    // little wider than maxWidth (drawNote shrinks it a few percent) keeps the
+    // direction the model asked for.
+    const PAD = 14;
+    const maxWidth = WIDE_W - NOTE_PAD * 2 - PAD * 2;
+    const fit = (l) => Math.min(1, maxWidth / Math.max(1, l.width)) * (l.height > 900 ? 900 / l.height : 1);
+    let dir = direction;
+    let layout = lay(dir);
     if (layout.width > WIDE_W - 30) {
       const other = lay(direction === 'right' ? 'down' : 'right');
-      const fit = (l) => Math.min(1, (WIDE_W - 30) / Math.max(1, l.width)) * (l.height > 900 ? 900 / l.height : 1);
-      if (fit(other) > fit(layout)) layout = other;
+      if (fit(other) > fit(layout)) {
+        layout = other;
+        dir = direction === 'right' ? 'down' : 'right';
+      }
     }
-    const PAD = 14;
-    const labelRoom = edges.some((e) => e.label) ? 16 : 0;
-    const width = Math.ceil(layout.width + PAD * 2 + labelRoom);
-    const height = Math.ceil(layout.height + PAD * 2);
-    const s = svg('svg', { class: 'ink-svg', width, height, viewBox: `${-PAD} ${-PAD} ${width} ${height}`, 'aria-hidden': 'true' });
+    // Labels with nowhere clear to go: spread the boxes out, as long as the
+    // drawing still fits as well as it did and doesn't grow much more than
+    // the labels it makes room for (at most twice as big for each).
+    if (labels.length) {
+      const area = (l) => Math.max(1, l.width) * Math.max(1, l.height);
+      const first = layout;
+      const before = Core.crowdedLabels(layout, labelOf, maxWidth);
+      let crowded = before;
+      for (let more = 1; more <= 2 && crowded; more++) {
+        const roomier = lay(dir, more);
+        if (fit(roomier) < fit(layout)) break;
+        const now = Core.crowdedLabels(roomier, labelOf, maxWidth);
+        if (now < crowded && area(roomier) <= area(first) * 2 ** (before - now)) {
+          layout = roomier;
+          crowded = now;
+        }
+      }
+    }
+    const s = svg('svg', { class: 'ink-svg', 'aria-hidden': 'true' });
     s.dataset.deco = '';
-    box.style.width = `${width}px`;
-    box.style.height = `${height}px`;
     box.append(s);
 
     // Draw in reading order: from the first node down its arrows; each arrow
@@ -764,27 +902,35 @@
     }
     const drawnEdges = new Set();
     const r = d.rand;
+    // Placed once every stroke is known: where they go depends on all of them.
+    const arrows = [];
+    const boxLabels = [];
 
     const drawEdge = (edge) => {
-      const g = svg('g', { class: 'edge' });
+      // data-edge and data-node tell which arrow or box a stroke belongs to.
+      const index = edges.findIndex((x) => x.from === edge.from && x.to === edge.to);
+      const g = svg('g', { class: 'edge', 'data-edge': index });
       const pts = edge.points;
-      const path = svg('path', { d: Core.roughConnector(r, pts, { curved: edge.back || edge.self }) });
+      const line = Core.roughConnector(r, pts, { curved: edge.back || edge.self });
+      const path = svg('path', { d: line });
       const tipFrom = pts.at(-2);
       const tip = pts.at(-1);
-      const head = svg('path', { d: Core.arrowHead(r, tipFrom, tip) });
+      const tipLines = Core.arrowHead(r, tipFrom, tip);
+      const head = svg('path', { d: tipLines });
       g.append(path, head);
       s.append(g);
       d.ops.push({ kind: 'stroke', el: path }, { kind: 'stroke', el: head, fast: true });
+      let label = null;
       if (edge.label) {
-        const at = Core.pointAlong(pts, edge.back ? 0.5 : 0.42);
-        const label = h('div', 'diagram-edge-label');
-        label.dataset.edge = String(edges.findIndex((x) => x.from === edge.from && x.to === edge.to));
-        const horizontal = Math.abs(Math.cos(at.angle)) > 0.7;
-        label.style.left = `${at.x + PAD + (horizontal ? 0 : 6)}px`;
-        label.style.top = `${at.y + PAD - (horizontal ? 18 : 10)}px`;
-        d.words(label, edge.label);
+        label = h('div', 'diagram-edge-label');
+        label.dataset.edge = String(index);
+        labelOf(edge).lines.forEach((line, i) => {
+          if (i) label.append(' ', document.createElement('br'));
+          d.words(label, line);
+        });
         box.append(label);
       }
+      arrows.push({ edge, label, stroke: [...Core.pathPoints(line), ...Core.pathPoints(tipLines)] });
     };
 
     for (const id of order) {
@@ -800,13 +946,11 @@
       if (n.shape === 'diamond') outline = Core.roughDiamond(r, b.x, b.y, b.w, b.h);
       else if (n.shape === 'circle' || n.shape === 'round') outline = Core.roughEllipse(r, b.x + b.w / 2, b.y + b.h / 2, b.w / 2, b.h / 2);
       else outline = Core.roughRect(r, b.x, b.y, b.w, b.h, 6);
-      const shape = svg('path', { d: outline, class: 'node' });
+      const shape = svg('path', { d: outline, class: 'node', 'data-node': n.id });
       s.append(shape);
       d.ops.push({ kind: 'stroke', el: shape });
       const label = h('div', `diagram-label shape-${n.shape}`);
       label.dataset.node = n.id;
-      label.style.left = `${b.x + PAD}px`;
-      label.style.top = `${b.y + PAD}px`;
       label.style.width = `${b.w}px`;
       label.style.height = `${b.h}px`;
       const inner = h('span');
@@ -816,9 +960,65 @@
       });
       label.append(inner);
       box.append(label);
+      boxLabels.push({ el: label, b });
     }
     for (const edge of layout.edges) if (!drawnEdges.has(edge)) drawEdge(edge);
+
+    // Each arrow label beside its arrow, clear of the lines, boxes and other
+    // labels; the drawing grows to fit one that sits outside it.
+    const labeled = arrows.filter((a) => a.label);
+    const spots = Core.placeEdgeLabels({
+      labels: labeled.map((a) => ({ points: a.edge.points, outward: Boolean(a.edge.back || a.edge.self), ...labelOf(a.edge) })),
+      strokes: labeled.map((a) => a.stroke),
+      others: arrows.filter((a) => !a.label).map((a) => a.stroke),
+      boxes: [...layout.nodes.values()],
+      width: layout.width,
+      height: layout.height,
+      maxWidth,
+    });
+    const minX = Math.min(0, ...spots.map((p) => p.x));
+    const minY = Math.min(0, ...spots.map((p) => p.y));
+    const maxX = Math.max(layout.width, ...spots.map((p) => p.x + p.w));
+    const maxY = Math.max(layout.height, ...spots.map((p) => p.y + p.h));
+    const width = Math.ceil(maxX - minX + PAD * 2);
+    const height = Math.ceil(maxY - minY + PAD * 2);
+    const left = PAD - minX;
+    const top = PAD - minY;
+    s.setAttribute('width', width);
+    s.setAttribute('height', height);
+    s.setAttribute('viewBox', `${-left} ${-top} ${width} ${height}`);
+    box.style.width = `${width}px`;
+    box.style.height = `${height}px`;
+    for (const { el, b } of boxLabels) {
+      el.style.left = `${b.x + left}px`;
+      el.style.top = `${b.y + top}px`;
+    }
+    labeled.forEach((a, i) => {
+      const spot = spots[i];
+      a.label.style.left = `${spot.x + left}px`;
+      // The lines sit in the middle of the room the words were given.
+      a.label.style.top = `${spot.y + top + (spot.h - labelOf(a.edge).lines.length * EDGE_LINE) / 2}px`;
+    });
     return { el: box, width, height };
+  }
+
+  // An arrow label's lines (a long one on two, or three around a very long
+  // word, so it fits beside an arrow) and
+  // the room it takes: its words, its padding (.diagram-edge-label in
+  // notes.css), and the full height of the font's letters.
+  function edgeLabel(text) {
+    const measure = (t) => measureText(t, EDGE_SIZE);
+    const whole = measure(text);
+    let lines = [oneLine(text)];
+    // Two lines about as long as each other; a long word may make them uneven.
+    for (let max = whole / 2 + 12; whole > EDGE_WRAP && max < whole; max += 12) {
+      lines = Core.wrapText(text, max, measure);
+      if (lines.length <= 2) break;
+    }
+    const m = measurer.measureText(text);
+    const tall = Math.max(EDGE_LINE, Math.ceil((m.fontBoundingBoxAscent || 0) + (m.fontBoundingBoxDescent || 0)) || Math.ceil(EDGE_SIZE * 1.4));
+    const w = Math.ceil(Math.max(...lines.map((line) => measureText(line, EDGE_SIZE)))) + 6 + 2;
+    return { lines, w, h: (lines.length - 1) * EDGE_LINE + tall };
   }
 
   // --- Charts -----------------------------------------------------------------
@@ -1003,6 +1203,133 @@
     return wrap;
   }
 
+  // A calendar leaf for an announcement's day: the month, the day, the weekday,
+  // and a torn edge at the bottom; "?" when no day was given. Its strokes are
+  // drawn first, then its words.
+  const LEAF_W = 68;
+  const LEAF_H = 88;
+  function drawLeaf(date, d) {
+    const day = Core.dayParts(date);
+    const leaf = h('div', day ? 'ann-leaf' : 'ann-leaf unknown');
+    const r = d.rand;
+    const W = LEAF_W;
+    const H = LEAF_H;
+    const s = svg('svg', { class: 'leaf-ink', width: W, height: H, viewBox: `0 0 ${W} ${H}`, 'aria-hidden': 'true' });
+    s.dataset.deco = '';
+    // Up the left side, across the top, down the right.
+    const outline = `${Core.roughLine(r, 1, H - 5, 1, 1, { wobble: 0.5 })}${Core.roughLine(r, 1, 1, W - 1, 1, { move: false, wobble: 0.5 })}${Core.roughLine(r, W - 1, 1, W - 1, H - 5, { move: false, wobble: 0.5 })}`;
+    let torn = `M1 ${H - 5}`;
+    for (let x = 7, i = 0; x <= W - 1; x += 7, i++) torn += `L${Math.min(x, W - 1)} ${(H - (i % 2 ? 2 : 8) + (r() - 0.5) * 1.5).toFixed(1)}`;
+    const paths = [svg('path', { d: outline }), svg('path', { d: torn, class: 'torn' })];
+    if (day) paths.push(svg('path', { d: Core.roughLine(r, 3, 23, W - 3, 23, { wobble: 0.6 }), class: 'rule' }));
+    s.append(...paths);
+    leaf.append(s);
+    for (const p of paths) d.ops.push({ kind: 'stroke', el: p, fast: true });
+    const text = (className, words) => {
+      const span = h('span', className);
+      d.words(span, words);
+      leaf.append(span);
+    };
+    if (day) {
+      text('leaf-month', day.month);
+      text('leaf-day', String(day.day));
+      text('leaf-weekday', day.weekday);
+    } else {
+      text('leaf-day', '?');
+      text('leaf-weekday', 'no date');
+    }
+    return leaf;
+  }
+
+  // An announcement: a box in the announcement ink around a calendar leaf for
+  // its day, its kind ("Quiz · moved"), title, the day it was before it moved,
+  // what to know, and then what the instructor said, each quote with its time,
+  // which plays the recording from there (Board's onPlayAt).
+  function drawAnnouncement(note, el, inner, d) {
+    const data = note.data;
+    const a = data.announce;
+    const r = d.rand;
+    // The box comes first, sized once the note is laid out (below).
+    const box = svg('svg', { class: 'ann-box', 'aria-hidden': 'true' });
+    box.dataset.deco = '';
+    const boxPath = svg('path');
+    box.append(boxPath);
+    el.insertBefore(box, inner);
+    d.ops.push({ kind: 'stroke', el: boxPath, fast: true });
+
+    const row = h('div', 'ann-row');
+    row.append(drawLeaf(a.date, d));
+    const main = h('div', 'ann-main');
+    const kind = h('span', 'note-kind', announcementLabel(a));
+    kind.dataset.deco = '';
+    main.append(kind);
+    if (data.title) {
+      const title = h('h3', 'note-title');
+      d.words(title, data.title);
+      main.append(title);
+    }
+    if (a.was) {
+      const was = h('p', 'ann-was');
+      was.dataset.deco = '';
+      d.words(was, 'was');
+      was.append(' ');
+      const old = h('span', 'ann-old');
+      d.words(old, Core.formatDay(a.was));
+      const strike = svg('svg', { class: 'ann-strike', 'aria-hidden': 'true' });
+      const strikePath = svg('path');
+      strike.append(strikePath);
+      old.append(strike);
+      was.append(old);
+      d.ops.push({ kind: 'stroke', el: strikePath, fast: true });
+      d.after.push(() => {
+        const w = old.offsetWidth + 4;
+        strike.setAttribute('width', w);
+        strike.setAttribute('height', 10);
+        strike.setAttribute('viewBox', `0 0 ${w} 10`);
+        strikePath.setAttribute('d', Core.roughLine(r, 1, 6, w - 1, 4, { wobble: 0.5 }));
+      });
+      main.append(was);
+    }
+    // The text is always there, empty or not, so editing has somewhere to type.
+    const body = h('div', 'note-body');
+    const text = h('div', 'note-text');
+    drawBlocks(data.html, text, d);
+    body.append(text);
+    main.append(body);
+    row.append(main);
+    inner.append(row);
+
+    if (a.said.length) {
+      const said = h('div', 'ann-said');
+      said.dataset.deco = '';
+      for (const q of a.said) {
+        const line = h('p', 'ann-quote');
+        const time = h('button', 'ann-time');
+        time.type = 'button';
+        time.dataset.at = String(q.at);
+        const label = Core.formatTime(q.at);
+        time.title = `Play the recording from ${label}`;
+        time.setAttribute('aria-label', time.title);
+        d.words(time, label, { className: 'w' });
+        const words = h('span', 'ann-words');
+        d.words(words, `“${q.text}”`);
+        line.append(time, ' ', words);
+        said.append(line);
+      }
+      inner.append(said);
+    }
+
+    d.after.push(() => {
+      const W = el.offsetWidth;
+      const H = el.offsetHeight;
+      box.setAttribute('width', W);
+      box.setAttribute('height', H);
+      box.setAttribute('viewBox', `0 0 ${W} ${H}`);
+      boxPath.setAttribute('d', Core.roughRect(r, 4, 4, W - 8, H - 8));
+    });
+    return { el, d, width: COL_W };
+  }
+
   // The whole note: what kind it is, its title, and its body by type.
   function drawNote(note) {
     const data = note.data;
@@ -1015,6 +1342,10 @@
     el.setAttribute('aria-label', data.title ? `Note: ${data.title}` : 'Note');
     const inner = h('div', 'note-inner');
     el.append(inner);
+    if (data.announce) {
+      el.setAttribute('aria-label', `${announcementLabel(data.announce)}: ${data.title || 'announcement'}`);
+      return drawAnnouncement(note, el, inner, d);
+    }
 
     // A note of your own, still a plain one, is just a note.
     const kind = h('span', 'note-kind', data.type === 'summary' && !note.source ? 'Note' : KIND_LABELS[data.type] || 'Note');
@@ -1288,13 +1619,15 @@
   // The board: sections and notes on the page.
 
   class Board {
-    constructor({ scroller, page, layer, onChange, onShowSource, onHoverSource, requestEdit, toast, announce, onFollowChange }) {
+    constructor({ scroller, page, layer, onChange, onShowSource, onHoverSource, onPlayAt, getDay, requestEdit, toast, announce, onFollowChange }) {
       this.scroller = scroller;
       this.page = page;
       this.layer = layer || document.body;
       this.onChange = onChange;
       this.onShowSource = onShowSource;
       this.onHoverSource = onHoverSource;
+      this.onPlayAt = onPlayAt; // (seconds) => plays the recording from there
+      this.getDay = getDay; // () => the lecture's day (a Date or "YYYY-MM-DD"), or '' when it isn't known
       this.requestEdit = requestEdit;
       this.toast = toast;
       this.announce = announce;
@@ -1381,7 +1714,15 @@
         try {
           if (block.kind === 'section') this.startSection(block.title, source);
           else if (block.kind === 'add') this.continueNote(block, source);
-          else this.newNote(block.markup, source);
+          else {
+            const note = block.update
+              ? this.updateAnnouncement(block, source)
+              : block.redraw
+                ? this.redrawNote(block, source)
+                : this.newNote(block.markup, source);
+            // What the AI wrote, to tell later whether the student changed it.
+            if (note) note.aiMarkup = toMarkup(note.data);
+          }
         } catch (err) {
           console.error('Couldn’t draw a note:', err);
         }
@@ -1457,9 +1798,18 @@
       return this.sections.at(-1) || this.startSection('Notes', source, { animate: true });
     }
 
-    newNote(markup, source, { after = null, animate = true, section = null } = {}) {
+    // `announce` (optional) replaces an announcement's kind, days and quotes.
+    newNote(markup, source, { after = null, animate = true, section = null, announce = null } = {}) {
       const data = parseNote(markup);
       if (!hasContent(data)) return null;
+      if (data.announce) {
+        if (announce) data.announce = announce;
+        else {
+          this.fromAi(data, source);
+          const quote = this.quoteOf(data, source);
+          data.announce.said = quote ? [quote] : [];
+        }
+      }
       // The section first: a heading made for this note sorts before it.
       const home = section || this.currentSection(source);
       const note = {
@@ -1494,7 +1844,8 @@
     }
 
     // An <add> block: more bullets, steps, formulas or a paragraph for an earlier
-    // note. Without that note, it becomes a note of its own.
+    // note, boxes and arrows for a diagram, or rows for a table. Without that
+    // note, it becomes a note of its own.
     continueNote(block, source) {
       const target = this.notes.find((n) => n.id === block.to);
       const inner = block.markup.replace(/^<add\b[^>]*>/i, '').replace(/<\/add\s*>$/i, '');
@@ -1505,16 +1856,25 @@
         return;
       }
       if (!target) {
-        this.newNote(`<note type="summary" title="">${/<li\b/i.test(inner) ? `<ul>${inner}</ul>` : inner}</note>`, source);
+        this.newNote(orphanNote(inner), source);
         return;
       }
-      const extra = parseNote(`<note type="summary">${inner}</note>`).html;
-      const withAddition = (state) => ({
+      const untouched = target.aiMarkup === toMarkup(target.data);
+      const merged = mergeAdd(target.data, inner);
+      // A state from before the note was redrawn names the boxes it now has.
+      const names = (id) => target.data.diagram?.nodes.find((n) => n.id === id)?.label;
+      const withAddition = (state, data = mergeAdd(state.data, inner, { names }).data) => ({
         ...state,
-        data: mergeAddition(state.data, extra),
+        data,
         source: source && state.source ? mergeSource(state.source, source) : state.source,
       });
-      Object.assign(target, withAddition(target));
+      // Redraw it with the old parts already written; only the new ones are drawn.
+      // New boxes, arrows, rows, cells and words can land anywhere in the note,
+      // so they're picked out by what they are.
+      const was = textBlocks(drawNote(target).d.ops).map(blockText); // the text as it was
+      const only = (ops, el) => newParts(ops, el, merged.added, was);
+      Object.assign(target, withAddition(target, merged.data));
+      if (untouched) target.aiMarkup = toMarkup(target.data);
       // Undo and Redo keep whole notes: the addition goes into this note's saved
       // versions too, so stepping back and forth never loses it.
       for (const entry of [...this.undoStack, ...this.redoStack]) {
@@ -1522,12 +1882,157 @@
         if (entry.before?.data) entry.before = withAddition(entry.before);
         if (entry.after?.data) entry.after = withAddition(entry.after);
       }
-      // Redraw it with the old parts already written; only the new ones are drawn.
-      const oldCount = target.el.querySelectorAll('.w').length;
-      this.render(target, { animate: true, skipWritten: oldCount });
+      this.render(target, { animate: true, only });
       // The AI's own additions aren't steps of the student's to undo, and they
       // don't throw away what Redo had.
       this.changed();
+    }
+
+    // A drawing from the AI to put in place of a text note it wrote a little
+    // earlier (<note … redraw="n3">), once the lecture showed that the idea has a
+    // shape: a term's stages after its meaning, or the other side of a comparison.
+    // Only a summary, definition or example note is replaced, and only when:
+    //   - it's in the current section, and the "Notes so far" the model was sent
+    //     (`block.seen`) showed all of it, not cut short or title only, so the
+    //     model saw everything the drawing has to keep;
+    //   - it's about the same thing (the titles share a word);
+    //   - it's still just what the AI wrote and the student hasn't touched it: no
+    //     step to undo or redo, not moved or resized, not open or selected.
+    // Otherwise the drawing is a note of its own. Undo ("Redrawn by AI", the next
+    // step it undoes) brings the old note back, and doesn't throw away what Redo
+    // had. The drawing goes where the note was; one wider than a column, at the
+    // left margin, below what's beside it.
+    redrawNote(block, source) {
+      const target = this.notes.find((n) => n.id === block.redraw);
+      const data = parseNote(block.markup);
+      const busy = [this.editing, this.inlineEditing?.note, this.asking?.note, this.dragging, this.selected];
+      const replaceable =
+        target &&
+        hasContent(data) &&
+        DRAWING_TYPES.includes(data.type) &&
+        REDRAWABLE.includes(target.data.type) &&
+        target.section === this.sections.at(-1) &&
+        sameTopic(target.data.title, data.title) &&
+        target.aiMarkup === toMarkup(target.data) &&
+        !target.moved &&
+        !target.customW &&
+        !target.pendingAdds &&
+        !busy.includes(target) &&
+        ![...this.undoStack, ...this.redoStack].some((entry) => entry.note === target) &&
+        (block.seen ?? Core.describeOutline(this.outline())).split('\n').includes(outlineLine(target));
+      if (!replaceable) return this.newNote(block.markup, source);
+      const before = this.state(target);
+      target.data = data;
+      if (source && target.source) target.source = mergeSource(target.source, source);
+      else if (source) target.source = { ...source };
+      this.render(target, { animate: true });
+      if (target.w > COL_W + 4 && target.x !== MARGIN) {
+        // Too wide for its column: at the left margin, below what's beside it.
+        this.glide(target.el);
+        target.x = MARGIN;
+        target.el.style.left = `${MARGIN}px`;
+        this.settle();
+      }
+      this.undoStack.push({ label: 'Redrawn by AI', note: target, before, after: this.state(target) });
+      if (this.undoStack.length > 100) this.undoStack.shift();
+      this.changed();
+      this.announce?.(data.title ? `Note redrawn: ${data.title}` : 'Note redrawn');
+      return target;
+    }
+
+    // What the instructor said about a new announcement, quoted from the
+    // transcript the AI was sent (source.lines), near the time it pointed at.
+    // Quotes are only ever the app's: any the AI wrote are dropped.
+    quoteOf(data, source) {
+      const a = data.announce;
+      const words = Core.announcementWords({ title: data.title, text: textOf(data.html), kind: a.kind, date: a.date });
+      const quote = Core.quoteFor(source?.lines, { at: a.at, words });
+      delete a.at;
+      return quote;
+    }
+
+    // The lecture day a note from the AI was written against: the one its
+    // request was sent with, or else (a Rewrite) the lecture's.
+    dayFor(source) {
+      return typeof source?.day === 'string' ? source.day : Core.isoDay(this.getDay?.());
+    }
+
+    // An announcement as it comes from the AI: a day that can't be right for
+    // this lecture (before it, or a year on: a wrong year), or any day when
+    // the lecture's isn't known (it was guessed), becomes no day; and "was" is
+    // never the AI's (the app keeps it when an update moves the day).
+    // On a Rewrite (`asked`), the student asked for the change, so a day is kept
+    // even when the lecture's isn't known.
+    fromAi(data, source, { asked = false } = {}) {
+      const a = data.announce;
+      const day = this.dayFor(source);
+      if (day ? !Core.plausibleDay(a.date, day) : !asked) a.date = '';
+      a.was = '';
+      return a;
+    }
+
+    // A new version of an announcement from the AI (<note … update="n5">), once
+    // the instructor changed or added to it: it takes the old one's place, where
+    // it is, with the quotes from before and the new one. A new day keeps the
+    // old day as "was"; no day (or no title, or no text) keeps the old one. It
+    // may be in any section, as a date can change long after it was given.
+    // Only an announcement that's still as the AI wrote it is replaced, and not
+    // while the student works on it or Redo would bring back a change of theirs
+    // over it (as for redrawNote); otherwise the new version is a note of its
+    // own, with the same "was" and quotes. Undo ("Updated by AI") brings the old
+    // version back, and doesn't throw away what Redo had. Nothing new but the
+    // quote (the instructor said it again): just the quote, quietly. Off screen,
+    // it's drawn at once (the page doesn't jump to it) and a toast says so.
+    updateAnnouncement(block, source) {
+      const target = this.notes.find((n) => n.id === block.update);
+      const data = parseNote(block.markup);
+      if (!target?.data.announce || !data.announce) return this.newNote(block.markup, source);
+      const old = target.data.announce;
+      const a = this.fromAi(data, source);
+      if (!data.title) data.title = target.data.title;
+      if (!oneLine(textOf(data.html))) data.html = target.data.html;
+      if (!a.date) {
+        a.date = old.date;
+        a.was = old.was;
+      } else a.was = a.date === old.date ? old.was : old.date;
+      if (a.was === a.date) a.was = '';
+      const quote = this.quoteOf(data, source);
+      a.said = [...old.said, ...(quote && !old.said.some((q) => q.text === quote.text) ? [quote] : [])].slice(-MAX_SAID);
+      const busy = [this.editing, this.inlineEditing?.note, this.asking?.note, this.dragging];
+      const theirs = this.redoStack.some((entry) => entry.note === target && !entry.positionOnly);
+      if (target.aiMarkup !== toMarkup(target.data) || busy.includes(target) || target.pendingAdds || theirs) {
+        return this.newNote(toMarkup(data), source, { announce: a });
+      }
+      const same = toMarkup(data, { said: false }) === toMarkup(target.data, { said: false });
+      if (same && JSON.stringify(a.said) === JSON.stringify(old.said)) return target;
+      const before = this.state(target);
+      target.data = data;
+      if (source && target.source) target.source = mergeSource(target.source, source);
+      else if (source) target.source = { ...source };
+      if (same) {
+        this.render(target);
+        this.changed();
+        return target;
+      }
+      const top = target.y * this.zoom;
+      const seen = top < this.scroller.scrollTop + this.scroller.clientHeight && top + target.h * this.zoom > this.scroller.scrollTop;
+      this.render(target, { animate: seen });
+      this.undoStack.push({ label: 'Updated by AI', note: target, before, after: this.state(target) });
+      if (this.undoStack.length > 100) this.undoStack.shift();
+      this.changed();
+      const what = a.was ? `${data.title}: moved to ${Core.formatDay(a.date)}` : data.title;
+      this.announce?.(`Announcement updated: ${what}`);
+      if (!seen) {
+        this.toast?.(`Updated: ${what}`, {
+          action: 'Show',
+          onAction: () => {
+            if (!target.el) return;
+            this.select(target);
+            target.el.scrollIntoView({ block: 'center', behavior: reducedMotion.matches ? 'auto' : 'smooth' });
+          },
+        });
+      }
+      return target;
     }
 
     // Additions that waited while a note was edited or redone.
@@ -1539,7 +2044,7 @@
     }
 
     // Draws (or redraws) a note. `place` finds it a spot; otherwise it stays put.
-    render(note, { animate = false, place = false, skipWritten = 0, after = null, fromX, was: wasGiven = null } = {}) {
+    render(note, { animate = false, place = false, only = null, after = null, fromX, was: wasGiven = null } = {}) {
       if (note.el && this.pen.pending(note.el)) this.pen.finishAll();
       // Where it was before this change (a resize passes where it was before the drag).
       const was = wasGiven || (note.el ? { x: note.x, y: note.y, w: note.w, h: note.h } : null);
@@ -1588,20 +2093,12 @@
         el.classList.remove('placing');
       }
       el.style.visibility = '';
-      el.tabIndex = note === this.tabStop() ? 0 : -1;
+      setTabStop(el, note === this.tabStop());
       this.settle(was && { note, was });
       this.resizePage();
       if (animate) {
-        // Only the parts that weren't there before.
-        let ops = d.ops;
-        if (skipWritten) {
-          let words = 0;
-          ops = d.ops.filter((op) => {
-            if (op.kind !== 'wipe') return words >= skipWritten || !isDecoOf(op.el, el);
-            words++;
-            return words > skipWritten;
-          });
-        }
+        // Only the parts that weren't there before, when `only` picks them.
+        const ops = only ? only(d.ops, el) : d.ops;
         const budget = BUDGET[{ diagram: 'diagram', chart: 'chart', code: 'code' }[note.data.type] || 'text'];
         el.classList.add('drawing');
         this.pen.draw(ops, budget).then(() => el.classList.remove('drawing'));
@@ -1925,6 +2422,10 @@
       });
 
       this.page.addEventListener('pointerdown', (e) => this.pointerDown(e));
+      this.page.addEventListener('click', (e) => {
+        const time = e.target.closest?.('.ann-time');
+        if (time && this.noteAt(time)) this.onPlayAt?.(Number(time.dataset.at));
+      });
       this.page.addEventListener('dblclick', (e) => this.doubleClick(e));
       this.scroller.addEventListener('scroll', () => {
         this.positionUi();
@@ -1995,7 +2496,7 @@
 
     updateTabStops() {
       const stop = this.tabStop();
-      for (const note of this.notes) if (note.el) note.el.tabIndex = note === stop ? 0 : -1;
+      for (const note of this.notes) if (note.el) setTabStop(note.el, note === stop);
     }
 
     noteAt(target) {
@@ -2009,6 +2510,7 @@
       const sectionEl = e.target.closest?.('.section-head');
       if (this.editing && note === this.editing) return; // clicks inside the text place the cursor
       if (e.target.closest('.inline-editing')) return; // a label being retyped
+      if (note && e.target.closest('.ann-time')) return; // a quote's time: plays the recording (on click)
       if (note && e.target.closest('.note-tool.rewrite')) {
         // The hover button: the note's toolbar, open at Rewrite.
         e.preventDefault();
@@ -2214,7 +2716,7 @@
     // where you clicked; a box, arrow label, value or chart label is retyped in
     // place; anywhere else on a diagram, chart or formula opens its form.
     editAt(note, e) {
-      if (this.editing === note || e.target.closest('.inline-editing, .note-grip, .note-tool')) return;
+      if (this.editing === note || e.target.closest('.inline-editing, .note-grip, .note-tool, .ann-time')) return;
       if (this.asking?.note === note) {
         this.toast?.('The AI is working on this note. Wait for it, or cancel.');
         return;
@@ -2235,7 +2737,7 @@
       if (type === 'diagram' && edge) {
         const at = Number(edge.dataset.edge);
         this.inlineEdit(note, edge, note.data.diagram.edges[at]?.label || '', (text, data) => {
-          if (data.diagram.edges[at]) data.diagram.edges[at].label = clip(text, 40);
+          if (data.diagram.edges[at]) data.diagram.edges[at].label = clip(text, Core.MAX_EDGE_LABEL);
         }, 'Arrow label');
         return;
       }
@@ -2364,6 +2866,7 @@
         this.redo();
         return;
       }
+      if (e.target.closest?.('.ann-time') && (e.key === 'Enter' || e.key === ' ')) return; // the button's own
       if (!this.selected) return;
       if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && e.altKey && e.shiftKey) {
         e.preventDefault();
@@ -3254,8 +3757,11 @@
       this.ui.busyText.textContent = label || (question ? 'Thinking about your question…' : 'Rewriting this note…');
       this.showPop('busy');
       if (!question) note.el.classList.add('redrawing');
-      const context = { note: toMarkup(note.data), section: note.section.title, source: note.source?.text || '' };
-      const prompt = question ? Core.buildQuestionPrompt({ question: instruction, ...context }) : Core.buildEditPrompt({ instruction, ...context });
+      const context = { note: toMarkup(note.data, { said: false }), section: note.section.title, source: note.source?.text || '' };
+      const announcement = Boolean(note.data.announce);
+      const prompt = question
+        ? Core.buildQuestionPrompt({ question: instruction, ...context })
+        : Core.buildEditPrompt({ instruction, ...context, announcement, date: announcement ? this.dayFor(note.source) : null });
       const stream = new Core.BlockStream();
       const blocks = [];
       try {
@@ -3278,6 +3784,33 @@
         }
         const first = parseNote(notes[0].markup);
         if (!hasContent(first)) throw new Error('The AI’s new version was empty.');
+        // An announcement the AI sent back as text of another kind (a tip, say)
+        // stays one, with its kind and day, unless the student asked to turn it
+        // into something else ("Turn into" names the type). Its quotes stay as
+        // quoted, and "was" too if the day didn't change (a day the student had
+        // the AI correct isn't a move).
+        // A type the student asked for: "Turn into" names it (type="summary"), or
+        // they typed it as a change ("make it a tip"; not "add a tip about…", and
+        // not "two bullets", which is about its text).
+        const old = note.data.announce;
+        const named = new RegExp(`\\b(?:turn|make|convert|change|rewrite)\\b[^.?!]*\\b(?:into|to|as|a|an)\\s+(?:a\\s+|an\\s+)?${first.type}s?\\b`, 'i').test(instruction);
+        const asked = /\btype="(\w+)"/.exec(instruction)?.[1] || (named ? first.type : '');
+        if (old && !first.announce && !asked && !first.diagram && !first.chart && !first.code) {
+          first.type = 'announcement';
+          first.announce = { ...old };
+        } else if (first.announce) {
+          // A day the student gave is kept even when the lecture's isn't known; one
+          // the AI added on its own then is a guess.
+          const givesDay = /\d|\b(?:mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|satur|sun)(?:day)?\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b|\b(?:tomorrow|today|next week)\b/i.test(instruction);
+          this.fromAi(first, note.source, { asked: givesDay });
+          first.announce.said = old?.said || [];
+          delete first.announce.at;
+          // No day in the reply (the AI left it out): the day it had stays,
+          // unless the student asked for it to go.
+          const dropDay = /\b(?:no|remove|without|drop|delete|clear)\b[^.?!]*\b(?:date|day)\b/i.test(instruction);
+          if (old && !first.announce.date && !dropDay) first.announce.date = old.date;
+          if (old && first.announce.date === old.date) first.announce.was = old.was;
+        }
         const before = this.state(note);
         if (first.type !== note.data.type) note.customW = undefined;
         note.data = first;
@@ -3343,6 +3876,8 @@
           customW: n.customW ? num(n.customW) : undefined,
           moved: n.moved,
           order: n.order,
+          // An announcement still as the AI wrote it, which a later update may replace.
+          ai: n.data.announce && n.aiMarkup === toMarkup(n.data) ? true : undefined,
         })),
       };
     }
@@ -3370,6 +3905,7 @@
       for (const n of list(saved.notes)) {
         const data = parseNote(String(n?.markup || ''));
         if (!hasContent(data)) continue;
+        if (data.announce) delete data.announce.at; // (only the AI's new notes point at a quote)
         const section = sections.get(n.section) || this.sections.at(-1) || this.startSection('Notes', null, { animate: false });
         const id = /^n\d+$/.test(n.id) && !ids.has(n.id) ? n.id : `n${++this.count}`;
         ids.add(id);
@@ -3379,6 +3915,7 @@
           : null;
         const customW = num(n.customW) > 0 ? clamp(n.customW, 120, PAGE_W) : undefined;
         const note = { id, data, section, source, x: clamp(num(n.x, MARGIN), 0, PAGE_W), y: Math.max(0, num(n.y, TOP)), w: COL_W, h: 0, customW, moved: n.moved === true, version: 0, el: null, order: num(n.order, this.notes.length + 1) };
+        if (data.announce && n.ai === true) note.aiMarkup = toMarkup(data);
         this.notes.push(note);
         this.render(note);
       }
@@ -3423,6 +3960,11 @@
       const page = this.page.cloneNode(true);
       page.querySelector('.pen')?.remove();
       for (const el of page.querySelectorAll('.note-tools, .note-grip')) el.remove();
+      for (const button of page.querySelectorAll('button.ann-time')) {
+        const time = h('span', 'ann-time');
+        time.append(...button.childNodes);
+        button.replaceWith(time);
+      }
       for (const el of page.querySelectorAll('[contenteditable], [tabindex]')) {
         el.removeAttribute('contenteditable');
         el.removeAttribute('tabindex');
@@ -3454,6 +3996,13 @@ body{margin:0;background:var(--paper);}
     }
   }
 
+  // The one note Tab reaches, and the play buttons in it (an announcement's
+  // quotes); other notes' buttons are reached by selecting their note first.
+  function setTabStop(el, on) {
+    el.tabIndex = on ? 0 : -1;
+    for (const b of el.querySelectorAll('.ann-time')) b.tabIndex = on ? 0 : -1;
+  }
+
   function sectionOrder(board, section) {
     // A section comes after every note created before it, and before the notes after it.
     if (section.order !== undefined) return section.order;
@@ -3470,38 +4019,261 @@ body{margin:0;background:var(--paper);}
     return { x: ref.x, y: ref.y, w: ref.w, h: ref.h };
   }
 
-  function isDecoOf(el, note) {
-    return note.contains(el);
-  }
-
-  // `data` with more content from the AI: list items join its list, anything
+  // `data` with more content from the AI: list items join its list, and anything
   // else goes at the end.
   function mergeAddition(data, extraHtml) {
     const t = document.createElement('template');
     t.innerHTML = data.html;
     const e = document.createElement('template');
     e.innerHTML = extraHtml;
-    const items = [...e.content.querySelectorAll('li')];
-    const list = t.content.querySelector('ul, ol');
-    if (items.length && list) {
-      for (const li of items) list.append(li);
-    } else if (items.length) {
-      const ul = document.createElement(data.type === 'steps' ? 'ol' : 'ul');
-      ul.append(...items);
-      t.content.append(ul);
-    } else {
-      t.content.append(...e.content.childNodes);
+    // Items of their own, not ones nested in another item (those come along with it).
+    const items = [...e.content.querySelectorAll('li')].filter((li) => !li.parentElement?.closest('li'));
+    if (items.length) {
+      const list = t.content.querySelector('ul, ol');
+      if (list) list.append(...items);
+      else {
+        const ul = document.createElement(data.type === 'steps' ? 'ol' : 'ul');
+        ul.append(...items);
+        t.content.append(ul);
+      }
+      for (const emptied of e.content.querySelectorAll('ul, ol')) if (!emptied.querySelector('li')) emptied.remove();
     }
+    t.content.append(...e.content.childNodes);
     return { ...data, html: wrapHtml(t.content) };
   }
 
+  // `data` with an <add>'s contents (`inner`, the model's markup): boxes and
+  // arrows join a diagram, rows join the last table (or start one), and the rest
+  // goes in as mergeAddition puts it. What can't be drawn (an arrow mergeDiagram
+  // can't place, a row past MAX_ROWS or wider than MAX_CELLS) goes at the end as
+  // a sentence, unless the note already says it. Returns the new data and what's
+  // new in it: { nodes: box ids, edges: arrow indexes, rows: [{ row, cells }]
+  // from mergeRows, table: true for a table the rows started }.
+  // `names` (optional) gives a box's label by id when the note's text has to
+  // name boxes it doesn't have (a redrawn note's text, for Undo).
+  function mergeAdd(data, inner, { names = () => undefined } = {}) {
+    const added = { nodes: new Set(), edges: new Set(), rows: [], table: false };
+    let next = data;
+    let text = inner;
+    const after = [];
+    // Rows come out first: outside a table, the parser would drop their tags.
+    const rows = takeRows(text);
+    text = rows.rest;
+    if (data.diagram && /<(node|edge)\b/i.test(text)) {
+      const extra = parseNote(`<note type="diagram">${text}</note>`, { addition: true });
+      const merged = Core.mergeDiagram(data.diagram, extra.diagram);
+      next = { ...next, diagram: merged.diagram };
+      added.nodes = merged.added.nodes;
+      added.edges = merged.added.edges;
+      after.push(...merged.loose);
+      text = extra.html;
+    } else if (/<(node|edge)\b/i.test(text)) {
+      // Boxes and arrows for a note that isn't a diagram: kept as sentences.
+      const extra = parseNote(`<note type="diagram">${text}</note>`, { addition: true });
+      const { nodes, edges } = extra.diagram;
+      const label = (id) => nodes.find((n) => n.id === id)?.label ?? names(id);
+      const linked = new Set();
+      for (const e of edges) {
+        if (label(e.from) && label(e.to)) {
+          after.push(`${label(e.from)} → ${label(e.to)}${e.label ? `: ${e.label}` : ''}`);
+          linked.add(e.from).add(e.to);
+        } else if (e.label) after.push(e.label);
+      }
+      after.push(...nodes.filter((n) => !linked.has(n.id)).map((n) => n.label));
+      text = extra.html;
+    }
+    const drawable = rows.rows.filter((tr) => tr.children.length <= MAX_CELLS);
+    after.push(...rows.rows.filter((tr) => tr.children.length > MAX_CELLS).map(rowText));
+    if (drawable.length && /<table\b/i.test(next.html)) {
+      const merged = mergeRows(next, drawable);
+      next = merged.data;
+      added.rows = merged.fresh;
+      after.push(...merged.overflow);
+    } else if (drawable.length) {
+      // A note without a table: the rows start one.
+      const table = document.createElement('table');
+      table.append(document.createElement('tbody'));
+      table.firstChild.append(...drawable.slice(0, MAX_ROWS));
+      next = { ...next, html: next.html + table.outerHTML };
+      added.rows = drawable.slice(0, MAX_ROWS).map((_, row) => ({ row, cells: null }));
+      added.table = true;
+      after.push(...drawable.slice(MAX_ROWS).map(rowText));
+    }
+    const lines = document.createElement('template');
+    lines.innerHTML = next.html;
+    const said = new Set([...lines.content.querySelectorAll('p, li')].map((el) => oneLine(el.textContent)));
+    text += [...new Set(after)].filter((line) => line && !said.has(line)).map((line) => `<p>${Core.escapeText(line)}</p>`).join('');
+    return { data: mergeAddition(next, parseNote(`<note type="summary">${text}</note>`).html), added };
+  }
+
+  // The rows in the model's markup, cleaned (<tr> elements with text in them),
+  // and the rest of it, as markup. Rows are read inside one table, so the parser
+  // keeps them; anything else ends up outside it, and is taken back out as it was
+  // written (boxes and arrows included), minus the rows and table tags.
+  function takeRows(markup) {
+    if (!/<tr\b/i.test(markup)) return { rows: [], rest: markup };
+    const t = document.createElement('template');
+    t.innerHTML = parseNote(`<note type="table"><table>${markup.replace(/<\/?(table|thead|tbody)\b[^>]*>/gi, '')}</table></note>`).html;
+    const rows = [...t.content.querySelectorAll('tr')].filter((tr) => oneLine(tr.textContent));
+    // A row ends at its </tr> (blocks inside its cells are part of it), or, left
+    // open, where the next block starts. A "row" without cells is only text, and
+    // stays as a paragraph.
+    const rest = markup
+      .replace(/<\/?(table|thead|tbody)\b[^>]*>/gi, '')
+      .replace(/<tr\b(?:(?!<tr\b)[\s\S])*?<\/tr\s*>|<tr\b[\s\S]*?(?=<(?:tr|p|li|ul|ol|eq|node|edge|div|h\d)\b|$)/gi, (row) =>
+        /<t[dh]\b/i.test(row) ? '' : `<p>${row.replace(/<\/?tr\b[^>]*>/gi, '')}</p>`,
+      );
+    return { rows, rest };
+  }
+
+  // A note for an <add> whose note isn't there (deleted meanwhile, or a wrong
+  // id): what it brings, as a note of its own.
+  function orphanNote(inner) {
+    const kind = /<(node|edge)\b/i.test(inner) ? 'diagram' : /<tr\b/i.test(inner) ? 'table' : 'summary';
+    const blank = { type: kind, title: '', html: '' };
+    if (kind === 'summary') return `<note type="summary" title="">${/<li\b/i.test(inner) ? `<ul>${inner}</ul>` : inner}</note>`;
+    if (kind === 'diagram') blank.diagram = { direction: 'down', nodes: [], edges: [] };
+    const { data } = mergeAdd(blank, inner);
+    // Arrows with no boxes of their own, or rows too wide to draw, are only sentences.
+    const empty = data.diagram ? !data.diagram.nodes.length : !/<table\b/i.test(data.html);
+    return toMarkup(empty ? { type: 'summary', title: '', html: data.html } : data);
+  }
+
+  // A table row as a line of text: "a | b | c".
+  const rowText = (tr) => [...tr.children].map((cell) => oneLine(cell.textContent)).filter(Boolean).join(' | ');
+
+  // `rows` (<tr> elements) for the note's last table. A row whose first cell
+  // names a row already there fills that row's blank cells (the first such row
+  // it doesn't disagree with). It's a row of its own if it says something else
+  // in a cell that isn't blank of every row of that name, has more cells than
+  // the table has columns, or either row has merged cells (then cells and
+  // columns don't line up). Other rows go at the end, padded with empty cells to the
+  // table's width, as many as fit under MAX_ROWS; the rest come back as
+  // `overflow` lines. A row the table already has is left out. Returns the new
+  // data, `fresh` ([{ row, cells }]: `row` an index in the table's rows and
+  // `cells` the indexes of the cells filled in, or null for a whole new row) and
+  // `overflow`.
+  function mergeRows(data, rows) {
+    const t = document.createElement('template');
+    t.innerHTML = data.html;
+    const table = [...t.content.querySelectorAll('table')].at(-1);
+    const body = [...table.children].filter((child) => child.tagName === 'TBODY').at(-1) || table;
+    const text = (cell) => oneLine(cell?.textContent).toLowerCase();
+    const span = (tr) => [...tr.children].reduce((n, cell) => n + (parseInt(cell.getAttribute('colspan'), 10) || 1), 0);
+    const merged = (tr) => [...tr.children].some((cell) => cell.hasAttribute('colspan') || cell.hasAttribute('rowspan'));
+    const key = (tr) => [...tr.children].map(text).join('\u0000');
+    const there = [...table.querySelectorAll('tr')];
+    const width = Math.max(0, ...there.map(span));
+    const rowspans = there.some((tr) => [...tr.children].some((cell) => cell.hasAttribute('rowspan')));
+    const seen = new Set(there.map(key));
+    const fresh = [];
+    const overflow = [];
+    for (const tr of rows) {
+      if (seen.has(key(tr))) continue;
+      const cells = [...tr.children];
+      const head = text(cells[0]);
+      // The first row with that name that it doesn't disagree with.
+      const clashes = (row) => cells.some((cell, i) => i > 0 && text(cell) && text(row.children[i]) && text(row.children[i]) !== text(cell));
+      const simple = head && !merged(tr) && !rowspans && cells.length <= width;
+      const match = simple && there.find((row) => text(row.children[0]) === head && !merged(row) && !clashes(row));
+      if (match) {
+        for (let n = match.children.length; n < width; n++) match.append(document.createElement('td'));
+        const fills = cells.map((cell, i) => (i > 0 && text(cell) && !text(match.children[i]) ? i : -1)).filter((i) => i > 0);
+        if (fills.length) {
+          for (const i of fills) match.children[i].replaceChildren(...cells[i].childNodes);
+          seen.add(key(match));
+          const row = there.indexOf(match);
+          const entry = fresh.find((f) => f.row === row);
+          if (!entry) fresh.push({ row, cells: new Set(fills) });
+          else if (entry.cells) for (const i of fills) entry.cells.add(i);
+        }
+        continue; // filled in, or nothing it doesn't already say
+      }
+      if (there.length >= MAX_ROWS) {
+        overflow.push(rowText(tr));
+        continue;
+      }
+      for (let n = span(tr); n < width; n++) tr.append(document.createElement('td'));
+      body.append(tr);
+      seen.add(key(tr));
+      fresh.push({ row: there.length, cells: null });
+      there.push(tr);
+    }
+    return { data: { ...data, html: wrapHtml(t.content) }, fresh, overflow };
+  }
+
+  // A note's text (not its diagram's labels or its tables' cells) in the blocks
+  // the pen writes it in: each bullet, paragraph and display formula, in order.
+  // An addition only ever adds whole blocks.
+  const inText = (el) => !el.closest('.hand-table') && Boolean(el.closest('.note-text, .note-caption'));
+  const blockOf = (el) => el.closest('li, p, .mx-display') || el;
+  const blockText = (block) => `${block.tagName}:${oneLine(block.textContent)}`;
+  function textBlocks(ops) {
+    const blocks = new Set();
+    for (const op of ops) if (inText(op.el)) blocks.add(blockOf(op.el));
+    return [...blocks];
+  }
+
+  // Which of `now` are new next to `was` (two lists of strings): the ones
+  // outside their longest common subsequence.
+  function newOnes(was, now) {
+    const lcs = Array.from({ length: was.length + 1 }, () => new Uint16Array(now.length + 1));
+    for (let i = was.length - 1; i >= 0; i--) {
+      for (let j = now.length - 1; j >= 0; j--) {
+        lcs[i][j] = was[i] === now[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+      }
+    }
+    const fresh = new Set();
+    let i = 0;
+    for (let j = 0; j < now.length; ) {
+      if (i < was.length && was[i] === now[j]) {
+        i++;
+        j++;
+      } else if (i < was.length && lcs[i + 1][j] >= lcs[i][j + 1]) i++;
+      else fresh.add(j++);
+    }
+    return fresh;
+  }
+
+  // The drawing steps an addition brought (`added`, from mergeAdd; `was`, the
+  // texts of the note's text blocks before it): its boxes and arrows, the new
+  // rows and filled-in cells of the last table (all of it, grid too, for a table
+  // it started), and the text blocks that weren't there, with their bullets and
+  // highlights. The rest of the note is already there.
+  function newParts(ops, el, added, was) {
+    const tables = el.querySelectorAll('.hand-table');
+    const last = tables[tables.length - 1];
+    const rows = last ? [...last.querySelectorAll('tr')] : [];
+    const freshCell = (target) => {
+      if (added.table && last.contains(target)) return true;
+      const tr = target.closest('tr');
+      const entry = tr && added.rows.find((f) => f.row === rows.indexOf(tr));
+      if (!entry) return false;
+      return !entry.cells || entry.cells.has([...tr.children].indexOf(target.closest('td, th')));
+    };
+    const blocks = textBlocks(ops);
+    const fresh = newOnes(was, blocks.map(blockText));
+    const freshBlocks = new Set(blocks.filter((_, i) => fresh.has(i)));
+    return ops.filter((op) => {
+      const node = op.el.closest('[data-node]');
+      if (node) return added.nodes.has(node.getAttribute('data-node'));
+      const edge = op.el.closest('[data-edge]');
+      if (edge) return added.edges.has(Number(edge.getAttribute('data-edge')));
+      if (op.el.closest('.hand-table')) return freshCell(op.el);
+      return inText(op.el) && freshBlocks.has(blockOf(op.el));
+    });
+  }
+
   function mergeSource(a, b) {
-    return {
+    const merged = {
       start: Math.min(a.start, b.start),
       end: Math.max(a.end, b.end),
       text: `${a.text} ${b.text}`,
       parts: [...(a.parts || []), ...(b.parts || [])],
     };
+    const day = typeof b.day === 'string' ? b.day : a.day; // the lecture day the AI was given (Board.dayFor)
+    if (typeof day === 'string') merged.day = day;
+    return merged;
   }
 
   function textOf(html) {
@@ -3511,6 +4283,7 @@ body{margin:0;background:var(--paper);}
   }
 
   function hasContent(data) {
+    if (data.announce && oneLine(data.title)) return true; // its kind and day say something on their own
     if (data.diagram?.nodes.length) return true;
     if (data.chart?.points.length) return true;
     if (data.code?.text.trim()) return true;

@@ -14,10 +14,11 @@
   <script src="notes-core.js" defer></script>
   <script src="notes.js" defer></script>
   <script src="recording.js" defer></script>
+  <script src="loops.js" defer></script>
   <script src="remote.js" defer></script>
   <script src="app.js" defer></script>
 </head>
-<body data-mode="idle" data-view="home">
+<body data-mode="idle" data-view="home" data-place="main">
   <!-- Icons (Lucide, ISC license), used with <use href="#i-…">. -->
   <svg xmlns="http://www.w3.org/2000/svg" hidden>
     <symbol id="i-gear" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></symbol>
@@ -51,6 +52,9 @@
     <symbol id="i-cloud-up" viewBox="0 0 24 24"><path d="M12 13v8"/><path d="M4 14.9A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.24"/><path d="m8 17 4-4 4 4"/></symbol>
     <symbol id="i-cloud-off" viewBox="0 0 24 24"><path d="m2 2 20 20"/><path d="M5.78 5.78A7 7 0 0 0 9 19h8.5a4.5 4.5 0 0 0 1.31-.19"/><path d="M21.53 16.5A4.5 4.5 0 0 0 17.5 10h-1.79A7.01 7.01 0 0 0 10 5.07"/></symbol>
     <symbol id="i-notebook" viewBox="0 0 24 24"><path d="M2 6h4"/><path d="M2 10h4"/><path d="M2 14h4"/><path d="M2 18h4"/><rect width="16" height="20" x="4" y="2" rx="2"/><path d="M9.5 8h5"/><path d="M9.5 12H16"/><path d="M9.5 16H14"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></symbol>
+    <symbol id="i-inbox" viewBox="0 0 24 24"><polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></symbol>
+    <symbol id="i-page" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M16 13H8"/><path d="M16 17H8"/><path d="M10 9H8"/></symbol>
     <symbol id="i-grip" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="9" cy="18" r="1.5"/><circle cx="15" cy="6" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="15" cy="18" r="1.5"/></symbol>
   </svg>
 
@@ -113,15 +117,16 @@
   <div class="app" id="app">
     <header class="topbar">
       <div class="brand">
-        <!-- On the lecture screen: back to the list of lectures. -->
-        <button id="home-btn" class="back-btn lecture-only" title="Back to your lectures">
-          <svg class="i" aria-hidden="true"><use href="#i-back"/></svg><span>Lectures</span>
+        <!-- Up one level: from a lecture to its class (or to the list of lectures),
+             and from a class to the list. Not on the list itself. -->
+        <button id="home-btn" class="back-btn" title="Back to your lectures">
+          <svg class="i" aria-hidden="true"><use href="#i-back"/></svg><span class="class-dot back-dot" id="back-dot" hidden></span><span class="back-label" id="back-label">Lectures</span>
         </button>
         <button id="transcript-toggle" class="icon-btn lecture-only" title="Hide the transcript" aria-label="Show the transcript"
                 aria-controls="transcript-pane" aria-expanded="true">
           <svg class="i" aria-hidden="true"><use href="#i-panel"/></svg>
         </button>
-        <span class="wordmark home-only">TNoteTaker</span>
+        <span class="wordmark main-only">TNoteTaker</span>
         <!-- The lecture on screen: its title (click to rename), and whether it's saved. -->
         <span class="session lecture-only" id="session">
           <button class="session-name" id="session-name" title="Rename this lecture"></button>
@@ -136,6 +141,10 @@
       <div class="toolbar">
         <button id="update-btn" class="update-pill" hidden>
           <span class="update-mark" aria-hidden="true"></span><span id="update-label"></span>
+        </button>
+        <!-- The lecture's class: Change class, or Add to a class if it's in none. -->
+        <button id="class-btn" class="class-btn lecture-only" aria-haspopup="dialog" aria-expanded="false" aria-controls="move-menu" hidden>
+          <svg class="i" aria-hidden="true"><use id="class-btn-icon" href="#i-notebook"/></svg><span class="class-btn-label" id="class-btn-label">Change class</span>
         </button>
         <button id="delete-btn" class="icon-btn lecture-only" title="Delete this lecture"
                 aria-label="Delete this lecture" disabled>
@@ -157,13 +166,15 @@
       </button>
     </div>
 
-    <!-- The home screen: every saved lecture, the storage left, and New. -->
+    <!-- The home screen. On the list (data-place="main"): every saved lecture, the
+         classes, the storage left, and New lecture. On a class (or on Not in a
+         class): that class's lectures, with Record and the class's menu. -->
     <section class="home" id="home" aria-labelledby="home-title">
       <div class="home-scroll" id="home-scroll">
         <div class="home-inner">
-          <header class="home-head">
+          <header class="home-head main-only">
             <div class="home-heading">
-              <h1 class="home-title" id="home-title">Your lectures</h1>
+              <h1 class="home-title" id="home-title" tabindex="-1">Your lectures</h1>
               <p class="home-count" id="home-count"></p>
             </div>
             <div class="storage" id="storage">
@@ -181,11 +192,49 @@
               </p>
             </div>
           </header>
+          <header class="class-head place-only" id="class-head">
+            <span class="class-mark big" id="class-mark" aria-hidden="true">
+              <svg class="i"><use id="class-mark-icon" href="#i-notebook"/></svg>
+            </span>
+            <div class="class-heading">
+              <h1 class="class-title" id="class-title" tabindex="-1"></h1>
+              <input class="class-title-input" id="class-title-input" type="text" maxlength="60" spellcheck="false"
+                     autocomplete="off" aria-label="Class name" hidden>
+              <p class="class-count" id="class-count"></p>
+              <p class="class-help none-only">Lectures that aren’t in a class. New lecture starts one here.</p>
+            </div>
+            <div class="class-actions class-only">
+              <button class="class-record" id="class-record" type="button">
+                <span class="record-icon" aria-hidden="true"></span><span>Record</span>
+              </button>
+              <button class="btn class-upload" id="class-upload" type="button">
+                <svg class="i" aria-hidden="true"><use href="#i-upload"/></svg><span>Add a recording or transcript</span>
+              </button>
+              <button class="icon-btn class-more" id="class-more" type="button" title="Rename, change color or delete"
+                      aria-label="More for this class" aria-haspopup="menu" aria-expanded="false" aria-controls="class-menu">
+                <svg class="i" aria-hidden="true"><use href="#i-more"/></svg>
+              </button>
+            </div>
+          </header>
           <div class="search" id="search-box" hidden>
             <svg class="i" aria-hidden="true"><use href="#i-search"/></svg>
-            <input class="search-input" id="search" type="search" placeholder="Search lectures" aria-label="Search lectures"
+            <input class="search-input" id="search" type="search" placeholder="Search all lectures" aria-label="Search all lectures"
                    autocomplete="off" spellcheck="false">
           </div>
+          <section class="classes main-only" id="classes" aria-labelledby="classes-heading">
+            <div class="home-section-head">
+              <h2 class="home-section-title" id="classes-heading">Classes</h2>
+              <button class="btn new-class-btn" id="new-class-btn" type="button">
+                <svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>New class
+              </button>
+            </div>
+            <ul class="class-tiles" id="class-tiles" aria-labelledby="classes-heading"></ul>
+            <button class="link-btn show-classes" id="show-classes" type="button" hidden></button>
+            <p class="classes-note" id="classes-note" hidden>
+              <svg class="i" aria-hidden="true"><use href="#i-cloud-off"/></svg><span>Classes are only on this computer for now.</span>
+            </p>
+          </section>
+          <h2 class="home-section-title all-heading main-only" id="all-heading">All lectures</h2>
           <div class="lecture-groups" id="lecture-groups"></div>
           <div class="home-empty" id="home-empty" hidden>
             <div class="home-empty-mark" aria-hidden="true"><svg class="i"><use href="#i-notebook"/></svg></div>
@@ -195,12 +244,13 @@
         </div>
       </div>
       <button class="new-btn" id="new-btn" title="Start a new lecture (Ctrl+N)">
-        <svg class="i" aria-hidden="true"><use href="#i-plus"/></svg><span>New</span>
+        <svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>
+        <span class="new-btn-text"><span>New lecture</span><span class="new-btn-sub" id="new-btn-sub" hidden>Not in a class yet</span></span>
       </button>
     </section>
 
     <!-- The transcript on the left, the notes it turns into on the right. -->
-    <div class="workspace" id="workspace">
+    <div class="workspace" id="workspace" inert>
       <section class="pane transcript-pane" id="transcript-pane" aria-labelledby="transcript-heading">
         <header class="pane-head">
           <h2 class="pane-title" id="transcript-heading">Transcript</h2>
@@ -300,14 +350,26 @@
 
         <div class="dock-live" id="dock-live" hidden>
           <span class="live-dot" aria-hidden="true"></span>
+          <span class="idle-dot" aria-hidden="true"></span>
+          <span class="paused-word">Paused</span>
           <span class="timer" id="timer" title="Recorded time in this transcript">00:00</span>
         </div>
 
         <div class="dock-file" id="dock-file" hidden>
           <span class="file-name" id="file-name"></span>
           <div class="progress" aria-hidden="true"><div class="progress-fill" id="progress-fill"></div></div>
+          <span class="paused-word">Paused</span>
           <span class="file-time" id="file-time"></span>
         </div>
+
+        <!-- While transcribing: Pause. While paused: Resume (a record button for
+             the microphone; ▶ for a file). -->
+        <button id="pause-btn" class="icon-btn pause-btn has-tip" aria-label="Pause" hidden>
+          <svg class="i" aria-hidden="true"><use href="#i-pause"/></svg><span class="tip" aria-hidden="true">Pause</span>
+        </button>
+        <button id="resume-btn" class="resume-btn" hidden>
+          <span class="resume-mark" aria-hidden="true"></span><svg class="i i-play" aria-hidden="true"><use href="#i-play"/></svg><span>Resume</span>
+        </button>
 
         <!-- Playback of the recording, while not transcribing. -->
         <div class="dock-play" id="dock-play" hidden>
@@ -330,6 +392,47 @@
         <input type="file" id="file-input" accept="audio/*,video/*,.txt,text/plain" hidden>
       </section>
 
+      <!-- On the home screen while a lecture records (or is paused): where it's
+           at. Hovering it (or focus in it) opens its buttons to the right: Pause
+           or Resume, Stop, and Open. While paused, Resume stays out. The status
+           part never moves, and clicking it opens the lecture too. -->
+      <section class="live" id="live" aria-label="Recording">
+        <button class="live-status" id="live-status" type="button">
+          <!-- Both states share one spot, so it's as wide as the wider one. -->
+          <span class="live-state live-now">
+            <span class="live-dot" aria-hidden="true"></span>
+            <svg class="live-ring" viewBox="0 0 16 16" aria-hidden="true"><circle class="track" cx="8" cy="8" r="6.5"/><circle class="done" cx="8" cy="8" r="6.5"/></svg>
+            <span class="live-level" id="live-level" aria-hidden="true"></span>
+            <span class="live-time">00:00</span><span class="live-of" id="live-of"></span>
+          </span>
+          <span class="live-state live-paused">
+            <span class="idle-dot" aria-hidden="true"></span>
+            <svg class="live-ring" viewBox="0 0 16 16" aria-hidden="true"><circle class="track" cx="8" cy="8" r="6.5"/><circle class="done" cx="8" cy="8" r="6.5"/></svg>
+            <span class="paused-word">Paused</span>
+            <span class="live-time">00:00</span>
+          </span>
+        </button>
+        <div class="live-more">
+          <div class="live-col live-toggle-col"><div class="live-col-in">
+            <span class="live-divider" aria-hidden="true"></span>
+            <button class="icon-btn live-btn" id="live-toggle" type="button" aria-label="Pause" data-tip="Pause">
+              <svg class="i i-pause" aria-hidden="true"><use href="#i-pause"/></svg>
+              <span class="resume-mark" aria-hidden="true"></span>
+              <svg class="i i-play" aria-hidden="true"><use href="#i-play"/></svg>
+            </button>
+          </div></div>
+          <div class="live-col live-rest-col"><div class="live-col-in">
+            <button class="icon-btn live-btn" id="live-stop" type="button" aria-label="Stop" data-tip="Stop">
+              <span class="stop-mark" aria-hidden="true"></span>
+            </button>
+            <button class="icon-btn live-btn" id="live-open" type="button" aria-label="Open the lecture" data-tip="Open">
+              <svg class="i" aria-hidden="true"><use href="#i-page"/></svg>
+            </button>
+          </div></div>
+          <span class="live-tip" id="live-tip" aria-hidden="true"></span>
+        </div>
+      </section>
+
       <footer class="stats" id="stats" hidden>
         <span id="stat-engine"></span>
         <span id="stat-pass"></span>
@@ -337,6 +440,74 @@
       </footer>
     </div>
   </div>
+
+  <!-- Which class a lecture is in: from Change class / Add to a class in a
+       lecture's top bar, or on a card. app.js places it under the button. -->
+  <div class="popover move-menu" id="move-menu" role="dialog" aria-labelledby="move-label" hidden>
+    <p class="menu-label" id="move-label">Put this lecture in</p>
+    <div class="menu-items" id="move-items" role="group" aria-labelledby="move-label"></div>
+    <div class="menu-sep" aria-hidden="true"></div>
+    <form class="menu-new" id="move-new" novalidate>
+      <label class="menu-new-label" for="move-new-name">Or a new class</label>
+      <span class="menu-new-row">
+        <input class="menu-input" id="move-new-name" type="text" maxlength="60" placeholder="Class name" spellcheck="false"
+               autocomplete="off" aria-describedby="move-new-help">
+        <button class="btn primary" id="move-new-create" type="submit" disabled title="Type a name first">Create</button>
+      </span>
+      <p class="menu-help" id="move-new-help">Makes the class and moves this lecture into it. You can change its color later.</p>
+    </form>
+  </div>
+
+  <!-- A class's menu, from … on its screen. -->
+  <div class="popover class-menu" id="class-menu" role="menu" aria-label="Class" hidden>
+    <button class="menu-item" id="class-rename" type="button" role="menuitem">
+      <svg class="i" aria-hidden="true"><use href="#i-pen"/></svg><span>Rename</span>
+    </button>
+    <button class="menu-item" id="class-recolor" type="button" role="menuitem" aria-expanded="false" aria-controls="class-swatches">
+      <span class="class-dot menu-dot" id="class-menu-dot" aria-hidden="true"></span><span>Change color</span>
+    </button>
+    <div class="swatches menu-swatches" id="class-swatches" role="group" aria-label="Color" hidden></div>
+    <div class="menu-sep" aria-hidden="true"></div>
+    <button class="menu-item danger" id="class-delete" type="button" role="menuitem" aria-describedby="class-delete-help">
+      <svg class="i" aria-hidden="true"><use href="#i-trash"/></svg>
+      <span class="menu-item-text"><span>Delete class</span><span class="menu-sub" id="class-delete-help"></span></span>
+    </button>
+  </div>
+
+  <!-- New class: a name, a color, and (optional) lectures to put in it. -->
+  <div class="modal-scrim" id="class-dialog-scrim" hidden></div>
+  <section class="class-dialog" id="class-dialog" role="dialog" aria-modal="true" aria-labelledby="class-dialog-title" hidden>
+    <form id="class-form" novalidate>
+      <header class="class-dialog-head">
+        <h2 class="class-dialog-title" id="class-dialog-title">New class</h2>
+        <button class="icon-btn" id="class-dialog-close" type="button" title="Close (Esc)" aria-label="Close">
+          <svg class="i" aria-hidden="true"><use href="#i-x"/></svg>
+        </button>
+      </header>
+      <label class="field">
+        <span class="field-label">Class name</span>
+        <input class="input field-input class-name-input" id="class-name" type="text" maxlength="60" spellcheck="false"
+               autocomplete="off" aria-describedby="class-name-problem">
+      </label>
+      <p class="field-problem" id="class-name-problem" role="status"></p>
+      <div class="field">
+        <span class="field-label" id="class-color-label">Color</span>
+        <div class="swatches" id="class-colors" role="radiogroup" aria-labelledby="class-color-label"></div>
+      </div>
+      <div class="pick" id="class-pick">
+        <div class="pick-head">
+          <span class="field-label" id="pick-label">Add lectures to it</span><span class="optional-chip">Optional</span>
+        </div>
+        <p class="pick-help" id="pick-help">Tick the ones that belong in this class. Nothing is ticked for you, and you can move lectures later too.</p>
+        <ul class="pick-list" id="pick-list" aria-labelledby="pick-label" aria-describedby="pick-help"></ul>
+      </div>
+      <footer class="class-dialog-foot">
+        <span class="pick-count" id="pick-count" aria-live="polite"></span>
+        <button class="btn ghost" id="class-cancel" type="button">Cancel</button>
+        <button class="btn primary" id="class-create" type="submit" disabled>Create class</button>
+      </footer>
+    </form>
+  </section>
 
   <div class="drop-overlay" id="drop-overlay" aria-hidden="true">
     <div class="drop-box"><svg class="i" aria-hidden="true"><use href="#i-file"/></svg><span id="drop-text">Drop a recording or a transcript</span></div>

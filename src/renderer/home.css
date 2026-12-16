@@ -1,12 +1,101 @@
-/* The home screen: saved lectures, the storage bar, and New. The window shows
-   either it or the lecture screen (body[data-view]); the top bar is shared. */
+/* The home screen: saved lectures, their classes, the storage bar, and New
+   lecture. The window shows either it or the lecture screen (body[data-view]);
+   the top bar is shared. The home screen shows the list of every lecture
+   (body[data-place="main"]), one class ("class") or Not in a class ("none"). */
 
 body[data-view="home"] .lecture-only,
-body[data-view="home"] .workspace,
 body[data-view="home"] .dock,
 body[data-view="home"] .stats { display: none; }
-body[data-view="lecture"] .home-only,
+/* The lecture screen stays laid out, unseen, under the home screen: a lecture
+   that goes on recording meanwhile keeps placing its text and notes as if it
+   were on screen (notes measure themselves to find their place). */
+body[data-view="home"] .workspace {
+  position: absolute;
+  inset: 52px 0 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
+/* The pill (styles.css): on the home screen while a lecture records or is
+   paused. The lecture screen's dock turns into it and back (one transition
+   name), so New lecture lets go of that name meanwhile. Stopping sinks it. */
+.live {
+  display: none;
+  opacity: 0;
+  translate: 0 6px;
+  transition: opacity 160ms var(--ease-in), translate 160ms var(--ease-in), display 160ms allow-discrete;
+}
+body[data-view="home"]:not([data-mode="idle"]) .live {
+  display: grid;
+  opacity: 1;
+  translate: none;
+  view-transition-name: dock;
+  transition: opacity 220ms var(--ease-out), translate 260ms var(--ease-out), display 0s allow-discrete;
+}
+@starting-style {
+  body[data-view="home"]:not([data-mode="idle"]) .live { opacity: 0; translate: 0 6px; }
+}
+/* Between the screens the transition moves it; it doesn't fade on its own too. */
+html.moving .live { transition: none; }
+body:not([data-mode="idle"]) .new-btn { view-transition-name: none; }
 body[data-view="lecture"] .home { display: none; }
+body:not([data-view="home"][data-place="main"]) .main-only,
+body[data-place="main"] .place-only,
+body:not([data-place="class"]) .class-only,
+body:not([data-place="none"]) .none-only { display: none; }
+/* Back is for a lecture, a class and Not in a class; the list is the top. */
+body[data-view="home"][data-place="main"] #home-btn { display: none; }
+/* A class's own Record starts its lectures, so New lecture isn't on it. */
+body[data-place="class"] .new-btn { display: none; }
+
+/* ---------------------------------------------------------------------------
+   Class colors: six swatches that differ in lightness too. A color never shows
+   without its class's name next to it. */
+
+:root {
+  --class-clay: #c0563a;
+  --class-ochre: #c9891f;
+  --class-moss: #5b7d4c;
+  --class-teal: #2a7c86;
+  --class-indigo: #4f5bb3;
+  --class-plum: #8c4a80;
+  --on-class: #ffffff;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --class-clay: #e0805f;
+    --class-ochre: #e2a94a;
+    --class-moss: #8fb07c;
+    --class-teal: #5bb2bb;
+    --class-indigo: #8f98e3;
+    --class-plum: #c486b8;
+    --on-class: #121211;
+  }
+}
+/* An unknown color (one a newer version added) shows as indigo. */
+[data-color] { --class: var(--class-indigo); }
+[data-color="clay"] { --class: var(--class-clay); }
+[data-color="ochre"] { --class: var(--class-ochre); }
+[data-color="moss"] { --class: var(--class-moss); }
+[data-color="teal"] { --class: var(--class-teal); }
+[data-color="indigo"] { --class: var(--class-indigo); }
+[data-color="plum"] { --class: var(--class-plum); }
+
+.class-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: var(--class, var(--class-indigo)); }
+.class-mark {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 40px;
+  height: 40px;
+  border-radius: 11px;
+  background: var(--class, var(--class-indigo));
+  color: var(--on-class);
+}
+.class-mark .i { width: 20px; height: 20px; }
+.class-mark.big { width: 56px; height: 56px; border-radius: 14px; }
+.class-mark.big .i { width: 26px; height: 26px; }
+.class-mark.none { background: var(--chip); color: var(--text-2); }
 
 .home { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .home-scroll {
@@ -70,8 +159,8 @@ body[data-view="lecture"] .home { display: none; }
   align-items: center;
   gap: 8px;
   max-width: 360px;
-  height: 38px;
-  margin-bottom: 26px;
+  height: 40px;
+  margin-bottom: 30px;
   padding: 0 12px;
   border: 1px solid var(--line);
   border-radius: 10px;
@@ -83,6 +172,129 @@ body[data-view="lecture"] .home { display: none; }
 .search .i { width: 16px; height: 16px; color: var(--muted); }
 .search-input { flex: 1; min-width: 0; border: 0; background: transparent; color: var(--text); font: inherit; outline: none; }
 .search-input::placeholder { color: var(--muted); }
+
+/* ---------------------------------------------------------------------------
+   The list's Classes row: a tile per class, then Not in a class. Before the
+   first class, just the heading and its New class button. */
+
+.classes { margin-bottom: 36px; }
+.home-section-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; min-height: 44px; }
+.home-section-title { margin: 0; font-size: 16px; font-weight: 600; letter-spacing: -0.01em; }
+.all-heading { margin-bottom: 16px; }
+.new-class-btn { height: 44px; padding: 0 16px 0 12px; border-color: var(--line-strong); border-radius: 10px; }
+.new-class-btn .i { width: 15px; height: 15px; stroke-width: 2; }
+
+.class-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; margin: 12px 0 0; padding: 0; list-style: none; }
+.class-tiles:empty { display: none; }
+.class-tile {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  transition: transform 220ms var(--ease-out), box-shadow 220ms var(--ease-out), border-color 150ms;
+}
+.class-tile:hover { border-color: var(--line-strong); box-shadow: var(--shadow); transform: translateY(-2px); }
+.class-tile:has(.tile-open:focus-visible) { outline: 2px solid var(--text); outline-offset: 2px; }
+.class-tile.added { animation: card-in 420ms var(--ease-out) both; }
+/* The whole tile opens the class; Record sits on top of it. */
+.tile-open {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.tile-open::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+.tile-open:focus-visible { outline: none; }
+.tile-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.tile-name { overflow: hidden; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; line-height: 1.3; text-overflow: ellipsis; white-space: nowrap; }
+.tile-meta { color: var(--muted); font-size: 12.5px; }
+.tile-record {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  height: 44px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 150ms, transform 120ms var(--ease-out), opacity 150ms;
+}
+.tile-record:hover:not(:disabled) { background: var(--sunken); }
+.tile-record:active:not(:disabled) { transform: scale(0.97); }
+.tile-record:disabled { opacity: 0.45; cursor: default; }
+.record-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--rec); }
+.tile-help { display: flex; align-items: center; min-height: 44px; margin: 0; color: var(--muted); font-size: 12.5px; line-height: 1.4; }
+.show-classes { margin-top: 12px; color: var(--text-2); font-size: 13px; }
+.classes-note { display: flex; align-items: center; gap: 6px; margin: 10px 0 0; color: var(--muted); font-size: 12.5px; }
+.classes-note .i { width: 15px; height: 15px; }
+
+/* ---------------------------------------------------------------------------
+   A class's screen (and Not in a class): its mark, name and lectures, with
+   Record, Add a recording or transcript, and its menu. */
+
+.class-head { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 16px 18px; margin-bottom: 28px; }
+.class-heading { flex: 1 1 260px; min-width: 0; }
+.class-title { margin: 0; overflow: hidden; font-size: 26px; font-weight: 650; letter-spacing: -0.02em; line-height: 1.2; text-overflow: ellipsis; white-space: nowrap; }
+.class-title:focus-visible { outline: none; }
+.class-title-input {
+  width: min(520px, 100%);
+  height: 38px;
+  margin: -3px 0 -3px -9px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 24px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  outline: none;
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--text) 7%, transparent);
+}
+.class-count { margin: 6px 0 0; color: var(--muted); font-size: 13.5px; }
+.class-help { margin: 4px 0 0; color: var(--muted); font-size: 13.5px; }
+.class-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-left: auto; }
+.class-record {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  height: 44px;
+  padding: 0 22px 0 18px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--ink);
+  color: var(--on-ink);
+  font-size: 14px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: opacity 150ms, transform 120ms var(--ease-out);
+}
+.class-record .record-icon { width: 10px; height: 10px; border-radius: 50%; background: var(--rec); }
+.class-record:hover:not(:disabled) { opacity: 0.88; }
+.class-record:active:not(:disabled) { transform: scale(0.96); }
+.class-record:disabled { opacity: 0.45; cursor: default; }
+.class-upload { height: 44px; padding: 0 16px 0 14px; border-color: var(--line-strong); border-radius: 999px; font-size: 13.5px; }
+.class-upload .i { width: 16px; height: 16px; }
+.class-more { width: 44px; height: 44px; border: 1px solid var(--line-strong); border-radius: 50%; background: var(--surface); color: var(--text-2); }
+.class-more[aria-expanded="true"] { background: var(--sunken); color: var(--text); }
 
 /* ---------------------------------------------------------------------------
    Lecture cards */
@@ -110,7 +322,33 @@ body[data-view="lecture"] .home { display: none; }
 .card:has(.card-open:focus-visible) { outline: 2px solid var(--text); outline-offset: 2px; }
 .card.leaving { pointer-events: none; animation: card-out 200ms var(--ease-in) forwards; }
 
-/* The whole card opens the lecture; Rename and Delete sit on top of it. */
+/* Above the title, the class the lecture is in, or a link to put it in one. */
+.card-class { display: flex; align-items: center; gap: 6px; min-width: 0; height: 20px; margin-bottom: 5px; padding-right: 64px; color: var(--muted); font-size: 12px; font-weight: 500; }
+.card-class:empty { display: none; }
+.card.can-move .card-class { padding-right: 96px; }
+.card-class-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-add {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, var(--text) 45%, transparent);
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.card-add .i { width: 13px; height: 13px; stroke-width: 2.25; }
+.card-add:hover { text-decoration-color: currentColor; }
+.card.with-class .card-title { padding-right: 0; }
+
+/* The whole card opens the lecture; Rename, Change class and Delete sit on top of it. */
 .card-open {
   display: flex;
   flex: 1;
@@ -156,6 +394,15 @@ body[data-view="lecture"] .home { display: none; }
 .card-badge .i { width: 14px; height: 14px; }
 .card-badge[data-kind="warn"] { color: var(--warn-text); }
 .card-badge .spinner { width: 11px; height: 11px; }
+/* The lecture that's recording: red while the microphone is on; paused, or
+   transcribing a file, says so without the red. */
+.card-badge:is([data-kind="live"], [data-kind="paused"], [data-kind="file"]) { gap: 6px; color: var(--muted); font-weight: 500; animation: fade-in 180ms var(--ease-out); }
+.card-badge[data-kind="live"] { color: var(--rec-text); }
+.card-badge .live-dot { width: 8px; height: 8px; }
+.card-badge .idle-dot { width: 8px; height: 8px; border-width: 1.5px; }
+.card-badge .file-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); }
+.card.live-card { border-color: color-mix(in oklab, var(--rec) 40%, var(--line)); }
+.card.live-card:hover { border-color: color-mix(in oklab, var(--rec) 60%, var(--line)); }
 
 .card-actions {
   position: absolute;
@@ -241,12 +488,20 @@ body[data-view="lecture"] .home { display: none; }
 .new-btn:hover:not(:disabled) .i { transform: rotate(90deg); }
 .new-btn:active:not(:disabled) { transform: scale(0.95); }
 .new-btn:disabled { opacity: 0.5; cursor: default; }
+.new-btn-text { display: flex; flex-direction: column; align-items: flex-start; line-height: 1.2; }
+.new-btn-sub { font-size: 11.5px; font-weight: 500; opacity: 0.72; }
+.new-btn:has(.new-btn-sub:not([hidden])) { height: 54px; padding-right: 26px; }
 body[data-view="lecture"] .dock { view-transition-name: dock; }
 
 /* Toasts on the home screen stay clear of New in a narrow window. */
 @media (max-width: 820px) {
   body[data-view="home"] .bottom { padding-bottom: 92px; }
   .home-inner { padding: 28px 20px 132px; }
+}
+/* So does the recording pill, which reaches further right once it opens. */
+@media (max-width: 960px) {
+  body[data-view="home"]:not([data-mode="idle"]) .bottom { padding-bottom: 92px; }
+  body:not([data-mode="idle"]) .home-inner { padding-bottom: 160px; }
 }
 
 /* ---------------------------------------------------------------------------
@@ -268,7 +523,36 @@ body[data-view="lecture"] .dock { view-transition-name: dock; }
   cursor: pointer;
   transition: background-color 150ms, color 150ms, transform 120ms var(--ease-out);
 }
+.back-btn { min-width: 0; }
 .back-btn .i { transition: transform 220ms var(--ease-out); }
+.back-dot { width: 9px; height: 9px; margin: 0 4px 0 2px; }
+.back-label { min-width: 0; max-width: min(260px, 26vw); overflow: hidden; text-overflow: ellipsis; }
+
+/* The lecture's class: a quiet Change class, or an outlined Add to a class. */
+.class-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 36px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 150ms, color 150ms, transform 120ms var(--ease-out);
+}
+.class-btn:hover,
+.class-btn[aria-expanded="true"] { background: var(--sunken); color: var(--text); }
+.class-btn:active { transform: scale(0.96); }
+.class-btn[data-kind="add"] { margin-right: 4px; padding: 0 12px 0 10px; border: 1px solid var(--line-strong); border-radius: 9px; color: var(--text); }
+.class-btn[data-kind="add"] .i { width: 15px; height: 15px; stroke-width: 2; }
+@media (max-width: 640px) {
+  .class-btn[data-kind="change"] .class-btn-label { display: none; }
+}
 .back-btn:hover { background: var(--sunken); color: var(--text); }
 .back-btn:hover .i { transform: translateX(-2px); }
 .back-btn:active { transform: scale(0.95); }
@@ -296,3 +580,155 @@ html.to-home::view-transition-new(root) { animation-name: screen-in-back; }
 @keyframes screen-out { to { opacity: 0; } }
 @keyframes screen-in { from { opacity: 0; transform: translateY(8px); } }
 @keyframes screen-in-back { from { opacity: 0; transform: scale(0.985); } }
+
+/* ---------------------------------------------------------------------------
+   Menus: which class a lecture is in, and a class's own menu */
+
+.popover {
+  position: fixed;
+  z-index: 9;
+  width: 300px;
+  max-width: calc(100vw - 16px);
+  max-height: calc(100vh - 16px);
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  animation: menu-in 160ms var(--ease-out);
+}
+.class-menu { width: 280px; }
+.menu-label { margin: 0; padding: 8px 10px 6px; color: var(--muted); font-size: 12.5px; }
+.menu-items { display: flex; flex-direction: column; }
+.menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+.menu-item:hover { background: var(--sunken); }
+.menu-item:focus-visible { outline-offset: -2px; }
+.menu-item .i { width: 17px; height: 17px; }
+.menu-item .class-dot { width: 12px; height: 12px; }
+.menu-ring { flex: none; width: 12px; height: 12px; border: 1.5px solid var(--muted); border-radius: 50%; }
+.menu-item-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.menu-item .menu-check { width: 18px; height: 18px; stroke-width: 2.25; }
+.menu-item.danger { align-items: flex-start; color: var(--err); }
+.menu-item.danger .i { margin-top: 1px; }
+.menu-item-text { display: flex; flex-direction: column; min-width: 0; }
+.menu-sub { margin-top: 2px; color: var(--muted); font-size: 12.5px; font-weight: 400; line-height: 1.4; }
+.menu-sep { height: 1px; margin: 6px 4px; background: var(--line); }
+.menu-new { padding: 6px 10px 10px; }
+.menu-new-label { display: block; margin-bottom: 6px; font-size: 12.5px; font-weight: 600; }
+.menu-new-row { display: flex; gap: 6px; }
+.menu-input {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  padding: 0 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  outline: none;
+  transition: border-color 150ms;
+}
+.menu-input:focus { border-color: var(--text); }
+.menu-input::placeholder { color: var(--muted); }
+.menu-new .btn { height: 40px; border-radius: 9px; font-weight: 600; }
+.menu-help { margin: 7px 0 0; color: var(--muted); font-size: 12px; line-height: 1.4; }
+.swatches.menu-swatches { flex-wrap: nowrap; gap: 8px; padding: 4px 10px 10px 36px; }
+
+/* ---------------------------------------------------------------------------
+   Color swatches (the New class dialog, and Change color) */
+
+.swatches { display: flex; flex-wrap: wrap; gap: 12px; }
+.swatch {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: var(--class);
+  color: var(--on-class);
+  cursor: pointer;
+  transition: box-shadow 150ms, transform 120ms var(--ease-out);
+}
+.swatch:active { transform: scale(0.92); }
+.swatch input { position: absolute; inset: 0; margin: 0; border-radius: 50%; opacity: 0; cursor: pointer; }
+.swatch .i { width: 18px; height: 18px; stroke-width: 2.5; opacity: 0; }
+.swatch:has(input:checked),
+.swatch[aria-checked="true"] { box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--text); }
+.swatch:has(input:checked) .i,
+.swatch[aria-checked="true"] .i { opacity: 1; }
+.swatch:has(input:focus-visible) { outline: 2px solid var(--text); outline-offset: 5px; }
+.menu-swatches .swatch { width: 28px; height: 28px; }
+.menu-swatches .swatch .i { width: 15px; height: 15px; }
+
+/* ---------------------------------------------------------------------------
+   The New class dialog */
+
+.modal-scrim { position: fixed; inset: 0; z-index: 12; background: var(--scrim); animation: fade-in 200ms; }
+.class-dialog {
+  position: fixed;
+  inset: 0;
+  z-index: 13;
+  width: min(480px, calc(100vw - 32px));
+  height: fit-content;
+  max-height: calc(100vh - 32px);
+  margin: auto;
+  overflow-y: auto;
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow);
+  animation: dialog-in 240ms var(--ease-out);
+}
+.class-dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin: -4px -8px 18px 0; }
+.class-dialog-title { margin: 0; font-size: 19px; font-weight: 650; letter-spacing: -0.01em; }
+.class-dialog .field { margin-bottom: 18px; }
+.class-dialog .field-label { font-weight: 600; }
+.class-name-input { height: 44px; padding: 0 12px; background: var(--surface); font-size: 15px; }
+.field-problem { margin: -12px 0 16px; color: var(--err); font-size: 12.5px; }
+.field-problem:empty { display: none; }
+.class-dialog .swatches { margin-top: 4px; }
+.pick-head { display: flex; align-items: center; gap: 8px; }
+.optional-chip { display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 6px; background: var(--chip); font-size: 11.5px; font-weight: 600; }
+.pick-help { margin: 4px 0 10px; color: var(--muted); font-size: 12.5px; line-height: 1.45; }
+.pick-list {
+  max-height: 236px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+  list-style: none;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+.pick-row label { display: flex; align-items: center; gap: 12px; min-height: 44px; padding: 0 4px; border-bottom: 1px solid var(--line); cursor: pointer; }
+.pick-row input { flex: none; width: 18px; height: 18px; margin: 0; accent-color: var(--ink); cursor: pointer; }
+.pick-title { flex: 1; min-width: 0; overflow: hidden; font-size: 14px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.pick-date { color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+.class-dialog-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 22px; }
+.pick-count { margin-right: auto; color: var(--muted); font-size: 12.5px; }
+.class-dialog-foot .btn { height: 44px; padding: 0 20px; border-radius: 10px; font-size: 14px; }
+.class-dialog-foot .btn.primary { font-weight: 600; }
+
+@keyframes menu-in { from { opacity: 0; transform: translateY(-4px) scale(0.98); } }
+@keyframes dialog-in { from { opacity: 0; transform: translateY(8px) scale(0.98); } }

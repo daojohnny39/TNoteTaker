@@ -1,5 +1,5 @@
 -- TNoteTaker's Supabase project: who may use the Realtime channels, and the
--- table of saved lectures (further down).
+-- tables of saved lectures and their classes (further down).
 --
 -- Each account has one private channel, devices:<user id>, where the copies of
 -- TNoteTaker signed in to it see each other (Presence) and pass the messages
@@ -59,6 +59,8 @@ create table if not exists public.lectures (
   updated_at timestamptz not null default now()
 );
 create index if not exists lectures_user_started on public.lectures (user_id, started_at desc);
+-- The class a lecture is in (the classes table, further down), or null.
+alter table public.lectures add column if not exists class_id uuid;
 alter table public.lectures enable row level security;
 
 drop policy if exists "tnotetaker: own lectures" on public.lectures;
@@ -113,6 +115,14 @@ begin
     new.id := old.id;
     new.user_id := old.user_id;
     before_size := old.size;
+    -- Only its class changed (a move): that isn't a new version, so other
+    -- computers keep their copy of the lecture, and an edit from one that
+    -- saw the version before isn't taken for a clash. They read the class
+    -- from the list.
+    if (new.title, new.started_at, new.duration, new.preview, new.note_count, new.body)
+       is not distinct from (old.title, old.started_at, old.duration, old.preview, old.note_count, old.body) then
+      new.updated_at := old.updated_at;
+    end if;
   else
     -- An upsert of a lecture that's already saved is checked like an update.
     select l.size into before_size from public.lectures l where l.id = new.id;
@@ -136,8 +146,69 @@ create trigger lectures_before_write
 before insert or update on public.lectures
 for each row execute function public.lectures_before_write();
 
-revoke all on public.lectures, public.lecture_quotas from anon;
+-- ---------------------------------------------------------------------------
+-- Classes (src/library.js): the account's classes, which its lectures can be
+-- put in, a row per class that only its own account can read or change.
+-- `color` is one of the app's names for its swatches (indigo, teal...).
+--
+-- A lecture's class_id isn't a foreign key on purpose. Deleting a class leaves
+-- its lectures as they are, and the app shows a lecture whose class is gone
+-- under "Not in a class". With a key, the delete would rewrite every lecture in
+-- the class, and the other computers would download each one again as changed.
+-- A lecture moved into a class that another computer deleted meanwhile also
+-- saves, rather than failing.
+
+create table if not exists public.classes (
+  id uuid primary key,
+  user_id uuid not null default auth.uid() references auth.users (id) on delete cascade,
+  name text not null default '' check (char_length(name) <= 60),
+  color text not null default '' check (char_length(color) <= 20),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create index if not exists classes_user on public.classes (user_id);
+alter table public.classes enable row level security;
+
+drop policy if exists "tnotetaker: own classes" on public.classes;
+create policy "tnotetaker: own classes"
+on public.classes
+for all
+to authenticated
+using ((select auth.uid()) = user_id)
+with check ((select auth.uid()) = user_id);
+
+create or replace function public.classes_before_write()
+returns trigger
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+begin
+  new.updated_at := now();
+  if tg_op = 'UPDATE' then
+    -- A row stays with its class and its account.
+    new.id := old.id;
+    new.user_id := old.user_id;
+  elsif not exists (select 1 from public.classes c where c.id = new.id) then
+    -- A new class (an upsert of one that's already saved is an update): 500 at
+    -- most per account, so the table can't be filled. The app stops at 100.
+    perform pg_advisory_xact_lock(hashtextextended('tnotetaker classes ' || new.user_id::text, 0));
+    if (select count(*) from public.classes c where c.user_id = new.user_id) >= 500 then
+      raise exception 'TNT_TOO_MANY_CLASSES' using errcode = 'P0001';
+    end if;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists classes_before_write on public.classes;
+create trigger classes_before_write
+before insert or update on public.classes
+for each row execute function public.classes_before_write();
+
+revoke all on public.lectures, public.lecture_quotas, public.classes from anon;
 grant select, insert, update, delete on public.lectures to authenticated;
+grant select, insert, update, delete on public.classes to authenticated;
 grant select on public.lecture_quotas to authenticated;
 revoke execute on function public.lecture_quota() from public, anon;
 grant execute on function public.lecture_quota() to authenticated;

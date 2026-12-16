@@ -29,8 +29,10 @@ const path = require('node:path');
 const { createAccount } = require('./account');
 const { createAi } = require('./ai');
 const { SYSTEM_PROMPT: NOTES_SYSTEM_PROMPT } = require('./renderer/notes-core');
+const { passWithoutLoops } = require('./renderer/loops');
 const { createDevices } = require('./devices');
 const { createLibrary } = require('./library');
+const { AFTER_PID, appEnv, macAppBundle, openNewCopy, restartArgs, waitForExit } = require('./relaunch');
 const { collectSpecs } = require('./specs');
 const { createUpdater } = require('./updater');
 const { encodeWav, WavWriter } = require('./wav');
@@ -69,6 +71,10 @@ const startupMuted = process.argv.includes('--mute');
 // Set by the app itself when it restarts after an update or a branch switch.
 const updatedFrom = argValue('--updated-from');
 const switched = process.argv.includes('--switched');
+// The Mac app starts its restarted copy while it's still shutting down (see
+// relaunch.js). This copy waits until the old one is gone, so the two never use
+// the data folder at the same time.
+waitForExit(Number(argValue(AFTER_PID)));
 
 // A second copy on one computer (for trying out offloading) needs its own data
 // folder, so it gets its own sign-in and device id: TNT_USER_DATA=<folder>.
@@ -89,6 +95,7 @@ let account = null; // the TNoteTaker account, created once the app is ready
 let devices = null; // the account's other computers, created once the app is ready
 let library = null; // saved lectures, created once the app is ready
 let servingBlocker = null; // keeps this computer awake while it runs Whisper for another
+let relaunchArgs = null; // the Mac app's restart after an update, opened in will-quit
 let status = {
   state: 'starting',
   message: 'Loading model…',
@@ -126,15 +133,19 @@ function checkForUpdates() {
 }
 
 // Restarts with the same command line, minus the flags that only make sense once.
+// The Mac app opens its new copy once this one has shut down (in will-quit).
 function restartAfterUpdate(from, { switchedBranch = false } = {}) {
-  const args = [];
-  const argv = process.argv.slice(1);
-  for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === '--file' || argv[i] === '--updated-from') i++;
-    else if (argv[i] !== '--mute' && argv[i] !== '--switched') args.push(argv[i]);
-  }
-  app.relaunch({ args: [...args, '--updated-from', from, ...(switchedBranch ? ['--switched'] : [])] });
+  const args = restartArgs(process.argv.slice(1), from, { switched: switchedBranch });
+  if (macAppBundle()) relaunchArgs = args;
+  else app.relaunch({ args });
   app.quit();
+}
+
+// Opens the Mac app's restarted copy through Launch Services. If that fails,
+// app.relaunch() is still better than not coming back at all.
+function openRestartedCopy(args) {
+  const env = appEnv(process.env, app.getPath('userData'));
+  if (!openNewCopy(macAppBundle(), args, { env })) app.relaunch({ args });
 }
 
 async function installUpdate() {
@@ -524,22 +535,29 @@ async function transcribe({ pcm, prompt, final }) {
     throw new Error('Invalid audio chunk.');
   }
 
+  const audio = new Blob([encodeWav(pcm)], { type: 'audio/wav' });
+  const started = performance.now();
+  // Whisper sometimes gets stuck repeating itself; renderer/loops.js keeps that out of the transcript.
+  const run = (context, retries) => inference(audio, context, retries);
+  const { text, looped } = await passWithoutLoops(run, typeof prompt === 'string' ? prompt : '', Boolean(final));
+  return { text, ms: Math.round(performance.now() - started), looped };
+}
+
+async function inference(audio, prompt, retries) {
+  if (!server) throw new Error('whisper-server is not ready.');
   const form = new FormData();
-  form.append('file', new Blob([encodeWav(pcm)], { type: 'audio/wav' }), 'chunk.wav');
+  form.append('file', audio, 'chunk.wav');
   form.append('response_format', 'json');
   form.append('language', LANGUAGE);
-  form.append('prompt', typeof prompt === 'string' ? prompt : '');
+  form.append('prompt', prompt);
   form.append('temperature', '0');
-  // Retrying at higher temperatures fixes garbled output but costs time. Only the
-  // final pass over an utterance gets retries; live previews stay fast.
-  form.append('temperature_inc', final ? '0.2' : '0');
+  form.append('temperature_inc', retries ? '0.2' : '0');
   form.append('suppress_non_speech', 'true');
 
-  const started = performance.now();
   const res = await fetch(`http://127.0.0.1:${server.port}/inference`, { method: 'POST', body: form });
   const body = await res.text();
   if (!res.ok) throw new Error(`whisper-server error ${res.status}: ${body.slice(0, 200)}`);
-  return { text: JSON.parse(body).text ?? '', ms: Math.round(performance.now() - started) };
+  return JSON.parse(body).text ?? '';
 }
 
 function setVoice(patch) {
@@ -652,6 +670,15 @@ function createWindow() {
   });
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event) => event.preventDefault());
+  // A page that crashes or gets killed leaves a blank window with nothing to
+  // click. Load it again, but not over and over if it keeps crashing.
+  const page = win.webContents;
+  let reloadedAt = 0;
+  page.on('render-process-gone', (_event, { reason }) => {
+    if (reason === 'clean-exit' || page.isDestroyed() || Date.now() - reloadedAt < 30_000) return;
+    reloadedAt = Date.now();
+    page.reload();
+  });
   win.on('focus', () => {
     if (Date.now() - lastUpdateCheck > FOCUS_CHECK_GAP) checkForUpdates();
     // Lectures saved on another computer meanwhile; at most once a minute.
@@ -721,9 +748,15 @@ app.whenReady().then(() => {
   ipcMain.handle('library:adopted', (_event, { id, version } = {}) => library.adopted(id, version));
   ipcMain.handle('library:rename', (_event, { id, title } = {}) => library.rename(id, title));
   ipcMain.handle('library:delete', (_event, id) => library.remove(id));
+  ipcMain.handle('library:move', (_event, { ids, classId } = {}) => library.move(ids, classId));
+  ipcMain.handle('library:add-class', (_event, info) => library.addClass(info));
+  ipcMain.handle('library:change-class', (_event, { id, changes } = {}) => library.changeClass(id, changes));
+  ipcMain.handle('library:delete-class', (_event, id) => library.removeClass(id));
   ipcMain.on('library:closing', (event, request) => {
     try {
       for (const id of Array.isArray(request?.remove) ? request.remove : []) library.remove(id);
+      for (const id of Array.isArray(request?.removeClasses) ? request.removeClasses : []) library.removeClass(id);
+      for (const change of Array.isArray(request?.classChanges) ? request.classChanges : []) library.changeClass(change?.id, change?.changes);
       if (request?.save) library.saveNow(request.save);
     } finally {
       event.returnValue = true;
@@ -801,4 +834,6 @@ app.on('will-quit', () => {
   // A recording save still in progress leaves no half-written file behind.
   for (const writer of recordingSaves.values()) writer.abortNow();
   recordingSaves.clear();
+  // Last, so the new copy only starts once this one has saved and stopped everything.
+  if (relaunchArgs) openRestartedCopy(relaunchArgs);
 });

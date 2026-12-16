@@ -115,6 +115,7 @@ class AudioInput {
     this.ctx = null;
     this.source = null;
     this.stream = null;
+    this.micRequest = 0; // bumped by stop() and each open, so a late microphone is let go
   }
 
   async ensureContext() {
@@ -143,9 +144,12 @@ class AudioInput {
     this.ctx = ctx;
   }
 
+  // Resolves to false if it was stopped (or opened again) while the microphone
+  // was opening: that one is let go at once.
   async startMic(deviceId) {
+    const request = ++this.micRequest;
     await this.ensureContext();
-    this.stream = await navigator.mediaDevices.getUserMedia({
+    const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         deviceId: deviceId ? { exact: deviceId } : undefined,
         channelCount: 1,
@@ -154,8 +158,14 @@ class AudioInput {
         autoGainControl: true,
       },
     });
-    this.source = this.ctx.createMediaStreamSource(this.stream);
+    if (request !== this.micRequest) {
+      for (const track of stream.getTracks()) track.stop();
+      return false;
+    }
+    this.stream = stream;
+    this.source = this.ctx.createMediaStreamSource(stream);
     this.source.connect(this.collector);
+    return true;
   }
 
   async startFile(data, { muted, onEnded }) {
@@ -178,7 +188,19 @@ class AudioInput {
     return this.ctx ? this.ctx.currentTime - this.fileStartedAt : 0;
   }
 
+  // Pausing a file stops the context's clock, so it carries on from the same
+  // sample (and filePosition stays put meanwhile).
+  async pauseFile() {
+    await this.ctx?.suspend();
+  }
+
+  async resumeFile() {
+    if (!this.source) throw new Error('it was stopped');
+    await this.ctx.resume();
+  }
+
   stop() {
+    this.micRequest++;
     const source = this.source;
     this.source = null;
     if (source) {
@@ -285,8 +307,10 @@ class Transcriber {
       const speechFrames = this.countSpeech(0, n);
 
       if (!this.running) {
+        // Only what was there when it stopped: audio that came in meanwhile
+        // (Resume right after Pause) is new speech for the next loop.
         if (speechFrames >= MIN_SPEECH_FRAMES) await this.finish(n);
-        this.drop(this.frames);
+        else this.drop(n);
         return;
       }
 
@@ -314,8 +338,8 @@ class Transcriber {
 
       const sincePreview = n - (this.preview ? this.preview.frames : 0);
       if (n >= MIN_PREVIEW_FRAMES && sincePreview >= PREVIEW_EVERY && this.countSpeech(n - sincePreview, n) > 0) {
-        const text = await this.transcribe(n, false);
-        this.preview = { frames: n, text };
+        const { text, looped } = await this.transcribe(n, false);
+        this.preview = { frames: n, text, looped };
         this.transcript.showPreview(cleanText(text), this.droppedFrames / FRAMES_PER_SECOND);
         continue;
       }
@@ -331,10 +355,14 @@ class Transcriber {
     const end = (this.droppedFrames + cut) / FRAMES_PER_SECOND;
     const lastSpeech = this.lastSpeechBefore(cut);
     const p = this.preview;
-    // Reuse the latest preview if it heard every word before the cut and none after it.
-    const reuse = p && p.frames > lastSpeech && this.countSpeech(cut, p.frames) === 0;
+    // Reuse the latest preview if it heard every word before the cut and none after
+    // it, unless Whisper got stuck in a loop there: the final pass's retries may get past it.
+    const reuse = p && !p.looped && p.frames > lastSpeech && this.countSpeech(cut, p.frames) === 0;
     // Both copy their audio before their first await, so drop() can't pull it away.
-    const [text, voice] = await Promise.all([reuse ? p.text : this.transcribe(cut, true), this.voicePrint(0, cut)]);
+    const [text, voice] = await Promise.all([
+      reuse ? p.text : this.transcribe(cut, true).then((pass) => pass.text),
+      this.voicePrint(0, cut),
+    ]);
     this.drop(cut);
 
     const clean = cleanText(text);
@@ -450,17 +478,22 @@ class Transcriber {
     }
   }
 
+  // One pass over frames [0, frames). Resolves to { text, looped }; `looped`
+  // says Whisper got stuck in a loop there (loops.js).
   async transcribe(frames, final) {
     const pcm = toPcm(this.samples.subarray(0, frames * FRAME));
 
     let prompt = this.history.slice(-PROMPT_CHARS);
     if (prompt.length === PROMPT_CHARS) prompt = prompt.slice(prompt.indexOf(' ') + 1);
+    // The computer that runs the pass keeps loops out, but one on an older
+    // version doesn't, so this side checks the prompt and the text too.
+    prompt = Loops.collapseLoops(prompt, { every: true });
 
     // `from` is where the audio starts on the transcript's timeline, in samples.
-    const { text, ms, where } = await engine.transcribe({ stream: this.stream, from: this.droppedFrames * FRAME, pcm, prompt, final });
+    const pass = await engine.transcribe({ stream: this.stream, from: this.droppedFrames * FRAME, pcm, prompt, final });
     this.coveredFrames = this.droppedFrames + frames;
-    this.transcript.passStats(ms, frames / FRAMES_PER_SECOND, where);
-    return text;
+    this.transcript.passStats(pass.ms, frames / FRAMES_PER_SECOND, pass.where);
+    return { text: Loops.collapseLoops(pass.text), looped: pass.looped === true || Loops.hasLoop(pass.text) };
   }
 
   drop(n) {
@@ -1243,6 +1276,8 @@ doc.addEventListener('click', (event) => {
 
 let status = { state: 'starting', message: 'Loading model…' };
 let mode = 'idle'; // 'idle' | 'mic' | 'file'
+let inputPaused = false; // mic or file, paused: the microphone is let go (or the file waits), and Resume carries on
+let tipFor = null; // the pill's button whose word shows over it
 let startingInput = false; // a mic or recording is opening but mode hasn't changed yet
 let changingCode = false; // an update or branch switch was confirmed; the app restarts after it
 let fileName = '';
@@ -1273,6 +1308,9 @@ let currentView = 'home'; // 'home' | 'lecture'
 const newLectureState = () => ({
   id: null,
   title: '', // what the student named it; the automatic name otherwise
+  classId: null, // the class it's in (it may be gone: then it's in none)
+  from: null, // the home screen's place it was opened from (see backPlace())
+  recordWhenReady: false, // Record was pressed on a class before the speech model was ready
   created: new Date(),
   dirty: false, // changed since the last save that worked
   timer: null,
@@ -1345,10 +1383,17 @@ function refreshControls() {
 
   $('dock-live').hidden = mode !== 'mic';
   $('dock-file').hidden = mode !== 'file';
+  document.body.classList.toggle('paused', live && inputPaused);
+  // Pause and Resume take each other's place, and focus goes along.
+  const focused = document.activeElement;
+  $('pause-btn').hidden = !live || inputPaused;
+  $('resume-btn').hidden = !live || !inputPaused;
+  if (focused === $('pause-btn') && inputPaused) $('resume-btn').focus({ preventScroll: true });
+  else if (focused === $('resume-btn') && live && !inputPaused) $('pause-btn').focus({ preventScroll: true });
   $('listening').hidden = !live;
-  $('listening-text').textContent = mode === 'file' ? 'Transcribing…' : 'Listening…';
+  $('listening-text').textContent = inputPaused ? 'Paused' : mode === 'file' ? 'Transcribing…' : 'Listening…';
   if (mode === 'file') $('file-name').textContent = fileName;
-  if (!live) resetWave();
+  if (!live || inputPaused) resetWave();
 
   renderDockStatus();
   renderPlayer();
@@ -1358,7 +1403,8 @@ function refreshControls() {
   renderUpdate();
   renderLoginSettings();
   renderNotesUi();
-  $('new-btn').disabled = codeLocked() || startingInput;
+  renderStartButtons();
+  recordIfWaiting();
 }
 
 // One line of state next to the record button when it isn't recording.
@@ -1480,7 +1526,12 @@ function renderStats() {
 
 function applyStatus(next) {
   status = next;
-  if (next.state === 'error' && mode !== 'idle' && !engineReady()) stopInput();
+  if (next.state === 'error' && mode !== 'idle' && !engineReady()) {
+    // (On the home screen nothing else would say so: the pill just goes.)
+    const what = mode === 'file' ? `Stopped transcribing ${fileName}` : 'Recording stopped';
+    stopInput();
+    showNotice(say(`${what}: the speech engine stopped working. What was transcribed so far is saved.`, `${what}: ${next.message || 'the speech engine stopped.'}`));
+  }
   refreshControls();
   renderEngine();
   playStartupFile();
@@ -1500,15 +1551,19 @@ async function opening(open) {
 
 async function startMic() {
   if (codeLocked() || startingInput || !signedIn()) return;
+  lecture.recordWhenReady = false;
   // The microphone would hear the speakers and transcribe them.
   player.pause();
   showNotice('');
+  let opened;
   try {
-    await opening(() => audio.startMic(micSelect.value));
+    opened = await opening(() => audio.startMic(micSelect.value));
   } catch (err) {
     showNotice(`Couldn't open the microphone: ${err.message}`);
     return;
   }
+  // Stopped while it opened (audio.startMic already let it go).
+  if (!opened) return;
   // Signed out while the microphone was opening: the sign-in screen covers Stop.
   if (!signedIn()) {
     audio.stop();
@@ -1521,16 +1576,20 @@ async function startMic() {
   refreshMics();
 }
 
-// A recording is a lecture of its own: the one on screen is saved and put away first.
-async function startFile(name, data, muted = false) {
+// A recording is a lecture of its own: the one on screen is saved and put away
+// first. It goes in `classId` (null: in none).
+async function startFile(name, data, { muted = false, classId = null } = {}) {
   if (codeLocked() || startingInput || !signedIn()) return;
+  const from = currentView === 'home' ? homePlace : null;
   try {
     const opened = await opening(async () => {
       if (!(await freshLecture(`transcribe ${name}`))) return false;
+      lecture.classId = classId;
+      lecture.from = from;
       showView('lecture');
       player.pause();
       showNotice('');
-      await audio.startFile(data, { muted, onEnded: stopInput });
+      await audio.startFile(data, { muted, onEnded: fileEnded });
       return true;
     });
     if (!opened) return;
@@ -1553,8 +1612,80 @@ function stopInput() {
   audio.stop();
   transcriber.stop();
   mode = 'idle';
+  inputPaused = false;
+  dropResumeProblem();
   level = 0;
   refreshControls();
+}
+
+// Pause: the microphone is let go (its light goes off), or the file waits
+// where it is. What was said so far is finished and gets its notes. Resume
+// carries on in the same lecture; the pause isn't counted, so the times stay
+// in step with the recording.
+let toggledAt = 0; // a second click of a double-click doesn't undo the first
+const justToggled = () => performance.now() - toggledAt < 400;
+let resumeProblem = ''; // the notice a failed Resume left, cleared once it's moot
+
+function dropResumeProblem() {
+  if (resumeProblem && !$('notice').hidden && $('notice-text').textContent === resumeProblem) showNotice('');
+  resumeProblem = '';
+}
+
+function pauseInput() {
+  if (mode === 'idle' || inputPaused || startingInput || justToggled()) return;
+  toggledAt = performance.now();
+  inputPaused = true;
+  if (mode === 'mic') audio.stop();
+  else audio.pauseFile().catch(() => {});
+  transcriber.stop();
+  level = 0;
+  refreshControls();
+  announce(mode === 'file' ? `Paused transcribing ${fileName}` : 'Recording paused');
+}
+
+async function resumeInput() {
+  if (mode === 'idle' || !inputPaused || startingInput || justToggled() || !signedIn()) return;
+  toggledAt = performance.now();
+  const was = mode;
+  let opened;
+  try {
+    opened = await opening(() => (was === 'mic' ? audio.startMic(micSelect.value) : audio.resumeFile().then(() => true)));
+  } catch (err) {
+    // Stopped meanwhile: nothing to say about it any more.
+    if (mode !== was || !inputPaused) return;
+    // It stays paused, with the reason, so it can be tried again.
+    resumeProblem = was === 'mic' ? `Couldn't open the microphone: ${err.message}` : `Couldn't go on with ${fileName}: ${err.message}`;
+    showNotice(resumeProblem);
+    return;
+  }
+  // Stopped (or signed out) meanwhile: a microphone that opened anyway is let
+  // go by audio.startMic (stop() came after it began).
+  if (!opened || mode !== was || !inputPaused) return;
+  inputPaused = false;
+  dropResumeProblem();
+  notesEngine.resume();
+  transcriber.start();
+  refreshControls();
+  announce(was === 'file' ? `Transcribing ${fileName} again` : 'Recording again');
+}
+
+const togglePause = () => (inputPaused ? resumeInput() : pauseInput());
+
+// A file played to its end. On the home screen, say so, since the pill just goes.
+function fileEnded() {
+  const name = fileName;
+  const shown = lecture;
+  stopInput();
+  if (currentView !== 'home') return;
+  toast(`Finished transcribing ${name}`, {
+    action: 'Open',
+    duration: 8000,
+    onAction: () => {
+      if (lecture === shown) showLive();
+      return true;
+    },
+    returnFocus: startButton(),
+  });
 }
 
 async function refreshMics() {
@@ -1579,19 +1710,30 @@ function playStartupFile() {
   if (!startupFile || !engineReady() || !signedIn()) return;
   const { name, data, muted } = startupFile;
   startupFile = null;
-  startFile(name, data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength), muted);
+  startFile(name, data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength), { muted });
 }
 
 recordBtn.addEventListener('click', () => (mode === 'idle' ? startMic() : stopInput()));
-fileBtn.addEventListener('click', () => fileInput.click());
+// A file picked here opens as a new lecture in `fileClass`: the class the
+// student was in when they asked for the picker.
+let fileClass = null;
+function pickFile(classId) {
+  fileClass = classId;
+  fileInput.click();
+}
+fileBtn.addEventListener('click', () => pickFile(classHere()));
 
 micSelect.addEventListener('change', async () => {
   setPrefs({ micId: micSelect.value });
-  if (mode !== 'mic') return;
+  // Paused, the new microphone opens on Resume.
+  if (mode !== 'mic' || inputPaused) return;
   audio.stop();
+  const request = audio.micRequest + 1; // the one startMic() is about to make
   try {
     await audio.startMic(micSelect.value);
   } catch (err) {
+    // Another microphone was picked (or it was paused or stopped) meanwhile.
+    if (audio.micRequest !== request) return;
     showNotice(`Couldn't open that microphone: ${err.message}`);
     stopInput();
   }
@@ -1599,10 +1741,11 @@ micSelect.addEventListener('change', async () => {
 
 fileInput.addEventListener('change', async () => {
   const file = fileInput.files[0];
+  const classId = fileClass;
   fileInput.value = '';
   if (!file) return;
-  if (isTextFile(file)) openTranscript(file.name, await file.text());
-  else startFile(file.name, await file.arrayBuffer());
+  if (isTextFile(file)) openTranscript(file.name, await file.text(), { classId });
+  else startFile(file.name, await file.arrayBuffer(), { classId });
 });
 
 // Splits text longer than `max` at the last space before it.
@@ -1646,15 +1789,18 @@ function parseTranscript(text) {
   return paragraphs;
 }
 
-// Opens a transcript file as a new lecture, and takes notes on it.
-async function openTranscript(name, text) {
+// Opens a transcript file as a new lecture in `classId`, and takes notes on it.
+async function openTranscript(name, text, { classId = null } = {}) {
   if (codeLocked() || startingInput || !signedIn()) return;
   const paragraphs = parseTranscript(text);
   if (!paragraphs.length) {
     showNotice(`${name} has no text in it.`);
     return;
   }
+  const from = currentView === 'home' ? homePlace : null;
   if (!(await opening(() => freshLecture(`open ${name}`)))) return;
+  lecture.classId = classId;
+  lecture.from = from;
   showView('lecture');
   showNotice('');
   transcript.importText(paragraphs, name);
@@ -1754,9 +1900,15 @@ function startPlayback(seconds) {
 }
 
 function playParagraph(paragraph) {
+  playFrom(paragraph.start);
+}
+
+// Plays the recording from `seconds` in the transcript (a paragraph's time, or
+// an announcement's quote on the notes page).
+function playFrom(seconds) {
   if (mode !== 'idle' || startingInput) toast('Stop transcribing to play the recording.');
-  else if (!transcriber.recording.length || paragraph.start < transcript.offset) toast('There’s no recording of this part. Recordings aren’t saved with lectures.');
-  else startPlayback(paragraph.start);
+  else if (!transcriber.recording.length || seconds < transcript.offset) toast('There’s no recording of this part. Recordings aren’t saved with lectures.');
+  else startPlayback(seconds);
 }
 
 function renderPlayer() {
@@ -1961,15 +2113,17 @@ window.addEventListener('drop', async (event) => {
   event.preventDefault();
   document.body.classList.remove('dragging');
   const file = event.dataTransfer.files[0];
-  if (!file || !signedIn()) return;
+  if (!file || !signedIn() || classDialogOpen()) return;
+  // Into the class the student is looking at (or the lecture on screen's class).
+  const classId = classHere();
   if (isTextFile(file)) {
     closeSettings();
-    openTranscript(file.name, await file.text());
+    openTranscript(file.name, await file.text(), { classId });
     return;
   }
   if (!engineReady()) return;
   closeSettings();
-  startFile(file.name, await file.arrayBuffer());
+  startFile(file.name, await file.arrayBuffer(), { classId });
 });
 
 navigator.mediaDevices.addEventListener('devicechange', refreshMics);
@@ -1986,7 +2140,7 @@ let manualCheck = false; // Check now was clicked and hasn't finished
 let checkedAt = 0; // when Check now last confirmed it's up to date
 let updateNoticeShown = false;
 
-const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : /(s|sh|ch|x)$/.test(word) ? 'es' : 's'}`;
 // For a reason that goes mid-sentence. Names like TNoteTaker and GPU keep their capitals.
 const lowerFirst = (text) => text.charAt(0).toLowerCase() + text.slice(1);
 const isTranscribing = () => mode !== 'idle' || transcriber.busy || startingInput;
@@ -2324,6 +2478,7 @@ window.addEventListener('keydown', (event) => {
     closeSettings();
   } else if (event.key === ',' && (event.metaKey || event.ctrlKey)) {
     event.preventDefault();
+    if (classDialogOpen()) return;
     settingsOpen() ? closeSettings() : openSettings();
   }
 });
@@ -3104,6 +3259,17 @@ function notesItems() {
   return items;
 }
 
+// The day the lecture was given, so the notes can turn "Friday" into a date.
+// Recorded here: the day it was recorded. From a file (a transcript, or a
+// recording transcribed later): the day its name gives (lecture-2026-12-07….txt,
+// or a voice memo's "20261207 111241"), or else none, since the day it's
+// opened may be weeks later (the model then leaves dates out).
+function lectureDay() {
+  if (!transcript.source) return transcript.startedAt || lecture.created || new Date();
+  const [, y, m, d] = /(?:^|\D)(20\d\d)-?(\d\d)-?(\d\d)(?!\d)/.exec(transcript.source) || [];
+  return y ? NotesCore.parseDay(`${y}-${m}-${d}`) : '';
+}
+
 // Which AI account writes the notes: the one picked in Settings if it's signed
 // in, or else whichever is (the main process decides the same way).
 function notesAccount() {
@@ -3130,6 +3296,8 @@ const board = new Notes.Board({
   },
   onShowSource: (note) => showSource(note),
   onHoverSource: (note) => markSource(note),
+  onPlayAt: (seconds) => playFrom(seconds),
+  getDay: () => lectureDay(),
   requestEdit: (request) => {
     if (!notesAccount()) return Promise.reject(new Error('sign in to Claude or ChatGPT in Settings first.'));
     return askNotesModel(request);
@@ -3143,6 +3311,7 @@ const notesEngine = new NotesCore.NotesEngine({
   request: askNotesModel,
   getItems: notesItems,
   getOutline: () => board.outline(),
+  getDate: lectureDay,
   onBlock: (block, source) => board.addBlock(block, source),
   timers: window,
 });
@@ -3183,7 +3352,7 @@ function renderNotesUi() {
   } else if (state === 'error') {
     line = say(`Couldn’t reach ${aiAccounts[account].name}. Trying again shortly.`, `${cleanRemoteError(message)} Trying again shortly.`);
   } else if (mode !== 'idle') {
-    line = 'Listening';
+    line = inputPaused ? 'Paused' : 'Listening';
   }
   status.dataset.state = kind;
   status.title = model && notesActive() ? `Notes by ${model}${state === 'error' ? `\n${cleanRemoteError(message)}` : ''}` : '';
@@ -3445,11 +3614,14 @@ $('splitter').addEventListener('keydown', (event) => {
 });
 
 // ---------------------------------------------------------------------------
-// Lectures. The home screen lists every lecture saved to the account and how
-// much room is left; New, or a card, opens the lecture screen, and the back
-// button returns. The lecture on screen saves itself a few seconds after each
-// change. src/library.js keeps the lectures, on this computer and in the
-// account; this part turns the screen into data and back, and draws the list.
+// Lectures. The home screen lists every lecture saved to the account, its
+// classes and how much room is left; a class's tile opens that class, which
+// lists its lectures. New lecture, Record on a class, or a card opens the
+// lecture screen, and the back button goes up one level: to the lecture's
+// class, or to the list. The lecture on screen saves itself a few seconds
+// after each change. src/library.js keeps the lectures and classes, on this
+// computer and in the account; this part turns the screen into data and back,
+// and draws the list.
 
 const SAVE_DELAY = 3000; // a change is saved within this long
 const RETRY_SAVE = 15_000; // after a save fails
@@ -3462,11 +3634,39 @@ let cardsEntered = false; // the cards' entrance plays once per launch
 let openingId = null; // a card whose lecture is loading
 let renaming = null; // { id, input } while a card's name is being changed
 let signedInUser = null; // whose lectures are showing
+const NO_CLASS = 'none';
+// What the home screen shows: null, the list of every lecture and the classes;
+// NO_CLASS, the lectures in no class; or a class's id, that class.
+let homePlace = null;
+const deletingClasses = new Map(); // id → the class, while the toast still offers Undo
+// Lectures being moved: id → the class (or null) they're going to, until the
+// main process has it, so the list doesn't flick back meanwhile.
+const movingTo = new Map();
+const tileEls = new Map(); // class id (or NO_CLASS) → its tile on the home screen
+let tileSignature = '';
+let showAllClasses = false; // past SHOWN_CLASSES, the rest are shown too
+const SHOWN_CLASSES = 6;
+let renamingClass = null; // the class id whose name is being changed
 
 const worthSaving = () => transcript.hasText || board.hasNotes;
 const lectureTitle = () => lecture.title || transcript.displayName() || 'New lecture';
 const lectureLength = () => transcript.paragraphs.reduce((longest, p) => Math.max(longest, paragraphEnd(p)), 0);
 const canAnimate = () => !reducedMotion.matches && typeof document.startViewTransition === 'function';
+
+// The account's classes, without one being deleted (Undo still offered).
+const classList = () => (library.classes || []).filter((c) => !deletingClasses.has(c.id));
+const classById = (id) => (id ? classList().find((c) => c.id === id) || null : null);
+// A lecture's class id as the screen should show it (a move may be on its way).
+const classIdOf = (meta) => (movingTo.has(meta.id) ? movingTo.get(meta.id) : meta.classId) || null;
+// The class a lecture is in, or null: in none, or its class is gone.
+const classOf = (meta) => classById(classIdOf(meta));
+const lectureClass = () => classById(lecture.classId);
+// The class a new lecture goes in from where the student is: the class on
+// screen, or the class of the lecture on screen. None from the list.
+function classHere() {
+  if (currentView === 'lecture') return lectureClass()?.id || null;
+  return homePlace && homePlace !== NO_CLASS ? classById(homePlace)?.id || null : null;
+}
 
 // What the card says under the title: the notes' section headings, or else
 // how the lecture begins.
@@ -3479,6 +3679,8 @@ function lecturePreview() {
 function lectureMeta() {
   return {
     id: lecture.id,
+    // Only a lecture's first save sets its class; moves go through moveLectures().
+    classId: lecture.classId || null,
     title: lectureTitle(),
     startedAt: (transcript.startedAt || lecture.created).toISOString(),
     duration: lectureLength(),
@@ -3594,29 +3796,50 @@ async function freshLecture(action) {
 
 // Before a lecture is put away: stopping a recording, or leaving behind audio
 // that isn't saved (it isn't kept with the lecture), is asked about first.
+// From the home screen (the lecture recording there isn't on screen), it says
+// which lecture it means.
 function confirmLeave(action) {
   const live = mode !== 'idle';
   const audio = transcriber.recording.length > savedSamples;
   if (!live && !audio) return true;
-  const what = mode === 'file' ? `Stop transcribing ${fileName}` : 'Stop recording';
+  const away = currentView !== 'lecture';
+  const name = away ? ` “${lectureTitle()}”` : '';
+  const what =
+    mode === 'file'
+      ? `Stop transcribing ${fileName}`
+      : inputPaused
+        ? `Stop the paused recording${away ? ` of${name}` : ''}`
+        : `Stop recording${name}`;
   const question = live ? `${what} and ${action}?` : `${action.charAt(0).toUpperCase()}${action.slice(1)}?`;
   const detail = audio
-    ? 'The transcript and notes are saved, but the recording isn’t kept with the lecture. To keep it, press Cancel and save it with the audio button above the transcript.'
+    ? away
+      ? `The transcript and notes of${name} are saved, but its recording isn’t kept with the lecture. To keep it, press Cancel, open that lecture and save the recording with the audio button above the transcript.`
+      : 'The transcript and notes are saved, but the recording isn’t kept with the lecture. To keep it, press Cancel and save it with the audio button above the transcript.'
     : 'Everything so far is saved.';
   return window.confirm(`${question}\n\n${detail}`);
 }
 
 // --- Moving between the two screens -------------------------------------------
 
-// Shows the home screen or the lecture screen. A card's title and the top bar's
-// title are one thing moving between them (View Transitions), and New grows
-// into the record controls. Resolves once the new screen is in the page.
-function showView(next, { card = null } = {}) {
-  const animate = canAnimate() && currentView !== next && document.visibilityState === 'visible';
+// Shows the home screen or the lecture screen; `place` says which part of the
+// home screen (see homePlace), and it stays as it was if left out. A card's
+// title and the top bar's title are one thing moving between them (View
+// Transitions), and New lecture grows into the record controls. Resolves once
+// the new screen is in the page.
+function showView(next, { card = null, place } = {}) {
+  const moving = next === 'home' && place !== undefined && place !== homePlace;
+  const animate = canAnimate() && (currentView !== next || moving) && document.visibilityState === 'visible';
+  // Back up a level: from a lecture, or from a class to the list.
+  const up = next === 'home' && (currentView === 'lecture' || (moving && place === null));
   const update = () => {
     const changed = currentView !== next;
+    if (changed) closeMenus({ focus: false });
     currentView = next;
+    if (next === 'home' && place !== undefined) setPlace(place);
     document.body.dataset.view = next;
+    // Under the home screen it's still laid out (home.css), but out of reach.
+    $('workspace').inert = next !== 'lecture';
+    if (next === 'lecture') hideLiveTip();
     if (next === 'home') {
       renderHome();
       if (card && animate) nameForTransition(card);
@@ -3631,10 +3854,11 @@ function showView(next, { card = null } = {}) {
     return Promise.resolve();
   }
   if (next === 'lecture' && card) nameForTransition(card);
-  document.documentElement.classList.toggle('to-home', next === 'home');
+  document.documentElement.classList.toggle('to-home', up);
+  document.documentElement.classList.add('moving');
   const transition = document.startViewTransition(update);
   transition.finished.finally(() => {
-    document.documentElement.classList.remove('to-home');
+    document.documentElement.classList.remove('to-home', 'moving');
     for (const el of document.querySelectorAll('.card-title')) el.style.viewTransitionName = '';
   });
   return transition.updateCallbackDone.catch(() => {});
@@ -3645,32 +3869,264 @@ function nameForTransition(id) {
   if (title && title.isConnected) title.style.viewTransitionName = 'lecture-title';
 }
 
-async function newLecture() {
-  if (codeLocked() || startingInput || !signedIn()) return;
-  if (!(await opening(() => freshLecture('start a new lecture')))) return;
-  await showView('lecture');
-  recordBtn.focus({ preventScroll: true });
-  announce('New lecture');
+// The home screen's place changes: the search and scroll start over.
+function setPlace(place) {
+  if (place === homePlace) return;
+  closeMenus({ focus: false });
+  // A class's name being changed: the change goes (leaving keeps it, since the input's blur saves first).
+  renamingClass = null;
+  $('class-title-input').hidden = true;
+  $('class-title').hidden = false;
+  homePlace = place;
+  document.body.dataset.place = place === null ? 'main' : place === NO_CLASS ? 'none' : 'class';
+  searchText = '';
+  $('search').value = '';
+  listSignature = '';
+  $('home-scroll').scrollTop = 0;
 }
 
-const confirmStop = () =>
-  window.confirm(`${mode === 'file' ? `Stop transcribing ${fileName}` : 'Stop recording'}?\n\nEverything so far is saved.`);
+// Opens a class (or Not in a class, or the list: null), from the home screen.
+async function openPlace(place) {
+  if (currentView === 'home' && place === homePlace) return;
+  await showView('home', { place });
+  const heading = place === null ? $('home-title') : $('class-title');
+  heading.focus({ preventScroll: true });
+  announce(place === null ? 'Your lectures' : place === NO_CLASS ? 'Not in a class' : `Class: ${classById(place)?.name || ''}`);
+}
 
+// A new lecture in `classId` (where it was started from), and with `record`
+// its recording starts at once (if the speech engine is ready).
+async function newLecture({ classId = classHere(), record = false } = {}) {
+  if (codeLocked() || startingInput || !signedIn()) return;
+  const from = currentView === 'home' ? homePlace : null;
+  if (!(await opening(() => freshLecture('start a new lecture')))) return;
+  lecture.classId = classById(classId)?.id || null;
+  lecture.from = from;
+  // (An empty lecture on screen is reused, so an earlier Record's wait is undone.)
+  lecture.recordWhenReady = false;
+  await showView('lecture');
+  recordBtn.focus({ preventScroll: true });
+  const where = lectureClass();
+  announce(where ? `New lecture in ${where.name}` : 'New lecture');
+  if (!record || mode !== 'idle') return;
+  if (engineReady() && !codeLocked()) {
+    startMic();
+  } else if (status.state === 'error' && !link) {
+    toast('The speech engine isn’t working, so this lecture can’t record. Settings → Speech engine says why.', { duration: 8000 });
+  } else {
+    // Right after launch the speech model is still loading: it records once it's ready.
+    lecture.recordWhenReady = true;
+    toast('Recording starts as soon as the speech model is ready.', { duration: 6000 });
+  }
+}
+
+// Record was pressed on a class while the speech model loaded: now it can record.
+function recordIfWaiting() {
+  if (!lecture.recordWhenReady || currentView !== 'lecture' || mode !== 'idle' || startingInput || codeLocked() || !engineReady() || !signedIn()) return;
+  lecture.recordWhenReady = false;
+  // Something else was put in it meanwhile (a file, typed notes): that's the student's call.
+  if (transcript.paragraphs.length || board.hasNotes) return;
+  setTimeout(() => {
+    if (currentView === 'lecture' && mode === 'idle') startMic();
+  }, 0);
+}
+
+// Where back goes from the lecture on screen: its class; Not in a class, for a
+// lecture in none that was opened from there; or the list.
+function backPlace() {
+  const where = lectureClass();
+  if (where) return where.id;
+  return lecture.from === NO_CLASS && classList().length ? NO_CLASS : null;
+}
+
+// The back button: up one level. From a lecture to its class (or to the list
+// if it's in none), and from a class to the list. A recording goes on: the
+// pill at the bottom of the home screen shows it and gets back to it.
 async function goHome() {
-  if (currentView === 'home') return;
-  if (mode !== 'idle') {
-    if (!confirmStop()) return;
-    stopInput();
+  if (currentView === 'home') {
+    const from = homePlace;
+    if (from === null) return;
+    await showView('home', { place: null });
+    const tile = tileEls.get(from)?.querySelector('.tile-open');
+    (tile?.isConnected ? tile : $('home-title')).focus({ preventScroll: true });
+    return;
   }
   // A note still open for editing keeps what was typed.
   commitEdits();
+  closeMenus({ focus: false });
+  lecture.recordWhenReady = false;
   player.pause();
   saveLecture();
   const id = lecture.id && library.lectures.some((l) => l.id === lecture.id) ? lecture.id : null;
-  await showView('home', { card: id });
-  const back = (id && cardEls.get(id)?.querySelector('.card-open')) || $('new-btn');
+  await showView('home', { card: id, place: backPlace() });
+  const back = (id && cardEls.get(id)?.querySelector('.card-open')) || (homePlace ? $('class-title') : $('new-btn'));
   if (back.isConnected) back.focus({ preventScroll: true });
 }
+
+// --- The pill: a lecture recording while the home screen shows --------------------
+//
+// It shows how long it's been recording (or how far a file has got), and on
+// hover or focus opens Pause or Resume, Stop and Open. Its card on the home
+// screen says Recording, Paused or Transcribing. Only one lecture is on the
+// lecture screen at a time, so starting or opening another one still asks to
+// stop this one first (confirmLeave() names it).
+
+// What the pill and the recording lecture's card say. Runs with refreshControls().
+function renderLive() {
+  const pill = $('live');
+  const live = mode !== 'idle';
+  if (!live) {
+    pill.classList.remove('dismissed');
+    hideLiveTip();
+  }
+  const state = inputPaused ? 'Paused' : mode === 'file' ? `Transcribing ${fileName}` : 'Recording';
+  const label = `${state}: “${lectureTitle()}”. Click to open it.`;
+  const status = $('live-status');
+  if (status.title !== label) {
+    status.title = label;
+    status.setAttribute('aria-label', label);
+  }
+  const toggle = $('live-toggle');
+  const word = inputPaused ? 'Resume' : 'Pause';
+  toggle.dataset.tip = word;
+  toggle.setAttribute('aria-label', word);
+  // Not disabled while the microphone reopens (a focused button would lose focus).
+  toggle.setAttribute('aria-disabled', String(startingInput));
+  $('resume-btn').setAttribute('aria-disabled', String(startingInput));
+  if (tipFor === toggle) showLiveTip(toggle);
+  renderLiveCards();
+}
+
+// The recording lecture's card, and one that just stopped, on the home screen.
+function renderLiveCards() {
+  if (currentView !== 'home') return; // renderHome() fills every card on the way back
+  for (const [id, card] of cardEls) {
+    if (!card.isConnected) continue;
+    const kind = card.querySelector('.card-badge').dataset.kind;
+    if (id !== lecture.id && !['live', 'paused', 'file'].includes(kind)) continue;
+    const meta = library.lectures.find((l) => l.id === id);
+    if (meta) fillCard(card, meta);
+  }
+}
+
+// Back to the lecture screen with the lecture in the workspace: the one that's
+// recording, or the one a toast on the home screen is about.
+async function showLive() {
+  if (currentView === 'lecture') return;
+  commitEdits();
+  closeMenus({ focus: false });
+  hideLiveTip();
+  const card = lecture.id && cardEls.get(lecture.id)?.isConnected ? lecture.id : null;
+  await showView('lecture', { card });
+  board.scroller.focus({ preventScroll: true });
+  announce(`Opened ${lectureTitle()}`);
+}
+
+// Where focus goes from a toast on the home screen when it closes.
+const startButton = () => (homePlace && homePlace !== NO_CLASS ? $('class-record') : $('new-btn'));
+
+// Stop, from the pill. Nothing is lost, and the toast's Resume carries on
+// recording the same lecture. A file can't carry on, so that asks first.
+function stopFromPill(event) {
+  if (mode === 'idle') return;
+  if (mode === 'file') {
+    const name = fileName;
+    if (!window.confirm(`Stop transcribing ${name}?\n\nThe rest of the file won’t be transcribed. What’s transcribed so far stays in the lecture.`)) return;
+    if (mode !== 'file' || fileName !== name) return;
+    stopInput();
+    startButton().focus({ preventScroll: true });
+    toast(`Stopped transcribing ${name}`, { returnFocus: startButton() });
+    return;
+  }
+  const shown = lecture;
+  const keyboard = event?.detail === 0;
+  stopInput();
+  // The button that had focus is gone with the pill.
+  if (!keyboard) startButton().focus({ preventScroll: true });
+  toast('Recording stopped', {
+    action: 'Resume',
+    duration: 8000,
+    focus: keyboard,
+    returnFocus: startButton(),
+    onAction: () => {
+      if (lecture !== shown || mode !== 'idle') return true;
+      if (!engineReady()) {
+        toast('The speech engine isn’t ready, so it can’t record right now.', { duration: 6000 });
+        return true;
+      }
+      // Focus goes to the pill that comes back (the start buttons are off while the microphone opens).
+      startMic().then(() => {
+        const lost = document.activeElement === document.body || toastEl.contains(document.activeElement);
+        if (currentView === 'home' && mode !== 'idle' && lost) $('live-status').focus({ preventScroll: true });
+      });
+      return true;
+    },
+  });
+}
+
+// The word over a pill button, the moment it's hovered or focused. The button
+// columns clip while they open, so the word lives on the pill and goes here.
+function showLiveTip(button) {
+  const tip = $('live-tip');
+  if (!tip.offsetParent) return hideLiveTip(); // the pill isn't showing
+  tipFor = button;
+  if (tip.textContent !== button.dataset.tip) tip.textContent = button.dataset.tip;
+  // Centered over the button, measured from the buttons' own start, which stays
+  // put while they open.
+  const from = tip.offsetParent.getBoundingClientRect();
+  const box = button.getBoundingClientRect();
+  tip.style.left = `${Math.round(box.left - from.left + (box.width - tip.offsetWidth) / 2)}px`;
+  tip.classList.add('shown');
+}
+
+function hideLiveTip() {
+  tipFor = null;
+  $('live-tip').classList.remove('shown');
+}
+
+{
+  const pill = $('live');
+  pill.addEventListener('pointerover', (event) => {
+    const button = event.target.closest('.live-btn');
+    if (button) showLiveTip(button);
+    else if (!tipFor?.matches(':focus-visible')) hideLiveTip();
+  });
+  pill.addEventListener('pointerleave', () => {
+    if (!tipFor?.matches(':focus-visible')) hideLiveTip();
+    // A clicked button keeps focus, but its column folds away now: focus goes
+    // to the status, which stays (and, focused from here, doesn't open it).
+    const focused = document.activeElement;
+    // (While the microphone reopens it's about to fold too.)
+    const stays = focused === $('live-toggle') && inputPaused && !startingInput;
+    if (focused?.matches('.live-btn') && !focused.matches(':focus-visible') && !stays) $('live-status').focus({ preventScroll: true });
+  });
+  pill.addEventListener('pointerenter', () => pill.classList.remove('dismissed'));
+  pill.addEventListener('focusin', (event) => {
+    const button = event.target.closest('.live-btn');
+    if (button?.matches(':focus-visible')) showLiveTip(button);
+    else hideLiveTip();
+  });
+  pill.addEventListener('focusout', (event) => {
+    if (pill.contains(event.relatedTarget)) return;
+    hideLiveTip();
+    pill.classList.remove('dismissed');
+  });
+  // Esc folds the buttons away until the pointer or focus comes back.
+  pill.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || pill.classList.contains('dismissed')) return;
+    event.preventDefault();
+    event.stopPropagation();
+    pill.classList.add('dismissed');
+    hideLiveTip();
+    $('live-status').focus({ preventScroll: true });
+  });
+}
+$('live-status').addEventListener('click', showLive);
+$('live-open').addEventListener('click', showLive);
+$('live-toggle').addEventListener('click', togglePause);
+$('live-stop').addEventListener('click', stopFromPill);
+$('pause-btn').addEventListener('click', pauseInput);
+$('resume-btn').addEventListener('click', resumeInput);
 
 // `quiet`: the same lecture reloading with another computer's changes, so the
 // view stays where it was and focus isn't moved.
@@ -3679,11 +4135,15 @@ async function openLecture(id, { quiet = false } = {}) {
   const scrolled = quiet ? { transcript: scroller.scrollTop, notes: board.scroller.scrollTop } : null;
   // Still on the lecture screen behind this one, recording and all, unless
   // another computer has changed it since and nothing here is unsaved.
+  const from = currentView === 'home' ? homePlace : lecture.from ?? null;
   if (id === lecture.id) {
     commitEdits();
-    if (!lecture.stale || lecture.dirty || lecture.pending) {
+    // (One that's recording is never swapped for the account's version.)
+    if (!lecture.stale || lecture.dirty || lecture.pending || isTranscribing()) {
       lecture.stale = false;
+      lecture.from = from;
       await showView('lecture', { card: id });
+      if (!quiet) board.scroller.focus({ preventScroll: true });
       return;
     }
   }
@@ -3714,6 +4174,8 @@ async function openLecture(id, { quiet = false } = {}) {
   }
   lecture.id = id;
   lecture.title = result.meta?.title || '';
+  lecture.classId = movingTo.has(id) ? movingTo.get(id) : result.meta?.classId || null;
+  lecture.from = from;
   lecture.changedAt = result.meta?.changedAt || 0;
   lecture.loading = true;
   lecture.adopting = true;
@@ -3808,7 +4270,7 @@ function deleteLecture(id, { keyboard = false } = {}) {
       cardEls.delete(id);
       if (id === lecture.id && !isTranscribing()) resetWorkspace();
     },
-    returnFocus: $('new-btn'),
+    returnFocus: (currentView === 'lecture' ? lectureClass() : classById(homePlace)) ? $('class-record') : $('new-btn'),
   });
 }
 
@@ -3820,6 +4282,37 @@ function renderTitle() {
   if (button.textContent !== name) button.textContent = name;
   button.setAttribute('aria-label', `${name}. Rename`);
   renderSaveState();
+  renderBack();
+  renderClassButton();
+  renderLive();
+}
+
+// The back button names where it goes: the lecture's class, or Lectures.
+function renderBack() {
+  const place = currentView === 'lecture' ? backPlace() : null;
+  const where = classById(place);
+  const button = $('home-btn');
+  const label = where ? where.name : place === NO_CLASS ? 'Not in a class' : 'Lectures';
+  if ($('back-label').textContent !== label) $('back-label').textContent = label;
+  $('back-dot').hidden = !where;
+  if (where) button.dataset.color = where.color;
+  else delete button.dataset.color;
+  const tip = where ? `Back to ${where.name}` : place === NO_CLASS ? 'Back to the lectures that aren’t in a class' : 'Back to your lectures';
+  button.title = tip;
+  button.setAttribute('aria-label', tip);
+}
+
+// In a lecture's top bar: Change class, or Add to a class if it's in none.
+// Not shown before the account has any class: there's nothing to add to.
+function renderClassButton() {
+  const button = $('class-btn');
+  const where = lectureClass();
+  button.hidden = !classList().length;
+  button.dataset.kind = where ? 'change' : 'add';
+  $('class-btn-icon').setAttribute('href', where ? '#i-notebook' : '#i-plus');
+  $('class-btn-label').textContent = where ? 'Change class' : 'Add to a class';
+  button.title = where ? `In ${where.name}. Move this lecture to another class` : 'Put this lecture in a class';
+  button.setAttribute('aria-label', where ? `Change class. In ${where.name}` : 'Add to a class');
 }
 
 // Next to the title: saved to the account, or only on this computer and why.
@@ -3891,13 +4384,14 @@ $('session-input').addEventListener('keydown', (event) => {
 });
 $('session-input').addEventListener('blur', () => finishTitleEdit(true));
 $('home-btn').addEventListener('click', goHome);
-$('new-btn').addEventListener('click', newLecture);
+$('new-btn').addEventListener('click', () => newLecture());
 deleteBtn.addEventListener('click', async (event) => {
   const id = lecture.id;
   if (!id || deleteBtn.disabled) return;
   if (!library.lectures.some((l) => l.id === id)) await saveLecture();
+  const place = backPlace();
   deleteLecture(id, { keyboard: event.detail === 0 });
-  await showView('home');
+  await showView('home', { place });
 });
 
 // --- The home screen -------------------------------------------------------------
@@ -3928,15 +4422,47 @@ function buildCard(id) {
   const foot = el('div', 'card-foot');
   foot.append(el('span', 'card-size'), el('span', 'card-badge'));
   const actions = el('div', 'card-actions');
-  for (const [kind, iconName] of [['rename', 'i-pen'], ['delete', 'i-trash']]) {
+  for (const [kind, iconName] of [['rename', 'i-pen'], ['move', 'i-notebook'], ['delete', 'i-trash']]) {
     const button = el('button', `icon-btn small card-${kind}-btn`);
     button.type = 'button';
     button.dataset.action = kind;
     button.append(svgIcon(iconName));
     actions.append(button);
   }
-  card.append(open, foot, actions);
+  card.append(el('div', 'card-class'), open, foot, actions);
   return card;
+}
+
+// Above a card's title: its class, or a link to put it in one. Not on a
+// class's own screen (they're all in it), and not before the account has a
+// class (there's nothing to put it in).
+function fillCardClass(card, meta) {
+  const where = classOf(meta);
+  const any = classList().length > 0;
+  const kind = homePlace !== null && homePlace !== NO_CLASS ? '' : where ? 'class' : any ? 'add' : '';
+  const line = card.querySelector('.card-class');
+  const key = `${kind}:${where?.id || ''}:${where?.name || ''}:${where?.color || ''}`;
+  card.classList.toggle('with-class', Boolean(kind));
+  // Change class is on cards in a class; the others have the link.
+  card.classList.toggle('can-move', Boolean(where));
+  card.querySelector('.card-move-btn').hidden = !where;
+  if (line.dataset.key === key) return;
+  line.dataset.key = key;
+  if (kind === 'class') {
+    const dot = el('span', 'class-dot');
+    dot.dataset.color = where.color;
+    const name = el('span', 'card-class-name', where.name);
+    name.title = where.name;
+    line.replaceChildren(dot, name);
+  } else if (kind === 'add') {
+    const add = el('button', 'card-add');
+    add.type = 'button';
+    add.dataset.action = 'move';
+    add.append(svgIcon('i-plus'), el('span', '', 'Add to a class'));
+    line.replaceChildren(add);
+  } else {
+    line.replaceChildren();
+  }
 }
 
 function fillCard(card, meta) {
@@ -3945,11 +4471,23 @@ function fillCard(card, meta) {
   const when = LibraryCore.cardMeta(meta);
   if (metaLine.textContent !== when) metaLine.textContent = when;
   if (preview.textContent !== meta.preview) preview.textContent = meta.preview;
-  card.querySelector('.card-open').setAttribute('aria-label', `${meta.title}, ${when}`);
+  const where = classOf(meta);
+  // The lecture that's recording (or paused) right now.
+  const live = meta.id === lecture.id && mode !== 'idle' ? (inputPaused ? 'paused' : mode === 'file' ? 'file' : 'live') : '';
+  const liveWord = { live: 'Recording', paused: 'Paused', file: 'Transcribing' }[live] || '';
+  card.classList.toggle('live-card', live === 'live');
+  card.querySelector('.card-open').setAttribute(
+    'aria-label',
+    `${meta.title}, ${liveWord ? `${liveWord.toLowerCase()} now, ` : ''}${where && homePlace !== where.id ? `${where.name}, ` : ''}${when}`,
+  );
   card.querySelector('.card-size').textContent = LibraryCore.formatBytes(meta.size);
-  const [rename, remove] = card.querySelectorAll('.card-actions button');
+  fillCardClass(card, meta);
+  const [rename, move, remove] = card.querySelectorAll('.card-actions button');
   rename.title = 'Rename';
   rename.setAttribute('aria-label', `Rename ${meta.title}`);
+  move.title = 'Change class';
+  move.setAttribute('aria-label', `Change class of ${meta.title}`);
+  move.setAttribute('aria-haspopup', 'dialog');
   remove.title = 'Delete';
   remove.setAttribute('aria-label', `Delete ${meta.title}`);
   remove.disabled = meta.id === lecture.id && isTranscribing();
@@ -3957,10 +4495,17 @@ function fillCard(card, meta) {
   const badge = card.querySelector('.card-badge');
   const offline = ['offline', 'unavailable', 'error'].includes(library.sync.state);
   let parts = null;
+  badge.dataset.kind = '';
   if (openingId === meta.id) {
     const spinner = el('i', 'spinner');
     parts = [spinner, el('span', '', 'Opening…')];
     badge.dataset.kind = '';
+    badge.title = '';
+  } else if (live) {
+    const mark = el('span', { live: 'live-dot', paused: 'idle-dot', file: 'file-dot' }[live]);
+    mark.setAttribute('aria-hidden', 'true');
+    parts = [mark, el('span', '', liveWord)];
+    badge.dataset.kind = live;
     badge.title = '';
   } else if (meta.full) {
     parts = [svgIcon('i-cloud-off'), el('span', '', 'Not on your account')];
@@ -3980,21 +4525,49 @@ function fillCard(card, meta) {
 
 function renderHome({ added = null } = {}) {
   renderStorage();
+  renderStartButtons();
   if (currentView !== 'home') return;
+  // The class on screen was deleted (here, or on another computer): back to the list.
+  if (homePlace && homePlace !== NO_CLASS && !classById(homePlace)) {
+    // (Signing out empties the list too; that isn't a delete.)
+    if (library.ready && signedIn() && !deletingClasses.has(homePlace)) {
+      toast('That class was deleted on another computer. Its lectures are in Not in a class.', { duration: 8000 });
+    }
+    setPlace(null);
+  }
+  const classes = classList();
   const all = library.lectures.filter((l) => !deleting.has(l.id));
-  const shown = all.filter((l) => LibraryCore.matches(l, searchText));
-  $('home-count').textContent = all.length ? plural(all.length, 'lecture') : '';
+  const inPlace = (l) => homePlace === null || (classOf(l)?.id || NO_CLASS) === homePlace;
+  const here = all.filter(inPlace);
+  const shown = here.filter((l) => LibraryCore.matches(l, searchText, classOf(l)?.name));
+
+  if (homePlace === null) {
+    const counts = [all.length ? plural(all.length, 'lecture') : '', classes.length ? plural(classes.length, 'class') : ''];
+    $('home-count').textContent = counts.filter(Boolean).join(' · ');
+    renderClasses(classes, all);
+  } else {
+    renderClassHead(here);
+  }
   const searchBox = $('search-box');
-  searchBox.hidden = all.length < 5 && !searchText;
+  searchBox.hidden = here.length < 5 && !searchText;
+  const placeholder = homePlace === null ? 'Search all lectures' : homePlace === NO_CLASS ? 'Search these lectures' : 'Search this class';
+  $('search').placeholder = placeholder;
+  $('search').setAttribute('aria-label', placeholder);
+  // While searching the list, the results come straight under the box. While
+  // it loads, the Classes row stays hidden until the account's classes are
+  // known (a computer new to the account would show it empty).
+  const loading = !library.ready || (['idle', 'syncing'].includes(library.sync.state) && !all.length && !classes.length);
+  $('classes').hidden = Boolean(searchText) || loading;
+  $('all-heading').hidden = !shown.length;
 
   const groups = LibraryCore.groupLectures(shown);
-  const signature = groups.map((g) => `${g.label}:${g.lectures.map((l) => l.id).join(',')}`).join('|');
+  const signature = `${homePlace}|` + groups.map((g) => `${g.label}:${g.lectures.map((l) => l.id).join(',')}`).join('|');
   const list = $('lecture-groups');
   if (signature !== listSignature) {
     listSignature = signature;
     const sections = groups.map((group, g) => {
       const section = el('section', 'lecture-group');
-      const label = el('h2', 'group-label', group.label);
+      const label = el(homePlace === null ? 'h3' : 'h2', 'group-label', group.label);
       label.id = `group-${g}`;
       const cards = el('ul', 'cards');
       cards.setAttribute('aria-labelledby', label.id);
@@ -4026,21 +4599,135 @@ function renderHome({ added = null } = {}) {
   if (!empty.hidden) {
     let state = 'empty';
     let title = 'No lectures yet';
-    let text = 'Press New to record your first lecture. You can also drop a recording or a transcript (.txt) here.';
-    if (searchText && all.length) {
+    let text = 'Press New lecture to record your first lecture. You can also drop a recording or a transcript (.txt) here.';
+    if (searchText && here.length) {
       state = 'search';
       title = 'No matches';
-      text = `No lecture matches “${searchText}”.`;
-    } else if (!library.ready || ['idle', 'syncing'].includes(library.sync.state)) {
+      text = `No lecture ${homePlace === null ? '' : homePlace === NO_CLASS ? 'here ' : 'in this class '}matches “${searchText}”.`;
+    } else if (!library.ready || (['idle', 'syncing'].includes(library.sync.state) && !all.length)) {
       state = 'loading';
       title = 'Looking for your lectures…';
       text = '';
+    } else if (homePlace === NO_CLASS && !all.length) {
+      text = 'New lecture starts one here.';
+    } else if (homePlace === NO_CLASS) {
+      title = 'Nothing here';
+      text = 'Every lecture is in a class. New lecture starts one here.';
+    } else if (homePlace !== null) {
+      text = 'Press Record when class starts, or add a recording or a transcript.';
     }
     empty.dataset.state = state;
     $('home-empty-title').textContent = title;
     $('home-empty-text').textContent = text;
   }
-  $('new-btn').disabled = codeLocked() || startingInput;
+}
+
+// What can start a lecture is off while the app is updating or a lecture is opening.
+function renderStartButtons() {
+  const off = codeLocked() || startingInput;
+  for (const button of [$('new-btn'), $('class-record'), $('class-upload'), ...document.querySelectorAll('.tile-record')]) button.disabled = off;
+  const any = classList().length > 0;
+  $('new-btn-sub').hidden = !any;
+  $('new-btn').title = any ? 'Start a new lecture that isn’t in a class (Ctrl+N)' : 'Start a new lecture (Ctrl+N)';
+}
+
+// The list's Classes row: a tile per class, newest lecture first, then Not in
+// a class. Before the first class, just the heading and New class.
+function renderClasses(classes, all) {
+  const { stats, none } = LibraryCore.classStats(classes, all, (l) => classOf(l)?.id || null);
+  const sorted = LibraryCore.sortClasses(classes, stats);
+  const any = sorted.length > 0;
+  const more = sorted.length > SHOWN_CLASSES;
+  const visible = more && !showAllClasses ? sorted.slice(0, SHOWN_CLASSES) : sorted;
+  const show = $('show-classes');
+  show.hidden = !more;
+  show.textContent = showAllClasses ? 'Show fewer classes' : `Show all ${sorted.length} classes`;
+  show.setAttribute('aria-expanded', String(showAllClasses));
+
+  const ids = any ? [...visible.map((c) => c.id), NO_CLASS] : [];
+  const signature = ids.join(',');
+  if (signature !== tileSignature) {
+    const fresh = tileSignature !== '';
+    tileSignature = signature;
+    $('class-tiles').replaceChildren(
+      ...ids.map((id) => {
+        let tile = tileEls.get(id);
+        if (!tile) {
+          tile = buildTile(id);
+          tileEls.set(id, tile);
+          if (fresh && id !== NO_CLASS) tile.classList.add('added');
+        }
+        return tile;
+      }),
+    );
+    for (const id of tileEls.keys()) if (!ids.includes(id)) tileEls.delete(id);
+  }
+  for (const info of visible) fillTile(tileEls.get(info.id), info, stats.get(info.id));
+  if (any) fillTile(tileEls.get(NO_CLASS), null, none);
+  // The account's database hasn't got classes yet (setup.sql): they're kept here meanwhile.
+  $('classes-note').hidden = !any || library.classesSynced !== false;
+}
+
+function buildTile(id) {
+  const tile = el('li', 'class-tile');
+  tile.dataset.id = id;
+  const open = el('button', 'tile-open');
+  open.type = 'button';
+  const mark = el('span', `class-mark${id === NO_CLASS ? ' none' : ''}`);
+  mark.setAttribute('aria-hidden', 'true');
+  mark.append(svgIcon(id === NO_CLASS ? 'i-inbox' : 'i-notebook'));
+  const text = el('span', 'tile-text');
+  text.append(el('span', 'tile-name'), el('span', 'tile-meta'));
+  open.append(mark, text);
+  tile.append(open);
+  if (id === NO_CLASS) {
+    tile.classList.add('none');
+    tile.append(el('p', 'tile-help', 'Lectures that aren’t in a class. New lecture starts one here.'));
+  } else {
+    const record = el('button', 'tile-record');
+    record.type = 'button';
+    const dot = el('span', 'record-dot');
+    dot.setAttribute('aria-hidden', 'true');
+    record.append(dot, el('span', '', 'Record'));
+    tile.append(record);
+  }
+  return tile;
+}
+
+function fillTile(tile, info, stat) {
+  const name = info ? info.name : 'Not in a class';
+  const meta = info ? LibraryCore.tileMeta(stat) : stat.count ? plural(stat.count, 'lecture') : 'No lectures';
+  const [nameEl, metaEl] = tile.querySelector('.tile-text').children;
+  if (nameEl.textContent !== name) nameEl.textContent = name;
+  if (metaEl.textContent !== meta) metaEl.textContent = meta;
+  const open = tile.querySelector('.tile-open');
+  open.setAttribute('aria-label', `${name}, ${meta}`);
+  open.title = info ? `Open ${name}` : 'Open the lectures that aren’t in a class';
+  if (!info) return;
+  tile.dataset.color = info.color;
+  const record = tile.querySelector('.tile-record');
+  record.title = `Start recording a new lecture in ${name}`;
+  record.setAttribute('aria-label', `Record a new lecture in ${name}`);
+  record.disabled = codeLocked() || startingInput;
+}
+
+// A class's screen (or Not in a class): its mark, name and how much is in it.
+function renderClassHead(here) {
+  const info = homePlace === NO_CLASS ? null : classById(homePlace);
+  const mark = $('class-mark');
+  mark.classList.toggle('none', !info);
+  $('class-mark-icon').setAttribute('href', info ? '#i-notebook' : '#i-inbox');
+  if (info) mark.dataset.color = info.color;
+  else delete mark.dataset.color;
+  const name = info ? info.name : 'Not in a class';
+  const title = $('class-title');
+  if (title.textContent !== name) title.textContent = name;
+  title.title = name;
+  const stat = { count: here.length, duration: here.reduce((sum, l) => sum + (Number(l.duration) || 0), 0) };
+  $('class-count').textContent = info || stat.count ? LibraryCore.classMeta(stat) : 'No lectures';
+  if (!info) return;
+  $('class-record').title = `Start recording a new lecture in ${name}`;
+  $('class-upload').title = `Transcribe a recording, or open a transcript (.txt), as a lecture in ${name}`;
 }
 
 // The storage bar, on the home screen and in Settings → Account.
@@ -4080,6 +4767,8 @@ function renderStorage() {
 function applyLibrary(next) {
   library = next;
   const meta = lecture.id && library.lectures.find((l) => l.id === lecture.id);
+  // The class is the list's (a move made on another computer shows here too).
+  if (meta && !movingTo.has(meta.id)) lecture.classId = meta.classId || null;
   // While a lecture is being put on screen, the list may still describe the
   // version it replaces (a copy made on the way): nothing is followed then.
   const settled = !lecture.loading && !lecture.adopting;
@@ -4199,11 +4888,486 @@ function finishCardRename(save, { focus = false } = {}) {
 $('lecture-groups').addEventListener('click', (event) => {
   const card = event.target.closest('.card');
   if (!card || event.target.closest('.card-rename')) return;
-  const action = event.target.closest('[data-action]')?.dataset.action;
+  const button = event.target.closest('[data-action]');
+  const action = button?.dataset.action;
   if (action === 'rename') startCardRename(card.dataset.id);
+  else if (action === 'move') moveFor?.anchor === button ? closeMenus() : openMoveMenu(card.dataset.id, button);
   else if (action === 'delete') deleteLecture(card.dataset.id, { keyboard: event.detail === 0 });
   else if (event.target.closest('.card-open')) openLecture(card.dataset.id);
 });
+
+$('class-tiles').addEventListener('click', (event) => {
+  const tile = event.target.closest('.class-tile');
+  if (!tile) return;
+  const id = tile.dataset.id;
+  if (event.target.closest('.tile-record')) newLecture({ classId: id, record: true });
+  else if (event.target.closest('.tile-open')) openPlace(id);
+});
+$('show-classes').addEventListener('click', () => {
+  showAllClasses = !showAllClasses;
+  renderHome();
+});
+$('class-record').addEventListener('click', () => newLecture({ classId: homePlace, record: true }));
+$('class-upload').addEventListener('click', () => pickFile(classById(homePlace)?.id || null));
+$('class-btn').addEventListener('click', () => {
+  if (!$('move-menu').hidden && moveFor?.anchor === $('class-btn')) closeMenus();
+  else openMoveMenu(lecture.id, $('class-btn'), { onScreen: true });
+});
+$('new-class-btn').addEventListener('click', (event) => openClassDialog(event.currentTarget));
+$('class-more').addEventListener('click', () => ($('class-menu').hidden ? openClassMenu() : closeMenus()));
+
+// --- Moving lectures between classes ----------------------------------------------
+
+// Puts lectures in a class (null: in none). The list shows it at once; the
+// main process confirms. With `undo`, the toast offers to put them back.
+async function moveLectures(ids, classId, { undo = true, keyboard = false, returnFocus = null } = {}) {
+  const target = classId ? classById(classId) : null;
+  if (classId && !target) return 0;
+  const before = new Map(ids.map((id) => {
+    const meta = library.lectures.find((l) => l.id === id);
+    return [id, meta ? classIdOf(meta) : id === lecture.id ? lecture.classId : null];
+  }));
+  const changed = ids.filter((id) => (classById(before.get(id))?.id || null) !== (target?.id || null));
+  if (!changed.length) return 0;
+  // The lecture on screen: its class goes with its first save, if it has none yet.
+  if (changed.includes(lecture.id)) lecture.classId = target?.id || null;
+  const saved = changed.filter((id) => id);
+  for (const id of saved) movingTo.set(id, target?.id || null);
+  renderHome();
+  renderTitle();
+  if (saved.length) {
+    let result;
+    try {
+      result = await window.tnt.moveLectures(saved, target?.id || null);
+    } catch {
+      result = { ok: false };
+    }
+    for (const id of saved) if (movingTo.get(id) === (target?.id || null)) movingTo.delete(id);
+    if (!result.ok) {
+      toast(changed.length === 1 ? 'Couldn’t move that lecture. Try again.' : 'Couldn’t move those lectures. Try again.', { duration: 6000 });
+      renderHome();
+      renderTitle();
+      return 0;
+    }
+    applyLibrary(library);
+  }
+  if (!undo) return changed.length;
+  // Where they went first: a long name may not fit on the line.
+  const what = changed.length === 1 ? '' : ` ${plural(changed.length, 'lecture')}`;
+  toast(`Moved${what} to ${target ? target.name : 'Not in a class'}`, {
+    action: 'Undo',
+    duration: 8000,
+    focus: keyboard,
+    // (A function: the card it goes back to is the one on screen once the toast shows.)
+    returnFocus: typeof returnFocus === 'function' ? returnFocus() : returnFocus,
+    onAction: () => {
+      // Back where each one was (a class deleted since: in none).
+      const groups = new Map();
+      for (const id of changed) {
+        const back = classById(before.get(id))?.id || null;
+        groups.set(back, [...(groups.get(back) || []), id]);
+      }
+      for (const [back, group] of groups) moveLectures(group, back, { undo: false });
+      announce('Moved back');
+      return true;
+    },
+  });
+  return changed.length;
+}
+
+const titleOf = (id) => library.lectures.find((l) => l.id === id)?.title || (id === lecture.id ? lectureTitle() : 'this lecture');
+
+// Makes a class. Resolves to its id, or null (the toast says why).
+async function createClass(name, color) {
+  const info = { id: crypto.randomUUID(), name, color, createdAt: new Date().toISOString() };
+  let result;
+  try {
+    result = await window.tnt.addClass(info);
+  } catch (err) {
+    result = { ok: false, message: cleanRemoteError(err) };
+  }
+  if (!result.ok) {
+    toast(result.message || 'Couldn’t make the class.', { duration: 8000 });
+    return null;
+  }
+  // The list with it in normally arrives first; if not, it's added here so
+  // the lectures can go in it now. The next list from the main process replaces this.
+  if (!(library.classes || []).some((c) => c.id === result.id)) {
+    library = { ...library, classes: [...(library.classes || []), { ...info, local: true }] };
+  }
+  return result.id;
+}
+
+// --- Menus: which class a lecture is in, and a class's own menu -------------------
+
+let moveFor = null; // { id, anchor, onScreen } while the move menu is open
+let menuReturn = null; // where focus goes when a menu closes
+
+function placePopover(popover, anchor) {
+  popover.style.left = '0px';
+  popover.style.top = '0px';
+  const box = anchor.getBoundingClientRect();
+  // Its layout size: the opening animation scales it, which a bounding box would include.
+  const width = popover.offsetWidth;
+  const height = popover.offsetHeight;
+  const margin = 8;
+  // Under the button, lined up with its nearer edge of the window: a card's
+  // link on the left hangs right from it, the top bar's buttons hang left.
+  const fits = (x) => x >= margin && x + width <= window.innerWidth - margin;
+  const [first, second] = box.left + box.width / 2 < window.innerWidth / 2 ? [box.left, box.right - width] : [box.right - width, box.left];
+  let left = fits(first) ? first : fits(second) ? second : window.innerWidth - width - margin;
+  let top = box.bottom + 6;
+  if (top + height > window.innerHeight - margin && box.top - 6 - height >= margin) top = box.top - 6 - height;
+  popover.style.left = `${Math.max(margin, left)}px`;
+  popover.style.top = `${Math.max(margin, Math.min(top, window.innerHeight - height - margin))}px`;
+}
+
+function closeMenus({ focus = true } = {}) {
+  const open = !$('move-menu').hidden || !$('class-menu').hidden;
+  $('move-menu').hidden = true;
+  $('class-menu').hidden = true;
+  $('class-swatches').hidden = true;
+  $('class-recolor').setAttribute('aria-expanded', 'false');
+  $('class-btn').setAttribute('aria-expanded', 'false');
+  $('class-more').setAttribute('aria-expanded', 'false');
+  for (const button of document.querySelectorAll('.card [aria-expanded="true"]')) button.setAttribute('aria-expanded', 'false');
+  moveFor = null;
+  const back = menuReturn;
+  menuReturn = null;
+  if (open && focus && back?.isConnected && back.checkVisibility()) back.focus({ preventScroll: true });
+}
+
+// The move menu, for lecture `id` (null: the lecture on screen, not saved yet),
+// under `anchor`.
+function openMoveMenu(id, anchor, { onScreen = false } = {}) {
+  closeMenus({ focus: false });
+  const meta = id ? library.lectures.find((l) => l.id === id) : null;
+  const current = onScreen ? lectureClass()?.id || null : meta ? classOf(meta)?.id || null : null;
+  moveFor = { id, anchor, onScreen };
+  menuReturn = anchor;
+  const items = [...[...classList()].sort((a, b) => a.name.localeCompare(b.name)), { id: null, name: 'Not in a class' }];
+  $('move-items').replaceChildren(
+    ...items.map((item) => {
+      const button = el('button', 'menu-item');
+      button.type = 'button';
+      button.dataset.classId = item.id || '';
+      const here = item.id === current;
+      if (here) button.setAttribute('aria-current', 'true');
+      let mark;
+      if (item.id) {
+        mark = el('span', 'class-dot');
+        mark.dataset.color = item.color;
+      } else {
+        mark = el('span', 'menu-ring');
+      }
+      mark.setAttribute('aria-hidden', 'true');
+      const name = el('span', 'menu-item-name', item.name);
+      name.title = item.name;
+      button.append(mark, name);
+      if (here) {
+        const check = svgIcon('i-check');
+        check.classList.add('menu-check');
+        button.append(check);
+      }
+      return button;
+    }),
+  );
+  $('move-new-name').value = '';
+  renderMoveNew();
+  const menu = $('move-menu');
+  menu.hidden = false;
+  anchor.setAttribute('aria-expanded', 'true');
+  placePopover(menu, anchor);
+  (menu.querySelector('[aria-current="true"]') || menu.querySelector('.menu-item')).focus({ preventScroll: true });
+}
+
+function renderMoveNew() {
+  const name = $('move-new-name').value.replace(/\s+/g, ' ').trim();
+  const create = $('move-new-create');
+  create.disabled = !name;
+  create.title = name ? '' : 'Type a name first';
+}
+
+// Where the move menu's lecture goes: a class, or none.
+function moveTo(classId, { keyboard = false } = {}) {
+  const target = moveFor;
+  if (!target) return;
+  closeMenus();
+  const id = target.onScreen ? lecture.id : target.id;
+  if (target.onScreen && !id) {
+    // Not saved yet: its class goes with its first save.
+    lecture.classId = classId;
+    renderTitle();
+    const where = classById(classId);
+    announce(where ? `This lecture goes in ${where.name}` : 'This lecture is in no class');
+    return;
+  }
+  const card = () => {
+    const open = cardEls.get(id)?.querySelector('.card-open');
+    return open?.isConnected && open.checkVisibility() ? open : null;
+  };
+  const back = () => (target.onScreen ? $('class-btn') : card() || (homePlace === null ? $('home-title') : $('class-title')));
+  moveLectures([id], classId, { keyboard, returnFocus: back });
+  // Its card's link became its class, or the card left the list on screen:
+  // focus goes to the card, or else stays on the screen.
+  if (!document.activeElement || document.activeElement === document.body) {
+    const open = card();
+    if (open) open.focus({ preventScroll: true });
+    else focusHere();
+  }
+}
+
+// The heading of the screen showing (a class's, or the list's), or Record on a lecture.
+function focusHere() {
+  const target = currentView === 'lecture' ? recordBtn : homePlace === null ? $('home-title') : $('class-title');
+  target.focus({ preventScroll: true });
+}
+
+$('move-items').addEventListener('click', (event) => {
+  const item = event.target.closest('.menu-item');
+  if (item) moveTo(item.dataset.classId || null, { keyboard: event.detail === 0 });
+});
+$('move-new-name').addEventListener('input', renderMoveNew);
+$('move-new').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const name = $('move-new-name').value.replace(/\s+/g, ' ').trim().slice(0, LibraryCore.MAX_CLASS_NAME);
+  if (!name || !moveFor) return;
+  // A class with that name already: the lecture goes in it.
+  const existing = LibraryCore.sameName(classList(), name);
+  if (existing) {
+    moveTo(existing.id);
+    return;
+  }
+  const target = moveFor;
+  $('move-new-create').disabled = true;
+  const id = await createClass(name, LibraryCore.nextColor(classList()));
+  if (!id || moveFor !== target) {
+    renderMoveNew();
+    return;
+  }
+  moveTo(id);
+});
+
+// A class's menu: Rename, Change color, Delete class.
+function openClassMenu() {
+  const info = classById(homePlace);
+  if (!info) return;
+  closeMenus({ focus: false });
+  menuReturn = $('class-more');
+  $('class-menu-dot').dataset.color = info.color;
+  const count = library.lectures.filter((l) => !deleting.has(l.id) && classOf(l)?.id === info.id).length;
+  $('class-delete-help').textContent = !count
+    ? 'It has no lectures.'
+    : count === 1
+      ? 'Its lecture is kept. It goes to Not in a class.'
+      : `Its ${count} lectures are kept. They go to Not in a class.`;
+  $('class-swatches').replaceChildren(
+    ...LibraryCore.CLASS_COLORS.map((color) => {
+      const swatch = el('button', 'swatch');
+      swatch.type = 'button';
+      swatch.dataset.color = color.id;
+      swatch.setAttribute('role', 'menuitemradio');
+      swatch.setAttribute('aria-checked', String(color.id === info.color));
+      swatch.setAttribute('aria-label', color.name);
+      swatch.title = color.name;
+      swatch.append(svgIcon('i-check'));
+      return swatch;
+    }),
+  );
+  const menu = $('class-menu');
+  menu.hidden = false;
+  $('class-more').setAttribute('aria-expanded', 'true');
+  placePopover(menu, $('class-more'));
+  $('class-rename').focus({ preventScroll: true });
+}
+
+$('class-rename').addEventListener('click', () => {
+  closeMenus({ focus: false });
+  startClassRename();
+});
+$('class-recolor').addEventListener('click', () => {
+  const swatches = $('class-swatches');
+  swatches.hidden = !swatches.hidden;
+  $('class-recolor').setAttribute('aria-expanded', String(!swatches.hidden));
+  placePopover($('class-menu'), $('class-more'));
+  if (!swatches.hidden) (swatches.querySelector('[aria-checked="true"]') || swatches.firstElementChild).focus({ preventScroll: true });
+});
+$('class-swatches').addEventListener('click', (event) => {
+  const swatch = event.target.closest('.swatch');
+  const info = classById(homePlace);
+  if (!swatch || !info) return;
+  closeMenus();
+  if (swatch.dataset.color === info.color) return;
+  window.tnt.changeClass(info.id, { color: swatch.dataset.color }).catch(() => {});
+  const name = LibraryCore.CLASS_COLORS.find((c) => c.id === swatch.dataset.color)?.name || '';
+  announce(`${info.name} is ${name.toLowerCase()} now`);
+});
+$('class-delete').addEventListener('click', (event) => {
+  const keyboard = event.detail === 0;
+  closeMenus({ focus: false });
+  deleteClass(homePlace, { keyboard });
+});
+
+// Arrow keys move through a menu's items; Escape closes it; Tab out of the
+// move menu closes it too.
+for (const menu of [$('move-menu'), $('class-menu')]) {
+  menu.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeMenus();
+      return;
+    }
+    if (event.key === 'Tab') {
+      // Tabbing out of either end closes it, back on its button (the menu sits
+      // at the end of the page, so focus would go somewhere unrelated).
+      const stops = [...menu.querySelectorAll('button:not(:disabled), input')].filter((item) => item.checkVisibility());
+      const edge = event.shiftKey ? stops[0] : stops.at(-1);
+      if (document.activeElement === edge || !menu.contains(document.activeElement)) {
+        event.preventDefault();
+        closeMenus();
+      }
+      return;
+    }
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key) || event.target.matches('input')) return;
+    const items = [...menu.querySelectorAll('.menu-item, .swatch')].filter((item) => item.checkVisibility());
+    const at = items.indexOf(document.activeElement);
+    let next = at;
+    if (event.key === 'ArrowDown') next = at + 1 >= items.length ? 0 : at + 1;
+    else if (event.key === 'ArrowUp') next = at <= 0 ? items.length - 1 : at - 1;
+    else next = event.key === 'Home' ? 0 : items.length - 1;
+    event.preventDefault();
+    items[next]?.focus({ preventScroll: true });
+  });
+  menu.addEventListener('focusout', (event) => {
+    if (menu.hidden || menu.contains(event.relatedTarget) || event.relatedTarget === null) return;
+    closeMenus({ focus: false });
+  });
+}
+// Escape also works when focus fell to the page (a click on a menu's or the
+// dialog's blank part).
+window.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape' || event.defaultPrevented) return;
+  if (classDialogOpen()) {
+    event.preventDefault();
+    closeClassDialog();
+  } else if (!$('move-menu').hidden || !$('class-menu').hidden) {
+    event.preventDefault();
+    closeMenus();
+  }
+});
+// A click anywhere else closes a menu; so does scrolling or resizing the window.
+document.addEventListener('pointerdown', (event) => {
+  const menu = [$('move-menu'), $('class-menu')].find((m) => !m.hidden);
+  if (!menu || menu.contains(event.target)) return;
+  if (menuReturn?.contains(event.target)) return; // its button toggles it
+  closeMenus({ focus: false });
+}, true);
+window.addEventListener('resize', () => closeMenus({ focus: false }));
+$('home-scroll').addEventListener('scroll', () => {
+  if (!$('move-menu').hidden || !$('class-menu').hidden) closeMenus({ focus: false });
+}, { passive: true });
+
+// --- A class's name, color and deletion ------------------------------------------
+
+function startClassRename() {
+  const info = classById(homePlace);
+  if (!info) return;
+  renamingClass = info.id;
+  const input = $('class-title-input');
+  input.value = info.name;
+  $('class-title').hidden = true;
+  input.hidden = false;
+  input.focus();
+  input.select();
+}
+
+// What the class name input holds, if it's a change to save: { id, name }.
+function classRenameValue() {
+  const input = $('class-title-input');
+  const info = input.hidden ? null : classById(renamingClass);
+  const name = input.value.replace(/\s+/g, ' ').trim().slice(0, LibraryCore.MAX_CLASS_NAME);
+  if (!info || !name || name === info.name) return null;
+  if (LibraryCore.sameName(classList().filter((c) => c.id !== info.id), name)) return null;
+  return { id: info.id, name };
+}
+
+function finishClassRename(save) {
+  const input = $('class-title-input');
+  if (input.hidden) return;
+  const id = renamingClass;
+  renamingClass = null;
+  const hadFocus = document.activeElement === input;
+  input.hidden = true;
+  $('class-title').hidden = false;
+  const info = classById(id);
+  const name = input.value.replace(/\s+/g, ' ').trim().slice(0, LibraryCore.MAX_CLASS_NAME);
+  if (save && info && name && name !== info.name) {
+    const other = LibraryCore.sameName(classList().filter((c) => c.id !== id), name);
+    if (other) {
+      toast(`You already have a class called “${other.name}”.`, { duration: 6000 });
+    } else {
+      info.name = name; // shown at once; the main process confirms
+      window.tnt.changeClass(id, { name }).catch(() => {});
+      announce(`Renamed to ${name}`);
+    }
+  }
+  renderHome();
+  if (hadFocus) $('class-title').focus({ preventScroll: true });
+}
+
+$('class-title-input').addEventListener('keydown', (event) => {
+  if (event.isComposing) return;
+  if (event.key === 'Enter') finishClassRename(true);
+  else if (event.key === 'Escape') {
+    event.stopPropagation();
+    finishClassRename(false);
+  }
+});
+$('class-title-input').addEventListener('blur', () => finishClassRename(true));
+
+// Deleting a class asks nothing, like a lecture: it goes from the list, its
+// lectures go to Not in a class, and the toast offers Undo until it closes.
+function deleteClass(id, { keyboard = false } = {}) {
+  const info = classById(id);
+  if (!info) return;
+  const count = library.lectures.filter((l) => !deleting.has(l.id) && classOf(l)?.id === id).length;
+  deletingClasses.set(id, info);
+  if (currentView === 'home' && homePlace === id) {
+    // From the keyboard, focus is on the toast's Undo (below), and stays there.
+    showView('home', { place: null }).then(() => keyboard || $('home-title').focus({ preventScroll: true }));
+  } else {
+    renderHome();
+  }
+  renderTitle();
+  // The fact first: a long name could push it off the line.
+  const kept = !count ? '' : count === 1 ? ' Its lecture is kept.' : ` Its ${count} lectures are kept.`;
+  toast(`Class deleted.${kept}`, {
+    action: 'Undo',
+    duration: 8000,
+    focus: keyboard,
+    onAction: () => {
+      deletingClasses.delete(id);
+      tileSignature = '';
+      renderHome();
+      renderTitle();
+      announce('Class restored');
+      return true;
+    },
+    onClose: () => {
+      // Undone, or another account signed in meanwhile.
+      if (deletingClasses.get(id) !== info) return;
+      // Hidden until the main process has deleted it, so it doesn't flick back.
+      window.tnt
+        .deleteClass(id)
+        .catch(() => {})
+        .finally(() => {
+          if (deletingClasses.get(id) === info) deletingClasses.delete(id);
+        });
+    },
+    returnFocus: $('new-class-btn'),
+  });
+}
 
 $('search').addEventListener('input', () => {
   searchText = $('search').value.trim();
@@ -4217,8 +5381,124 @@ $('search').addEventListener('keydown', (event) => {
   renderHome();
 });
 
+// --- New class ----------------------------------------------------------------------
+
+let classDialogReturn = null; // the button that opened the dialog
+const classDialogOpen = () => !$('class-dialog').hidden;
+
+function openClassDialog(opener) {
+  if (!signedIn() || classDialogOpen()) return;
+  closeMenus({ focus: false });
+  if (classList().length >= 100) {
+    toast('You can have up to 100 classes. Delete one you don’t need first.', { duration: 6000 });
+    return;
+  }
+  classDialogReturn = opener || null;
+  $('class-name').value = '';
+  $('class-name-problem').textContent = '';
+  const picked = LibraryCore.nextColor(classList());
+  $('class-colors').replaceChildren(
+    ...LibraryCore.CLASS_COLORS.map((color) => {
+      const swatch = el('label', 'swatch');
+      swatch.dataset.color = color.id;
+      swatch.title = color.name;
+      const input = el('input', '');
+      input.type = 'radio';
+      input.name = 'class-color';
+      input.value = color.id;
+      input.checked = color.id === picked;
+      input.setAttribute('aria-label', color.name);
+      swatch.append(input, svgIcon('i-check'));
+      return swatch;
+    }),
+  );
+  // The lectures in no class, newest first, none ticked.
+  const loose = library.lectures
+    .filter((l) => !deleting.has(l.id) && !classOf(l))
+    .sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt));
+  $('class-pick').hidden = !loose.length;
+  $('pick-list').replaceChildren(
+    ...loose.map((meta) => {
+      const row = el('li', 'pick-row');
+      const label = el('label', '');
+      const box = el('input', '');
+      box.type = 'checkbox';
+      box.value = meta.id;
+      const title = el('span', 'pick-title', meta.title);
+      title.title = meta.title;
+      label.append(box, title, el('span', 'pick-date', LibraryCore.shortDate(Date.parse(meta.startedAt) || 0)));
+      row.append(label);
+      return row;
+    }),
+  );
+  $('pick-list').scrollTop = 0;
+  renderClassDialog();
+  $('class-dialog-scrim').hidden = false;
+  $('class-dialog').hidden = false;
+  $('app').inert = true;
+  holdToast('class-dialog', true);
+  $('class-name').focus();
+}
+
+function closeClassDialog() {
+  if (!classDialogOpen()) return;
+  $('class-dialog').hidden = true;
+  $('class-dialog-scrim').hidden = true;
+  $('app').inert = !signedIn() || settingsOpen();
+  holdToast('class-dialog', false);
+  const back = classDialogReturn;
+  classDialogReturn = null;
+  if (back?.isConnected && back.checkVisibility()) back.focus({ preventScroll: true });
+}
+
+// The count beside Create class, and whether it can be pressed.
+function renderClassDialog() {
+  const name = $('class-name').value.replace(/\s+/g, ' ').trim();
+  const other = LibraryCore.sameName(classList(), name);
+  $('class-name-problem').textContent = other ? `You already have a class called “${other.name}”.` : '';
+  $('class-name').setAttribute('aria-invalid', String(Boolean(other)));
+  $('class-create').disabled = !name || Boolean(other);
+  const boxes = [...$('pick-list').querySelectorAll('input')];
+  const ticked = boxes.filter((b) => b.checked).length;
+  $('pick-count').textContent = boxes.length ? `${ticked} of ${plural(boxes.length, 'lecture')} ticked` : '';
+}
+
+$('class-name').addEventListener('input', renderClassDialog);
+$('pick-list').addEventListener('change', renderClassDialog);
+$('class-dialog-close').addEventListener('click', closeClassDialog);
+$('class-cancel').addEventListener('click', closeClassDialog);
+$('class-dialog-scrim').addEventListener('click', closeClassDialog);
+$('class-dialog').addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  event.preventDefault();
+  event.stopPropagation();
+  closeClassDialog();
+});
+$('class-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if ($('class-create').disabled) return;
+  const name = $('class-name').value.replace(/\s+/g, ' ').trim().slice(0, LibraryCore.MAX_CLASS_NAME);
+  const color = $('class-colors').querySelector('input:checked')?.value || LibraryCore.nextColor(classList());
+  const ticked = [...$('pick-list').querySelectorAll('input:checked')].map((b) => b.value);
+  $('class-create').disabled = true;
+  const id = await createClass(name, color);
+  if (!id) {
+    renderClassDialog();
+    return;
+  }
+  closeClassDialog();
+  const moved = ticked.length ? await moveLectures(ticked, id, { undo: false }) : 0;
+  tileEls.get(id)?.classList.add('added');
+  toast(moved ? `Made “${name}”, with ${plural(moved, 'lecture')} in it` : `Made “${name}”. Press Record on it when class starts.`);
+});
+
 // A new account on this computer (or the first sign-in): its own lectures, from the home screen.
 function syncLibraryUser() {
+  // Signed out: nothing stays open under the sign-in screen.
+  if (!signedIn()) {
+    closeClassDialog();
+    closeMenus({ focus: false });
+  }
   const id = signedIn() ? login.user?.id || null : signedInUser;
   if (id === signedInUser) {
     // Signed back in: what changed meanwhile is saved now.
@@ -4227,35 +5507,46 @@ function syncLibraryUser() {
   }
   const switching = signedInUser !== null;
   signedInUser = id;
+  closeClassDialog();
+  closeMenus({ focus: false });
   if (!switching) return;
   resetWorkspace();
   deleting.clear();
+  deletingClasses.clear();
+  movingTo.clear();
   cardEls.clear();
+  tileEls.clear();
   listSignature = '';
-  showView('home');
+  tileSignature = '';
+  showAllClasses = false;
+  showView('home', { place: null });
 }
 
 // Ctrl/Cmd+N starts a new lecture from either screen.
 window.addEventListener('keydown', (event) => {
   if (event.key.toLowerCase() !== 'n' || !(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey) return;
-  if (!signedIn() || settingsOpen()) return;
+  if (!signedIn() || settingsOpen() || classDialogOpen()) return;
   event.preventDefault();
   newLecture();
 });
 
 // The window is closing: whatever changed since the last save is saved now,
-// and lectures deleted with Undo still offered are deleted.
+// and lectures and classes deleted with Undo still offered are deleted.
 window.addEventListener('beforeunload', () => {
   commitEdits();
   clearTimeout(lecture.timer);
-  const request = { remove: [...deleting.keys()], save: null };
+  const request = { remove: [...deleting.keys()], removeClasses: [...deletingClasses.keys()], classChanges: [], save: null };
+  // A class's name still being typed: saved with the rest, since an invoke
+  // sent now might not arrive.
+  const renamed = classRenameValue();
+  if (renamed) request.classChanges.push({ id: renamed.id, changes: { name: renamed.name } });
   // Also when a save is still on its way: this one lands first and wins.
   if ((lecture.dirty || lecture.pending) && !lecture.paused && signedIn() && (worthSaving() || lecture.id)) {
     if (!lecture.id) lecture.id = crypto.randomUUID();
     const save = { meta: lectureMeta(), data: lectureData() };
     if (lecture.pending || JSON.stringify(save) !== lecture.lastSaved) request.save = save;
   }
-  if (request.save || request.remove.length) window.tnt.closingLectures(request);
+  if (request.save || request.remove.length || request.removeClasses.length || request.classChanges.length) window.tnt.closingLectures(request);
 });
 
 // ---------------------------------------------------------------------------
@@ -4266,25 +5557,47 @@ const waveBars = Array.from({ length: WAVE_BARS }, () => document.createElement(
 $('wave').append(...waveBars);
 const waveLevels = new Array(WAVE_BARS).fill(0);
 
+// The pill's level bars (on the home screen) show the same levels.
+const liveBars = Array.from({ length: WAVE_BARS }, () => document.createElement('span'));
+$('live-level').append(...liveBars);
+const RING = 2 * Math.PI * 6.5; // the pill's progress ring for a file
+
 function resetWave() {
   waveLevels.fill(0);
-  for (const bar of waveBars) bar.style.transform = '';
+  for (const bar of [...waveBars, ...liveBars]) bar.style.transform = '';
+}
+
+// The pill's time: recorded time, or for a file how far it's got of how long.
+function setLiveTime(time, of = '') {
+  for (const el of document.querySelectorAll('.live-time')) if (el.textContent !== time) el.textContent = time;
+  // Paused, a file shows only where it is.
+  const total = of && !inputPaused ? `/ ${of}` : '';
+  if ($('live-of').textContent !== total) $('live-of').textContent = total;
 }
 
 setInterval(() => {
   const shown = Math.min(1, Math.sqrt(level) * 2.2);
   level *= 0.6;
-  if (mode !== 'idle') {
+  if (mode !== 'idle' && !inputPaused) {
     waveLevels.push(shown);
     waveLevels.shift();
-    waveLevels.forEach((v, i) => (waveBars[i].style.transform = `scaleY(${(0.2 + v * 0.8).toFixed(3)})`));
+    waveLevels.forEach((v, i) => {
+      const scale = `scaleY(${(0.2 + v * 0.8).toFixed(3)})`;
+      waveBars[i].style.transform = scale;
+      liveBars[i].style.transform = scale;
+    });
   }
   if (mode === 'mic') {
-    $('timer').textContent = formatTime(transcript.offset + transcriber.elapsedSeconds);
+    const time = formatTime(transcript.offset + transcriber.elapsedSeconds);
+    $('timer').textContent = time;
+    setLiveTime(time);
   } else if (mode === 'file') {
     const position = Math.min(audio.filePosition, audio.fileDuration || 0);
-    $('progress-fill').style.transform = `scaleX(${audio.fileDuration ? (position / audio.fileDuration).toFixed(4) : 0})`;
+    const fraction = audio.fileDuration ? position / audio.fileDuration : 0;
+    $('progress-fill').style.transform = `scaleX(${fraction.toFixed(4)})`;
     $('file-time').textContent = `${formatTime(position)} / ${formatTime(audio.fileDuration)}`;
+    setLiveTime(formatTime(position), formatTime(audio.fileDuration));
+    for (const ring of document.querySelectorAll('.live-ring .done')) ring.style.strokeDashoffset = (RING * (1 - fraction)).toFixed(2);
   }
   if (showingStats()) {
     const lag = transcriber.lagSeconds();

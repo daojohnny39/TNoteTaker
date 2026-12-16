@@ -17,7 +17,7 @@
 //   audio (binary): Uint32 stream, Uint32 first sample, then 16-bit PCM
 //   to the host (JSON): { t: 'hello', v } and
 //     { t: 'transcribe', id, stream, from, to, prompt, final } (samples [from, to))
-//   back (JSON): { t: 'hello', v }, { t: 'result', id, text, ms } or
+//   back (JSON): { t: 'hello', v }, { t: 'result', id, text, ms, looped } or
 //     { t: 'error', id, message, missing } (missing: send the whole utterance again)
 //
 // Uplink and HostAudio need no DOM or WebRTC, so test/remote.test.js runs them under Node.
@@ -291,7 +291,7 @@
     }
 
     // One pass over `pcm`, samples [from, from + pcm.length) of `stream`.
-    // Passes run one at a time, in order. Resolves to { text, ms }.
+    // Passes run one at a time, in order. Resolves to { text, ms, looped } (see loops.js).
     transcribe(request) {
       const run = this.queue.then(() => this.pass(request));
       this.queue = run.catch(() => {});
@@ -310,7 +310,9 @@
         }
         this.uplink.sent(stream, from, to);
         const reply = await this.ask({ t: 'transcribe', stream, from, to, prompt, final: Boolean(final) });
-        if (reply.t === 'result') return { text: typeof reply.text === 'string' ? reply.text : '', ms: Math.round(performance.now() - started) };
+        if (reply.t === 'result') {
+          return { text: typeof reply.text === 'string' ? reply.text : '', ms: Math.round(performance.now() - started), looped: reply.looped === true };
+        }
         // The host lost the start of the utterance: send all of it again, once.
         if (reply.missing && attempt === 0) {
           this.uplink.reset();
@@ -498,8 +500,8 @@
         return;
       }
       try {
-        const { text, ms } = await this.transcribe(pcm, msg.prompt, msg.final === true);
-        this.send(peer, { t: 'result', id: msg.id, text, ms });
+        const { text, ms, looped } = await this.transcribe(pcm, msg.prompt, msg.final === true);
+        this.send(peer, { t: 'result', id: msg.id, text, ms, looped: looped === true });
       } catch (err) {
         this.send(peer, { t: 'error', id: msg.id, message: err.message || 'Whisper failed.' });
       }

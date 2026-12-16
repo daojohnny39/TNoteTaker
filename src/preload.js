@@ -65,6 +65,11 @@ contextBridge.exposeInMainWorld('tnt', {
   adoptedLecture: (id, version) => ipcRenderer.invoke('library:adopted', { id, version }),
   renameLecture: (id, title) => ipcRenderer.invoke('library:rename', { id, title }),
   deleteLecture: (id) => ipcRenderer.invoke('library:delete', id),
+  // Classes, and which one each lecture is in (classId null: none).
+  moveLectures: (ids, classId) => ipcRenderer.invoke('library:move', { ids, classId }),
+  addClass: (info) => ipcRenderer.invoke('library:add-class', info),
+  changeClass: (id, changes) => ipcRenderer.invoke('library:change-class', { id, changes }),
+  deleteClass: (id) => ipcRenderer.invoke('library:delete-class', id),
   // The window is closing: saved before it goes, so this one waits for the answer.
   closingLectures: (request) => ipcRenderer.sendSync('library:closing', request),
 });

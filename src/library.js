@@ -14,6 +14,17 @@
 // takes in the table (title, preview and body, plus a fixed amount per row),
 // the same sum the table's trigger makes; the trigger also refuses a save that
 // would go over the account's allowance.
+//
+// The account's classes sync the same way, in the `classes` table: changes
+// land here first and upload next, and the last one uploaded wins. A lecture's
+// class is its card's `classId`, set when it's first saved (the class it was
+// started in) and changed only by move(), never by a save. A move uploads only
+// the lecture's class_id, so it can't write over (or make a copy of) a version
+// another computer saved meanwhile. Deleting a class leaves its lectures'
+// classId as it was; the window shows a lecture whose class is gone under
+// "Not in a class" (see supabase/setup.sql for why). On an account whose
+// database doesn't have the classes yet (setup.sql not run since), lectures
+// still sync; classes and moves wait on this computer until it does.
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -29,7 +40,15 @@ const ROW_BYTES = 256; // what every row counts for besides its text; the same i
 const MAX_BODY = 8 * 1024 * 1024; // base64 characters; the table allows the same
 const MAX_TITLE = 200;
 const MAX_PREVIEW = 300;
-const LIST_COLUMNS = 'id,title,started_at,duration,preview,note_count,size,updated_at';
+const MAX_CLASS_NAME = 60; // the table allows the same
+const MAX_CLASSES = 100; // per account; the table allows more, for computers racing to add one
+const LIST_COLUMNS = 'id,title,started_at,duration,preview,note_count,size,updated_at,class_id';
+// The same, on an account whose database has no class_id yet.
+const OLD_LIST_COLUMNS = LIST_COLUMNS.replace(',class_id', '');
+const CLASS_COLUMNS = 'id,name,color,created_at,updated_at';
+// A swatch's name (renderer/library-core.js has the list). Any short word is
+// kept, so a color added later survives a computer that doesn't know it yet.
+const COLOR = /^[a-z]{1,20}$/;
 const PAGE = 1000; // rows per request; Supabase returns at most 1000
 const UPLOAD_DELAY = 8000; // after a save; a lecture in progress uploads this often at most
 const RETRY_DELAYS = [5000, 15_000, 60_000, 300_000];
@@ -51,6 +70,9 @@ const text = (value, max) =>
   typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max) : '';
 const number = (value) => (typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : 0);
 const isoDate = (value) => (typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value).toISOString() : null);
+// A class's id, or null for none.
+const classIdOf = (value) => (ID.test(String(value)) ? String(value).toLowerCase() : null);
+const colorOf = (value) => (typeof value === 'string' && COLOR.test(value) ? value : 'indigo');
 
 // What a lecture's card needs, from the renderer. null if it isn't a lecture.
 function cleanMeta(meta) {
@@ -62,11 +84,14 @@ function cleanMeta(meta) {
     duration: number(meta.duration),
     preview: text(meta.preview, MAX_PREVIEW),
     noteCount: Math.floor(number(meta.noteCount)),
+    classId: classIdOf(meta.classId),
   };
 }
 
+// A row from the account. Without a class_id column (setup.sql not run since
+// classes), it has no classId, so merging it leaves this computer's as it is.
 function fromRow(row) {
-  return {
+  const meta = {
     id: String(row.id).toLowerCase(),
     title: text(row.title, MAX_TITLE) || 'Untitled lecture',
     startedAt: isoDate(row.started_at) || new Date(0).toISOString(),
@@ -76,6 +101,31 @@ function fromRow(row) {
     size: Math.floor(number(row.size)),
     serverUpdatedAt: String(row.updated_at || ''),
   };
+  if ('class_id' in row) meta.classId = classIdOf(row.class_id);
+  return meta;
+}
+
+// A class from the renderer: null if it isn't one.
+function cleanClass(info) {
+  if (!info || typeof info !== 'object' || !ID.test(String(info.id))) return null;
+  const name = text(info.name, MAX_CLASS_NAME);
+  if (!name) return null;
+  return {
+    id: String(info.id).toLowerCase(),
+    name,
+    color: colorOf(info.color),
+    createdAt: isoDate(info.createdAt) || new Date().toISOString(),
+  };
+}
+
+function classFromRow(row) {
+  return {
+    id: String(row.id).toLowerCase(),
+    name: text(row.name, MAX_CLASS_NAME) || 'Untitled class',
+    color: colorOf(row.color),
+    createdAt: isoDate(row.created_at) || new Date(0).toISOString(),
+    serverUpdatedAt: String(row.updated_at || ''),
+  };
 }
 
 // What went wrong talking to the account, in a word the home screen can act on.
@@ -83,7 +133,8 @@ function classify(error) {
   const code = String(error?.code || '');
   const words = `${code} ${error?.message || error || ''} ${error?.details || ''}`;
   if (/TNT_STORAGE_FULL/.test(words)) return 'full';
-  if (['PGRST205', 'PGRST202', '42P01', '42883'].includes(code) || /Could not find the (table|function)|relation .* does not exist/i.test(words)) return 'unavailable';
+  // A table, column or function setup.sql makes isn't there: it hasn't been run.
+  if (['PGRST205', 'PGRST204', 'PGRST202', '42P01', '42703', '42883'].includes(code) || /Could not find the (table|function|'[^']*' column)|(relation|column) .* does not exist/i.test(words)) return 'unavailable';
   return /fetch failed|failed to fetch|network|ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|timed? ?out|JWT/i.test(words) ? 'offline' : 'error';
 }
 
@@ -104,6 +155,9 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
   let running = null; // the sync under way
   let again = false; // another sync was asked for while one ran
   let failures = 0;
+  // Whether the account's database has the classes (setup.sql run since they
+  // came). Found out again each time the list is read.
+  let classesOk = true;
   const gone = new Set(); // deleted here this session: a save still on its way is dropped
   const chains = new Map(); // id -> the save under way, so saves land in order
   const written = new Map(); // id -> sequence number of the last body written
@@ -131,17 +185,35 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
           changedAt: Math.floor(number(meta.changedAt)),
           copiedTo: ID.test(String(meta.copiedTo)) ? meta.copiedTo : undefined,
           replaced: meta.replaced === true,
+          // Moved to another class, and the account doesn't have that yet.
+          classDirty: meta.classDirty === true,
+          classRev: Math.floor(number(meta.classRev)),
           sent: Array.isArray(meta.sent) ? meta.sent.filter((h) => typeof h === 'string').slice(-5) : [],
           full: meta.full === true,
         };
       }
+      const classes = {};
+      for (const [id, info] of Object.entries(saved.classes || {})) {
+        const clean = cleanClass(info);
+        if (!clean || clean.id !== id) continue;
+        classes[id] = {
+          ...clean,
+          rev: Math.floor(number(info.rev)),
+          dirty: info.dirty === true,
+          onServer: info.onServer === true,
+          serverUpdatedAt: String(info.serverUpdatedAt || ''),
+        };
+      }
+      const ids = (list) => (Array.isArray(list) ? list : []).filter((id) => ID.test(id));
       return {
         quota: number(saved.quota) || DEFAULT_QUOTA,
         lectures,
-        deleted: (Array.isArray(saved.deleted) ? saved.deleted : []).filter((id) => ID.test(id)),
+        deleted: ids(saved.deleted),
+        classes,
+        deletedClasses: ids(saved.deletedClasses),
       };
     } catch {
-      return { quota: DEFAULT_QUOTA, lectures: {}, deleted: [] };
+      return { quota: DEFAULT_QUOTA, lectures: {}, deleted: [], classes: {}, deletedClasses: [] };
     }
   }
 
@@ -161,7 +233,7 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
   // --- what the window sees ----------------------------------------------------
 
   function status() {
-    if (!index) return { ready: false, lectures: [], used: 0, quota: DEFAULT_QUOTA, sync };
+    if (!index) return { ready: false, lectures: [], classes: [], classesSynced: true, used: 0, quota: DEFAULT_QUOTA, sync };
     const lectures = Object.values(index.lectures).map((m) => ({
       id: m.id,
       title: m.title,
@@ -169,6 +241,8 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
       duration: m.duration,
       preview: m.preview,
       noteCount: m.noteCount,
+      // Its class's id, or null. The class may be gone (deleted): then it's in none.
+      classId: m.classId || null,
       size: m.size,
       // Not on the account yet (offline, not set up, or no room).
       local: m.dirty || !m.onServer,
@@ -179,10 +253,23 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
       copiedTo: m.copiedTo || null,
     }));
     const used = lectures.reduce((sum, m) => sum + m.size, 0);
-    return { ready: true, lectures, used, quota: index.quota, sync };
+    const classes = Object.values(index.classes).map((c) => ({
+      id: c.id,
+      name: c.name,
+      color: c.color,
+      createdAt: c.createdAt,
+      local: c.dirty || !c.onServer,
+    }));
+    // classesSynced: false while the account's database hasn't got classes, so
+    // they (and moves) stay on this computer for now.
+    return { ready: true, lectures, classes, classesSynced: classesOk, used, quota: index.quota, sync };
   }
 
-  const emit = () => onChange?.(status());
+  let classesShown = true; // the classesSynced the window last heard
+  const emit = () => {
+    classesShown = classesOk;
+    onChange?.(status());
+  };
 
   function setSync(state, message = '') {
     if (sync.state === state && sync.message === message) return;
@@ -208,6 +295,9 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     const before = index.lectures[id];
     const meta = {
       ...clean,
+      // The class it was started in; after that, only move() changes it, so a
+      // save sent before a move can't put it back.
+      classId: before ? before.classId || null : clean.classId,
       size: sizeOf(clean.title, clean.preview, packed.length),
       rev: (before?.rev || 0) + 1,
       dirty: true,
@@ -219,6 +309,8 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
       replaced: before?.replaced === true,
       sent: before?.sent || [],
       full: false,
+      classDirty: before?.classDirty === true,
+      classRev: before?.classRev || 0,
     };
     index.lectures[id] = meta;
     writeIndex();
@@ -309,6 +401,80 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     return { ok: true };
   }
 
+  // Puts lectures in a class (classId null: in none). Each waits for a save of
+  // it under way, so a lecture saved for the first time just now moves too.
+  async function move(ids, classId) {
+    if (!index || !Array.isArray(ids)) return { ok: false };
+    const target = classId == null ? null : classIdOf(classId);
+    if (classId != null && !target) return { ok: false };
+    const forUser = user;
+    const moved = [];
+    const wanted = [...new Set(ids.map((id) => String(id).toLowerCase()).filter((id) => ID.test(id)))];
+    await Promise.all(wanted.map((id) => inOrder(id, () => {
+      const meta = user === forUser ? index?.lectures[id] : null;
+      if (!meta || gone.has(id)) return;
+      moved.push(id);
+      if ((meta.classId || null) === target) return;
+      // Only the class goes up (uploadMove()), not the lecture as this computer has it.
+      meta.classId = target;
+      meta.classRev = (meta.classRev || 0) + 1;
+      meta.classDirty = true;
+    })));
+    if (user !== forUser || !index) return { ok: false };
+    if (moved.length) {
+      writeIndex();
+      emit();
+      later(0);
+    }
+    return { ok: true, moved };
+  }
+
+  // --- classes ---------------------------------------------------------------------
+
+  function addClass(info) {
+    if (!index) return { ok: false, message: 'Sign in to make classes.' };
+    const clean = cleanClass(info);
+    if (!clean) return { ok: false, message: 'A class needs a name.' };
+    if (index.classes[clean.id]) return { ok: true, id: clean.id };
+    if (Object.keys(index.classes).length >= MAX_CLASSES) {
+      return { ok: false, message: `You can have up to ${MAX_CLASSES} classes. Delete one you don’t need first.` };
+    }
+    index.deletedClasses = index.deletedClasses.filter((x) => x !== clean.id);
+    index.classes[clean.id] = { ...clean, rev: 1, dirty: true, onServer: false, serverUpdatedAt: '' };
+    writeIndex();
+    emit();
+    later(0);
+    return { ok: true, id: clean.id };
+  }
+
+  // Renames a class or changes its color ({ name, color }; either may be left out).
+  function changeClass(id, changes) {
+    const info = index?.classes[String(id).toLowerCase()];
+    if (!info || !changes || typeof changes !== 'object') return { ok: false };
+    const name = changes.name === undefined ? info.name : text(changes.name, MAX_CLASS_NAME);
+    const color = changes.color === undefined ? info.color : colorOf(changes.color);
+    if (!name) return { ok: false };
+    if (name === info.name && color === info.color) return { ok: true };
+    Object.assign(info, { name, color, dirty: true });
+    info.rev++;
+    writeIndex();
+    emit();
+    later(0);
+    return { ok: true };
+  }
+
+  // Deletes a class. Its lectures stay as they are, in no class now.
+  function removeClass(id) {
+    const key = String(id).toLowerCase();
+    if (!index || !ID.test(key)) return { ok: false };
+    if (!index.deletedClasses.includes(key)) index.deletedClasses.push(key);
+    delete index.classes[key];
+    writeIndex();
+    emit();
+    later(0);
+    return { ok: true };
+  }
+
   function remove(id) {
     if (!index || !ID.test(String(id))) return { ok: false };
     gone.add(id);
@@ -342,7 +508,20 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     if (!packed) {
       const client = getClient();
       if (!client || !meta.onServer) return { ok: false, message: 'This lecture isn’t on this computer, and your account can’t be reached right now.' };
-      const { data, error } = await client.from('lectures').select(`${LIST_COLUMNS},body`).eq('id', id).maybeSingle();
+      const ask = (withClasses) => client.from('lectures').select(`${withClasses ? LIST_COLUMNS : OLD_LIST_COLUMNS},body`).eq('id', id).maybeSingle();
+      // Decided by what this request asked for, not by classesOk later: a
+      // list running meanwhile may change that.
+      const withClasses = classesOk;
+      let { data, error } = await ask(withClasses);
+      if (error && withClasses && classify(error) === 'unavailable') {
+        // Maybe the account's database has no class_id yet: asked again without it.
+        const again = await ask(false);
+        if (!again.error && user === forUser && index) {
+          classesOk = false;
+          emit();
+        }
+        ({ data, error } = again);
+      }
       if (user !== forUser || !index) return { ok: false, message: '' };
       if (error) {
         return {
@@ -364,7 +543,7 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
       if (current && !current.dirty) {
         try {
           writeAtomic(bodyFile(id), packed);
-          Object.assign(current, fromRow(data), { hasBody: true });
+          takeRemote(current, fromRow(data), { hasBody: true });
           writeIndex();
           emit();
         } catch {
@@ -429,14 +608,83 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     });
   }
 
+  // The account's lectures, with their class_id. If its database hasn't got
+  // that column yet, they're read again without it (withClasses: false).
   async function listAll(client) {
     const rows = [];
+    let withClasses = true;
     for (let from = 0; ; from += PAGE) {
-      const { data, error } = await client.from('lectures').select(LIST_COLUMNS).order('started_at', { ascending: false }).order('id').range(from, from + PAGE - 1);
+      const columns = withClasses ? LIST_COLUMNS : OLD_LIST_COLUMNS;
+      const { data, error } = await client.from('lectures').select(columns).order('started_at', { ascending: false }).order('id').range(from, from + PAGE - 1);
+      if (error && withClasses && classify(error) === 'unavailable') {
+        withClasses = false;
+        rows.length = 0;
+        from = -PAGE;
+        continue;
+      }
       if (error) throw error;
       rows.push(...data);
-      if (data.length < PAGE) return rows;
+      if (data.length < PAGE) return { rows, withClasses };
     }
+  }
+
+  // The account's classes, or null if its database hasn't got them yet.
+  async function listClasses(client) {
+    const { data, error } = await client.from('classes').select(CLASS_COLUMNS).order('created_at').order('id').range(0, PAGE - 1);
+    if (error && classify(error) === 'unavailable') return null;
+    if (error) throw error;
+    return data;
+  }
+
+  // The account's classes, folded into this computer's. A class changed here
+  // and not yet uploaded keeps this computer's name and color.
+  function mergeClasses(rows) {
+    const seen = new Set();
+    for (const row of rows) {
+      if (!ID.test(String(row.id))) continue;
+      const remote = classFromRow(row);
+      seen.add(remote.id);
+      if (index.deletedClasses.includes(remote.id)) continue;
+      const local = index.classes[remote.id];
+      if (!local) {
+        index.classes[remote.id] = { ...remote, rev: 0, dirty: false, onServer: true };
+      } else if (local.dirty) {
+        local.onServer = true;
+      } else {
+        Object.assign(local, remote, { onServer: true });
+      }
+    }
+    for (const [id, local] of Object.entries(index.classes)) {
+      if (seen.has(id) || !local.onServer) continue;
+      // Deleted on another computer. Changed here since: it goes back up.
+      if (local.dirty) local.onServer = false;
+      else delete index.classes[id];
+    }
+  }
+
+  async function uploadClass(client, id) {
+    const info = index.classes[id];
+    const rev = info.rev;
+    const { data, error } = await client
+      .from('classes')
+      .upsert({ id, name: info.name, color: info.color, created_at: info.createdAt }, { onConflict: 'id' })
+      .select('updated_at');
+    if (error) throw error;
+    const current = index?.classes[id];
+    if (!current) return; // deleted meanwhile; its delete follows
+    current.onServer = true;
+    current.serverUpdatedAt = String(data?.[0]?.updated_at || current.serverUpdatedAt);
+    if (current.rev === rev) current.dirty = false;
+    writeIndex();
+    emit();
+  }
+
+  // A lecture's card as the account has it, over this computer's. A move made
+  // here and not yet uploaded stays.
+  function takeRemote(local, remote, extra) {
+    const moved = local.classDirty ? local.classId : undefined;
+    Object.assign(local, remote, extra);
+    if (local.classDirty) local.classId = moved;
   }
 
   // The account's list, folded into this computer's.
@@ -449,15 +697,22 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
       if (gone.has(remote.id) || index.deleted.includes(remote.id)) continue;
       const local = index.lectures[remote.id];
       if (!local) {
-        index.lectures[remote.id] = { ...remote, rev: 0, dirty: false, onServer: true, hasBody: false, changedAt: 0, full: false };
+        index.lectures[remote.id] = { classId: null, ...remote, rev: 0, dirty: false, onServer: true, hasBody: false, changedAt: 0, full: false };
         continue;
       }
+      // Its first upload went through unanswered while the account had no
+      // classes (or has the column only since): its class is still to go up.
+      if (!local.onServer && local.classId && !remote.classId) local.classDirty = true;
       local.onServer = true;
+      // Its class, as the account has it: a move on another computer doesn't
+      // make a new version (setup.sql), so it's read here, unless a move made
+      // here is still to go up.
+      if (!local.classDirty && 'classId' in remote) local.classId = remote.classId;
       // Changes made here win; they upload next.
       if (local.dirty || local.serverUpdatedAt === remote.serverUpdatedAt) continue;
       // Changed on another computer since this one last saw it. A screen here
       // may still show the old version; its saves become a copy (route()).
-      Object.assign(local, remote, { hasBody: false, changedAt: Date.now(), replaced: true, sent: [] });
+      takeRemote(local, remote, { hasBody: false, changedAt: Date.now(), replaced: true, sent: [] });
       dropBody(remote.id);
     }
     for (const [id, local] of Object.entries(index.lectures)) {
@@ -493,6 +748,9 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
       replaced: false,
       sent: [],
       full: false,
+      // Its class goes up with it. The original keeps a move made here too.
+      classDirty: false,
+      classRev: 0,
     };
     Object.assign(meta, { dirty: false, hasBody: false, copiedTo: copyId, changedAt: Date.now(), sent: [] });
     writeIndex();
@@ -500,9 +758,45 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     later(0, { list: true });
   }
 
+  // Changes a few of a lecture's columns on the account (its name, its class)
+  // and sends nothing else, so what another computer saved meanwhile isn't
+  // written over. `same`: the account had the version this computer last saw,
+  // so the reply's updated_at is this computer's version now. Otherwise the
+  // change still goes in, and the next list brings that version here.
+  async function patch(client, id, fields) {
+    const seen = index.lectures[id].serverUpdatedAt;
+    if (seen) {
+      const { data, error } = await client.from('lectures').update(fields).eq('id', id).eq('updated_at', seen).select('size,updated_at');
+      if (error) throw error;
+      if (data?.length) return { saved: data[0], same: true };
+    }
+    const { data, error } = await client.from('lectures').update(fields).eq('id', id).select('size,updated_at');
+    if (error) throw error;
+    return { saved: data?.[0] || null, same: false };
+  }
+
+  // A lecture moved to another class, and nothing else changed here: only its class goes up.
+  async function uploadMove(client, id) {
+    const classRev = index.lectures[id].classRev;
+    const { saved, same } = await patch(client, id, { class_id: index.lectures[id].classId || null });
+    const current = index?.lectures[id];
+    if (!current) return; // deleted meanwhile
+    if (saved && same) current.serverUpdatedAt = String(saved.updated_at || '');
+    if (current.classRev === classRev) current.classDirty = false;
+    writeIndex();
+    emit();
+  }
+
   async function upload(client, id) {
     const meta = index.lectures[id];
     const rev = meta.rev;
+    const classRev = meta.classRev || 0;
+    // Its class goes up with it when it's this computer's to send: a lecture
+    // new to the account, or one moved here. Otherwise the account's class
+    // stands (another computer may have moved it).
+    const ownClass = meta.classDirty || !meta.onServer;
+    const withClass = classesOk && ownClass;
+    if (!meta.hasBody) return uploadName(client, id, { rev, classRev, withClass });
     const row = {
       id,
       title: meta.title,
@@ -511,21 +805,18 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
       preview: meta.preview,
       note_count: meta.noteCount,
     };
+    if (withClass) row.class_id = meta.classId || null;
     // Over the account's copy only if it's still the one this computer last saw.
-    const guarded = meta.hasBody && meta.onServer && Boolean(meta.serverUpdatedAt);
+    const guarded = meta.onServer && Boolean(meta.serverUpdatedAt);
     let request;
+    row.body = fs.readFileSync(bodyFile(id)).toString('base64');
     if (guarded) {
-      row.body = fs.readFileSync(bodyFile(id)).toString('base64');
       // What was sent, in case the reply is lost but the update went through.
       meta.sent = [...(meta.sent || []), hashOf(row.body)].slice(-5);
       writeIndex();
       request = client.from('lectures').update(row).eq('id', id).eq('updated_at', meta.serverUpdatedAt);
-    } else if (meta.hasBody) {
-      row.body = fs.readFileSync(bodyFile(id)).toString('base64');
-      request = client.from('lectures').upsert(row, { onConflict: 'id' });
     } else {
-      // Renamed without its body on this computer: only the card changes.
-      request = client.from('lectures').update(row).eq('id', id);
+      request = client.from('lectures').upsert(row, { onConflict: 'id' });
     }
     const { data, error } = await request.select('size,updated_at');
     const current = index?.lectures[id];
@@ -562,9 +853,41 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
       current.sent = [];
       current.serverUpdatedAt = String(saved.updated_at || '');
       if (current.rev === rev) current.size = Math.floor(number(saved.size)) || current.size;
+      // Its class went with it; or, without classes on the account yet, it goes once they are.
+      if (withClass && current.classRev === classRev) current.classDirty = false;
+      else if (ownClass && !classesOk && current.classId) current.classDirty = true;
     }
     current.full = false;
     if (current.rev === rev) current.dirty = false;
+    writeIndex();
+    emit();
+    return 'ok';
+  }
+
+  // Renamed (or moved too) without its body on this computer: only its name
+  // (and class) go up.
+  async function uploadName(client, id, { rev, classRev, withClass }) {
+    const fields = { title: index.lectures[id].title };
+    if (withClass) fields.class_id = index.lectures[id].classId || null;
+    let result;
+    try {
+      result = await patch(client, id, fields);
+    } catch (err) {
+      if (classify(err) !== 'full' || !index?.lectures[id]) throw err;
+      index.lectures[id].full = true;
+      writeIndex();
+      emit();
+      return 'full';
+    }
+    const current = index?.lectures[id];
+    if (!current) return 'ok';
+    if (result.saved && result.same) {
+      current.serverUpdatedAt = String(result.saved.updated_at || '');
+      if (current.rev === rev) current.size = Math.floor(number(result.saved.size)) || current.size;
+    }
+    current.full = false;
+    if (current.rev === rev) current.dirty = false;
+    if (withClass && current.classRev === classRev) current.classDirty = false;
     writeIndex();
     emit();
     return 'ok';
@@ -591,25 +914,60 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
         index.deleted = index.deleted.filter((x) => x !== id);
         writeIndex();
       }
+      // An account whose database hasn't got the classes yet keeps them (and
+      // moves) waiting here; its lectures still sync.
+      const noClasses = (err) => {
+        if (classify(err) !== 'unavailable') return false;
+        classesOk = false;
+        return true;
+      };
+      for (const id of classesOk ? [...index.deletedClasses] : []) {
+        const { error } = await client.from('classes').delete().eq('id', id);
+        if (error && noClasses(error)) break;
+        if (error) throw error;
+        if (user !== forUser) return;
+        index.deletedClasses = index.deletedClasses.filter((x) => x !== id);
+        writeIndex();
+      }
       if (list) {
-        const [rows, quota] = await Promise.all([listAll(client), client.rpc('lecture_quota')]);
+        const [listed, quota, classRows] = await Promise.all([listAll(client), client.rpc('lecture_quota'), listClasses(client)]);
         if (quota.error) throw quota.error;
         if (user !== forUser) return;
+        // Whether the account has the classes, found out again from these answers.
+        classesOk = listed.withClasses && classRows !== null;
         index.quota = number(Number(quota.data)) || DEFAULT_QUOTA;
-        merge(rows);
+        merge(listed.rows);
+        if (classesOk) mergeClasses(classRows);
         writeIndex();
         emit();
       }
       let full = false;
       let problem = null;
+      // Classes before lectures, so a lecture never names a class the account hasn't got yet.
+      for (const info of Object.values(index.classes).filter((c) => c.dirty || !c.onServer)) {
+        if (!classesOk) break;
+        if (!index.classes[info.id]) continue;
+        try {
+          await uploadClass(client, info.id);
+        } catch (err) {
+          if (noClasses(err)) break;
+          if (classify(err) !== 'error') throw err;
+          problem = err;
+        }
+        if (user !== forUser) return;
+      }
       const waiting = Object.values(index.lectures)
-        .filter((m) => (m.dirty || !m.onServer) && (m.hasBody || m.onServer))
+        .filter((m) => ((m.dirty || !m.onServer) && (m.hasBody || m.onServer)) || (m.classDirty && m.onServer))
         .sort((a, b) => a.startedAt.localeCompare(b.startedAt));
       for (const meta of waiting) {
         if (!index.lectures[meta.id]) continue;
+        const changed = meta.dirty || !meta.onServer;
+        if (!changed && !classesOk) continue;
         try {
-          if ((await upload(client, meta.id)) === 'full') full = true;
+          if (!changed) await uploadMove(client, meta.id);
+          else if ((await upload(client, meta.id)) === 'full') full = true;
         } catch (err) {
+          if (!changed && noClasses(err)) continue;
           // One lecture the account refuses doesn't hold up the others.
           if (classify(err) !== 'error') throw err;
           problem = err;
@@ -619,6 +977,7 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
       if (problem) throw problem;
       failures = 0;
       setSync(full ? 'full' : 'synced');
+      if (classesShown !== classesOk) emit();
     } catch (err) {
       if (user !== forUser || !index) return;
       const kind = classify(err);
@@ -637,6 +996,7 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     folder = path.join(dataDir, String(userId).toLowerCase());
     fs.mkdirSync(folder, { recursive: true });
     index = loadIndex();
+    classesOk = true;
     sync = { state: 'idle', message: '' };
     emit();
     later(0, { list: true });
@@ -660,7 +1020,7 @@ function createLibrary({ dataDir, getClient, onChange, timers = globalThis }) {
     later(0, { list: true });
   }
 
-  return { start, stop, status, save, saveNow, rename, remove, open, adopted, refresh };
+  return { start, stop, status, save, saveNow, rename, remove, open, adopted, refresh, move, addClass, changeClass, removeClass };
 }
 
-module.exports = { createLibrary, cleanMeta, classify, sizeOf, DEFAULT_QUOTA };
+module.exports = { createLibrary, cleanMeta, cleanClass, classify, sizeOf, DEFAULT_QUOTA, MAX_CLASSES };
