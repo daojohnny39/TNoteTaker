@@ -1611,6 +1611,7 @@ p.help:empty { display: none; }
 .storage-host-panel .label { font-size: 12.5px; }
 .input-row { display: flex; gap: 6px; align-items: center; }
 .input-row .input { flex: 1; min-width: 0; }
+.remote-actions-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .storage-host-row { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
 .storage-host-panel {
   display: flex;

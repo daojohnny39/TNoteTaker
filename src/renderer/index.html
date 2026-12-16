@@ -644,7 +644,7 @@
 
       <div id="friends-approved-wrap">
         <h3 class="friends-subhead">Friends</h3>
-        <p class="help" id="friends-empty-help">Add a friend to see their non-hidden classes and request to join.</p>
+        <p class="help" id="friends-empty-help">Add a friend to see their visible classes and request to join.</p>
         <ul class="friends-list" id="friends-list"></ul>
       </div>
 
@@ -653,7 +653,7 @@
           <h3 class="friends-subhead" id="friend-classes-heading">Classes</h3>
           <button class="link-btn" id="friend-classes-close" type="button">Hide</button>
         </div>
-        <p class="help">Only non-hidden classes are shown. Lecture notes remain private unless joined and approved.</p>
+        <p class="help">Only visible classes are shown. Lecture notes stay private until you join.</p>
         <ul class="friends-list" id="friend-classes-list"></ul>
       </div>
     </div>
@@ -803,7 +803,7 @@
         </div>
         <div class="settings-storage">
           <div class="storage-line">
-            <span class="label" id="settings-storage-label">Lecture storage</span>
+            <span class="label" id="settings-storage-label">Account storage</span>
             <span class="storage-text" id="settings-storage-text"></span>
           </div>
           <div class="meter" id="settings-storage-meter" role="meter" aria-labelledby="settings-storage-label"
@@ -854,13 +854,9 @@
 
       <section class="group" id="engine-group" aria-labelledby="engine-heading">
         <h3 id="engine-heading">Speech engine</h3>
-        <p class="help intro simple-only">
-          Another computer signed in to your account can do the transcribing, so this one stays cool and its battery
+        <p class="help intro">
+          Another computer signed in to your account can run transcription, so this one stays cool and its battery
           lasts. Computers that are too slow for live lectures are grayed out.
-        </p>
-        <p class="help intro adv-only">
-          Whisper can run on another computer signed in to your account, so this one stays cool and its battery lasts.
-          Computers that are too slow for live lectures are grayed out.
         </p>
         <div class="device-list" id="device-list" role="radiogroup" aria-label="Run Whisper on"></div>
         <p class="help device-note" id="device-note"></p>
@@ -874,7 +870,7 @@
         <label class="row share-row">
           <span>
             <span class="label">Prefer fastest remote GPU when available</span>
-            <span class="help">Automatically offload Whisper from your classroom laptop to your fastest online desktop GPU, and fall back locally if it’s offline.</span>
+            <span class="help">Automatically offload transcription to your fastest online computer, falling back locally if offline.</span>
           </span>
           <input type="checkbox" id="prefer-gpu-toggle" class="switch" role="switch">
         </label>
@@ -903,7 +899,7 @@
         <h3 id="ai-heading">Notes and AI accounts</h3>
         <p class="help intro">
           A fast model on your own Claude, ChatGPT, or Antigravity plan writes the notes. Sign in on your
-          provider's page; Claude and ChatGPT come ready to use, and Antigravity uses the <code>agy</code> CLI if
+          provider’s page; Claude and ChatGPT come ready to use, and Antigravity uses the <code>agy</code> CLI if
           installed.
         </p>
         <div class="accounts" id="accounts"></div>
@@ -940,8 +936,8 @@
           <div class="segmented compact" id="storage-mode-segmented" role="radiogroup" aria-label="Long-term storage destination">
             <span class="seg-thumb" aria-hidden="true"></span>
             <label><input type="radio" name="storage-mode" value="none"><span>Account only</span></label>
-            <label><input type="radio" name="storage-mode" value="folder"><span>NAS / Folder</span></label>
-            <label><input type="radio" name="storage-mode" value="remote"><span>Remote Server</span></label>
+            <label><input type="radio" name="storage-mode" value="folder"><span>NAS folder</span></label>
+            <label><input type="radio" name="storage-mode" value="remote"><span>Remote server</span></label>
           </div>
 
           <div class="storage-sub" id="storage-folder-box" hidden>
@@ -968,9 +964,9 @@
               <input class="input" id="storage-key-input" type="password" placeholder="Owner or access key" autocomplete="off">
               <button class="btn" id="storage-test-remote-btn" type="button">Test</button>
             </div>
-            <div class="input-row">
+            <div class="remote-actions-row">
               <button class="btn" id="remote-claim-toggle" type="button">Claim server…</button>
-              <button class="btn" id="remote-auth-account-btn" type="button" title="Sign in as owner using your TNoteTaker account">Connect with account</button>
+              <button class="btn" id="remote-auth-account-btn" type="button" title="Sign in as owner using your TNoteTaker account">Connect as owner</button>
               <button class="btn" id="remote-register-friend-btn" type="button">Join as friend</button>
             </div>
             <div class="storage-host-panel" id="remote-claim-box" hidden>
@@ -1026,7 +1022,7 @@
             <div class="segmented compact" id="storage-policy-segmented" role="radiogroup" aria-label="Remote drive sharing policy">
               <span class="seg-thumb" aria-hidden="true"></span>
               <label><input type="radio" name="storage-policy" value="owner-only"><span>Only me</span></label>
-              <label><input type="radio" name="storage-policy" value="shared-classes"><span>Shared classes</span></label>
+              <label><input type="radio" name="storage-policy" value="shared-classes"><span>Shared classes only</span></label>
               <label><input type="radio" name="storage-policy" value="anyone-with-key"><span>Anyone invited</span></label>
             </div>
             <p class="help" id="storage-host-status"></p>
