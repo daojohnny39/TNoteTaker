@@ -1145,17 +1145,18 @@ function createLibrary({
     return 'ok';
   }
 
-  // (Returns true when moved, 'unreachable' when nothing answered at https, else false.)
   // A class whose server now takes https only (it answered 426 at its http address):
   // moved to its https address when its certificate can be trusted (one from an
   // authority, or a fingerprint known for it: this computer's own server, or the
   // owner's, from their profile). Otherwise it waits for a new invite.
+  // Returns true when moved, 'unreachable' when nothing answered at https, else false.
   async function moveShareToHttps(cls, forUser) {
     const secureUrl = cls.shareUrl.replace(/^http:/i, 'https:');
     const known = typeof getPinFor === 'function' ? getPinFor(secureUrl, cls) || '' : '';
     let seen = null;
     try {
-      seen = await probeCertificate(secureUrl);
+      // A short wait: a server that's off shouldn't hold up the classes after it.
+      seen = await probeCertificate(secureUrl, { timeout: 3000 });
     } catch {
       // Can't reach https there now (offline, the server down, or someone dropping
       // it): the class stays marked, so its token never goes back to plain http. A

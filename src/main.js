@@ -1548,7 +1548,9 @@ app.whenReady().then(() => {
   // One at a time: a host turned on and off quickly mustn't race its own clear.
   let publishing = Promise.resolve();
   function publishProfile() {
-    publishing = publishing.catch(() => {}).then(publishProfileNow);
+    // (Each gets 30 s, so one that hangs doesn't hold up every later one.)
+    const timeLimit = () => new Promise((_, reject) => setTimeout(() => reject(new Error('Profile update took too long.')), 30_000).unref?.());
+    publishing = publishing.catch(() => {}).then(() => Promise.race([publishProfileNow(), timeLimit()]));
     return publishing;
   }
 
