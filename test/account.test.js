@@ -69,3 +69,50 @@ test('the loopback server answers only its callback path', async () => {
     loopback.close();
   }
 });
+
+test('a writer key another computer replaced stays usable, after sign-out and restart too', async (t) => {
+  const { createAccount } = require('../src/account.js');
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const configFile = path.join(dir, 'config.json');
+  fs.writeFileSync(configFile, JSON.stringify({ supabaseUrl: 'https://abc.supabase.co', supabaseKey: 'k' }));
+  const KEY_A = 'A'.repeat(43); // this laptop's
+  const KEY_B = 'B'.repeat(43); // the desktop's, which won
+  let current = { id: 'u1', email: 'x@y.z', user_metadata: { shareWriterKey: KEY_A } };
+  const updates = [];
+  let listener = null;
+  const makeClient = () => ({
+    auth: {
+      onAuthStateChange(fn) {
+        listener = fn;
+        return { data: { subscription: { unsubscribe() {} } } };
+      },
+      getSession: async () => ({ data: { session: current ? { user: current } : null }, error: null }),
+      getUser: async () => ({ data: { user: current }, error: null }),
+      updateUser: async ({ data }) => {
+        updates.push(data);
+        current = { ...current, user_metadata: { ...current.user_metadata, ...data } };
+        return { data: { user: current }, error: null };
+      },
+    },
+  });
+  const open = async () => {
+    const account = createAccount({ dataDir: dir, configFile, safeStorage: null, onChange() {}, makeClient });
+    await account.init();
+    await new Promise((r) => setTimeout(r, 20));
+    return account;
+  };
+  let account = await open();
+  assert.deepEqual(account.writerKeys(), [KEY_A]);
+  // Signed out before seeing that the desktop's key replaced this one.
+  listener('SIGNED_OUT', null);
+  current = { id: 'u1', email: 'x@y.z', user_metadata: { shareWriterKey: KEY_B } };
+  listener('SIGNED_IN', { user: current });
+  assert.deepEqual(account.writerKeys(), [KEY_B, KEY_A]);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(updates.at(-1), { shareWriterKeysOld: [KEY_A] }, 'kept in the account for its other computers');
+  // A restart, with the account not yet updated: still known here.
+  current = { id: 'u1', email: 'x@y.z', user_metadata: { shareWriterKey: KEY_B } };
+  account = await open();
+  assert.deepEqual(account.writerKeys(), [KEY_B, KEY_A]);
+});

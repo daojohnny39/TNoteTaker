@@ -240,11 +240,12 @@ function describeUser(user) {
 
 // `onChange(status)` hears about every change. `openExternal(url)` opens the
 // browser; `focusApp()` brings the window back once the browser is done.
-function createAccount({ dataDir, configFile, safeStorage, openExternal, focusApp, onChange }) {
+// `makeClient` is supabase-js's createClient; tests pass a stand-in.
+function createAccount({ dataDir, configFile, safeStorage, openExternal, focusApp, onChange, makeClient = createClient }) {
   const config = loadConfig(configFile);
   const store = createStore(path.join(dataDir, 'session.bin'), safeStorage);
   const client = config
-    ? createClient(config.url, config.key, {
+    ? makeClient(config.url, config.key, {
         auth: {
           flowType: 'pkce',
           storage: store,
@@ -293,21 +294,34 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
   let writerKey = '';
   let oldWriterKeys = [];
   const writerKeyOk = (k) => typeof k === 'string' && k.length >= 32 && k.length <= 256;
+  // Every writer key this computer has used, per account, kept apart from the
+  // session so signing out doesn't lose them: a lecture sent with one stays
+  // openable even if another computer's key replaced it unseen.
+  const keyStore = createStore(path.join(dataDir, 'writer-keys.bin'), safeStorage);
+  let usedKeys = {}; // user id → keys this computer used, oldest first
+  let sentOld = ''; // the old-key list last sent to the account
 
   function setUser(next) {
     const before = user?.id;
     user = describeUser(next);
     const key = next?.user_metadata?.claimedServerKey;
     claimedKey = user && typeof key === 'string' ? key.trim().slice(0, 256) : '';
-    const previous = before === user?.id ? writerKey : '';
     const writer = next?.user_metadata?.shareWriterKey;
     writerKey = user && writerKeyOk(writer) ? writer : '';
-    const old = user && Array.isArray(next?.user_metadata?.shareWriterKeysOld) ? next.user_metadata.shareWriterKeysOld.filter(writerKeyOk) : [];
-    oldWriterKeys = previous ? [...new Set([...old, ...oldWriterKeys])] : old;
-    // Replaced by another computer's: kept, here and (below) in the account.
-    if (previous && writerKey && previous !== writerKey && !oldWriterKeys.includes(previous)) {
-      oldWriterKeys = [...oldWriterKeys, previous];
-      keepOldWriterKey(old, previous);
+    oldWriterKeys = [];
+    if (user) {
+      const saved = Array.isArray(next.user_metadata?.shareWriterKeysOld) ? next.user_metadata.shareWriterKeysOld.filter(writerKeyOk) : [];
+      const mine = Array.isArray(usedKeys[user.id]) ? usedKeys[user.id] : [];
+      if (writerKey && !mine.includes(writerKey)) {
+        usedKeys = { ...usedKeys, [user.id]: [...mine, writerKey].slice(-5) };
+        keyStore.setItem('keys', usedKeys).catch(() => {});
+      }
+      const local = usedKeys[user.id] || [];
+      oldWriterKeys = [...new Set([...saved, ...local])].filter((k) => k !== writerKey);
+      // A key of this computer's that another one replaced: kept in the account too,
+      // for the account's other computers.
+      const missing = local.filter((k) => k !== writerKey && !saved.includes(k));
+      if (writerKey && missing.length) keepOldWriterKeys(saved, missing);
     }
     if (!user) recovering = false;
     if (user?.id !== before) notice = '';
@@ -544,6 +558,12 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
       emit();
     });
     try {
+      const saved = await keyStore.getItem('keys');
+      if (saved && typeof saved === 'object' && !Array.isArray(saved)) usedKeys = saved;
+    } catch {
+      // None yet.
+    }
+    try {
       const { data, error } = await client.auth.getSession();
       let session = data?.session;
       if (!session && error && isAuthRetryableFetchError(error)) {
@@ -572,10 +592,16 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
     }
   }
 
-  function keepOldWriterKey(saved, key) {
+  function keepOldWriterKeys(saved, keys) {
     if (!client) return;
-    const list = [...new Set([...saved, key])].slice(-4);
-    client.auth.updateUser({ data: { shareWriterKeysOld: list } }).catch(() => {});
+    const list = [...new Set([...saved, ...keys])].slice(-4);
+    if (list.join(',') === sentOld) return;
+    sentOld = list.join(',');
+    client.auth.updateUser({ data: { shareWriterKeysOld: list } }).then(({ error }) => {
+      if (error) sentOld = ''; // tried again on the next account change
+    }, () => {
+      sentOld = '';
+    });
   }
 
   // Makes the writer key once per account: after reading the account again, so a key
