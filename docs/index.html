@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>TNoteTaker — Local lecture transcription &amp; live handwritten notes</title>
   <meta name="description" content="Whisper large-v3-turbo runs locally on your GPU, isolates the instructor's voice with TitaNet, and streams live handwritten notes next to the transcript.">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='5' fill='%23c0563a'/%3E%3C/svg%3E">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400;1,500;1,600&family=Karla:wght@400;500;600&display=swap" rel="stylesheet">
@@ -132,13 +133,13 @@
             </div>
             <div class="transcript-body" id="transcript-body">
               <div class="utt" data-step="0">
-                <button type="button" class="ts" title="Jump to 04:12 in recording">04:12</button>
+                <span class="ts">04:12</span>
                 <p>Once glycolysis splits glucose into two pyruvate molecules in the cytosol, pyruvate enters the mitochondrial matrix and feeds the Krebs cycle.</p>
               </div>
 
               <div class="utt student folded" data-step="1" id="side-talk-utt">
                 <div class="utt-meta">
-                  <button type="button" class="ts">04:29</button>
+                  <span class="ts">04:29</span>
                   <span class="voice-tag">Student 1</span>
                   <span class="voice-reason">Side talk</span>
                   <button type="button" class="show-btn" id="toggle-side-talk" aria-expanded="false">Show</button>
@@ -147,13 +148,13 @@
               </div>
 
               <div class="utt" data-step="2">
-                <button type="button" class="ts">04:41</button>
+                <span class="ts">04:41</span>
                 <p>Those electron carriers—NADH and FADH₂—hand high-energy electrons to the inner membrane chain, pumping protons across to build an electrochemical gradient.</p>
               </div>
 
               <div class="utt student kept" data-step="3">
                 <div class="utt-meta">
-                  <button type="button" class="ts">05:03</button>
+                  <span class="ts">05:03</span>
                   <span class="voice-tag">Student 2</span>
                   <span class="voice-kept">Kept · Question</span>
                 </div>
@@ -161,7 +162,7 @@
               </div>
 
               <div class="utt" data-step="4">
-                <button type="button" class="ts">05:11</button>
+                <span class="ts">05:11</span>
                 <p>
                   <span id="committed-tail">Yes—without a steep proton gradient, the F₁ subunit can hydrolyze ATP to pump protons back out.</span>
                   <span class="preview-text" id="live-preview"> Also remember Midterm 2 covers everything through oxidative phosphorylation next Friday…</span>
@@ -219,7 +220,7 @@
                 <article class="note-card" data-type="diagram" data-step="2">
                   <span class="note-kind">Diagram</span>
                   <h4>Energy Flow</h4>
-                  <svg class="flow-svg" viewBox="0 0 310 112" aria-label="Glycolysis to Krebs Cycle to Electron Transport diagram">
+                  <svg class="flow-svg" viewBox="0 0 310 112" role="img" aria-label="Glycolysis to Krebs Cycle to Electron Transport diagram">
                     <rect class="box" x="6" y="10" width="84" height="34" rx="8"></rect>
                     <text x="48" y="31" text-anchor="middle">Glycolysis</text>
                     <path class="arrow" d="M 92 27 C 104 26, 120 27, 136 27"></path>
@@ -363,7 +364,7 @@
           <span class="feature-tag" style="--tag-color: var(--class-indigo)">Zero API Keys</span>
           <h3>Use your Claude, ChatGPT, or Antigravity plan</h3>
           <p>
-            Sign in through the official Claude Code, Codex, or Antigravity CLI right inside Settings—no raw API keys or extra subscriptions required.
+            Sign in right inside Settings through the bundled Claude Code or Codex CLI, or the Antigravity CLI if you have it installed—no raw API keys or extra subscriptions required.
           </p>
         </article>
 

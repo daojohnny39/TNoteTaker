@@ -280,7 +280,7 @@ What this means: on a CPU-only laptop, turbo runs far behind live. Those machine
 
 `docs/` is TNoteTaker's web page: plain HTML, CSS and JavaScript with no build step. Its interactive preview of the lecture screen is a mockup drawn for the page, not the app's own code. To look at it, open `docs/index.html` in a browser.
 
-- **Publishing:** `.github/workflows/pages.yml` puts it on GitHub Pages whenever a push to `main` changes `docs/` (or from the Actions tab). The repo's Settings → Pages → Source has to be **GitHub Actions** for that, once.
+- **Publishing:** `.github/workflows/pages.yml` puts it on GitHub Pages whenever a push to `main` changes `docs/` (or from the Actions tab, run on `main`). The repo's Settings → Pages → Source has to be **GitHub Actions** for that, once.
 - **Fonts:** `docs/fonts/` holds copies of the note fonts in `src/renderer/fonts/`, with their licenses. Copy them again if those change.
 
 ## License

@@ -122,9 +122,10 @@
 
   replayBtn?.addEventListener('click', playDemo);
 
-  // Trigger gentle initial playback once demo enters viewport
-  const demoSection = document.getElementById('demo');
-  if (demoSection && 'IntersectionObserver' in window && !reducedMotion) {
+  // Play once when the app frame comes into view. It watches the frame (not the whole
+  // section) with threshold 0, so a short viewport can still trigger it.
+  const appFrame = document.querySelector('.app-frame');
+  if (appFrame && 'IntersectionObserver' in window && !reducedMotion) {
     let started = false;
     const obs = new IntersectionObserver(
       (entries) => {
@@ -133,9 +134,9 @@
         obs.disconnect();
         playDemo();
       },
-      { threshold: 0.25 },
+      { threshold: 0, rootMargin: '0px 0px -30% 0px' },
     );
-    obs.observe(demoSection);
+    obs.observe(appFrame);
   } else {
     showAllNow();
   }
@@ -179,7 +180,10 @@
         btn.textContent = 'Copied';
         setTimeout(() => (btn.textContent = 'Copy'), 1500);
       } catch {
-        // Clipboard unavailable
+        // No clipboard access: select the commands so the visitor can copy them.
+        window.getSelection()?.selectAllChildren(code);
+        btn.textContent = 'Selected';
+        setTimeout(() => (btn.textContent = 'Copy'), 1500);
       }
     });
   }

@@ -61,6 +61,12 @@
   --highlight: rgb(222 190 90 / 0.24);
   --ann: oklch(0.8 0.09 262);
   --ok: oklch(0.75 0.1 155);
+  /* Lighter swatches so the feature tags keep 4.5:1 contrast on dark cards. */
+  --class-clay: #e08a70;
+  --class-ochre: #e0aa52;
+  --class-moss: #93b884;
+  --class-teal: #5fb3bd;
+  --class-indigo: #98a2ee;
   color-scheme: dark;
 }
 
@@ -335,6 +341,7 @@ a { color: inherit; }
   transition: background-color 160ms, color 160ms;
 }
 .font-picker input { position: absolute; opacity: 0; pointer-events: none; }
+.font-picker label:has(input:focus-visible) { outline: 2px solid var(--ink); outline-offset: 1px; }
 .font-picker label:has(input:checked) {
   background: var(--surface);
   color: var(--fg);
@@ -488,15 +495,10 @@ a { color: inherit; }
   font-size: 12px;
 }
 .ts {
-  padding: 0;
-  border: 0;
-  background: none;
   color: var(--muted);
   font: 500 11.5px var(--font-sans);
   font-variant-numeric: tabular-nums;
-  cursor: pointer;
 }
-.ts:hover { color: var(--fg); text-decoration: underline; }
 .utt p { margin: 0; color: var(--fg); }
 .utt.student p { margin-top: 5px; }
 .voice-tag {
@@ -880,17 +882,22 @@ a { color: inherit; }
 .footer a { text-decoration: underline; text-decoration-color: var(--border-strong); text-underline-offset: 4px; }
 
 /* ------------------------------------------------------------------ Responsive */
+@media (max-width: 1000px) {
+  /* Below this the notes pane is too narrow for two columns of cards. */
+  .notes-grid { grid-template-columns: 1fr; }
+}
 @media (max-width: 860px) {
   .hero-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .app-workspace { grid-template-columns: 1fr; }
   .transcript-pane { border-right: 0; border-bottom: 1px solid var(--card-line); }
-  .notes-grid { grid-template-columns: 1fr; }
   .feature-grid { grid-template-columns: 1fr; }
   .bench-row { grid-template-columns: 1fr; gap: 6px; }
   .bench-val { text-align: left; }
 }
 @media (max-width: 560px) {
   .topbar { flex-wrap: wrap; gap: 10px; }
+  .section { scroll-margin-top: 80px; } /* the top bar wraps to two rows here */
+  .install-tab { flex: 1; padding: 13px 8px; letter-spacing: 0.12em; }
   .top-nav { gap: 12px; letter-spacing: 0.1em; font-size: 0.65rem; }
   .font-picker { grid-template-columns: repeat(2, 1fr); }
   .arch-two { grid-template-columns: 1fr; }
@@ -900,5 +907,10 @@ a { color: inherit; }
   .copy-btn { position: static; display: block; margin: 0 10px 10px auto; }
 }
 @media (prefers-reduced-motion: reduce) {
-  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+  html { scroll-behavior: auto; }
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
