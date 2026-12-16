@@ -58,6 +58,7 @@
     <symbol id="i-grip" viewBox="0 0 24 24"><circle cx="9" cy="6" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="9" cy="18" r="1.5"/><circle cx="15" cy="6" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="15" cy="18" r="1.5"/></symbol>
     <symbol id="i-users" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></symbol>
     <symbol id="i-drive" viewBox="0 0 24 24"><rect width="20" height="8" x="2" y="13" rx="2"/><path d="M6 17h.01"/><path d="M10 17h.01"/><path d="M2 15v-3.5a2 2 0 0 1 .4-1.2l3.4-4.5A2 2 0 0 1 7.4 5h9.2a2 2 0 0 1 1.6.8l3.4 4.5a2 2 0 0 1 .4 1.2V15"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></symbol>
   </svg>
 
   <!-- Sign-in screen: covers the app until the TNoteTaker account is signed in. -->
@@ -234,7 +235,7 @@
             <div class="home-section-head">
               <h2 class="home-section-title" id="classes-heading">Classes</h2>
               <div class="home-section-actions">
-                <button class="btn ghost join-class-btn" id="join-class-btn" type="button">
+                <button class="btn join-class-btn" id="join-class-btn" type="button">
                   <svg class="i" aria-hidden="true"><use href="#i-users"/></svg>Join shared class
                 </button>
                 <button class="btn new-class-btn" id="new-class-btn" type="button">
@@ -737,7 +738,7 @@
           <p class="help">
             Keep a long-term copy of every lecture on a mounted NAS folder or a dedicated storage server, separate from your recording device.
           </p>
-          <div class="segmented" id="storage-mode-segmented" role="radiogroup" aria-label="Long-term storage destination">
+          <div class="segmented compact" id="storage-mode-segmented" role="radiogroup" aria-label="Long-term storage destination">
             <span class="seg-thumb" aria-hidden="true"></span>
             <label><input type="radio" name="storage-mode" value="none"><span>Account only</span></label>
             <label><input type="radio" name="storage-mode" value="folder"><span>NAS / Folder</span></label>
@@ -792,7 +793,7 @@
               </div>
             </div>
             <label class="label">Who can store &amp; read on this drive</label>
-            <div class="segmented" id="storage-policy-segmented" role="radiogroup" aria-label="Remote drive sharing policy">
+            <div class="segmented compact" id="storage-policy-segmented" role="radiogroup" aria-label="Remote drive sharing policy">
               <span class="seg-thumb" aria-hidden="true"></span>
               <label><input type="radio" name="storage-policy" value="owner-only"><span>Only me</span></label>
               <label><input type="radio" name="storage-policy" value="shared-classes"><span>Shared classes</span></label>
@@ -820,6 +821,18 @@
             then switch back.
           </p>
           <div class="branch-list" id="branch-list" role="radiogroup" aria-labelledby="branch-heading"></div>
+          <div class="custom-branch-box" id="custom-branch-box" hidden>
+            <div class="input-row">
+              <input class="input" id="custom-branch-input" type="text" list="known-branches"
+                     placeholder="Branch name (e.g. feature-branch)" autocomplete="off" spellcheck="false"
+                     aria-label="Custom branch name">
+              <button class="icon-btn branch-star" id="custom-branch-star" type="button"
+                      title="Star this branch to keep it as an option" aria-label="Star custom branch" aria-pressed="false" disabled>
+                <svg class="i" aria-hidden="true"><use href="#i-star"/></svg>
+              </button>
+            </div>
+            <datalist id="known-branches"></datalist>
+          </div>
           <p class="help" id="branch-note"></p>
           <div class="actions">
             <button id="switch-btn" class="btn primary" disabled>Switch</button>

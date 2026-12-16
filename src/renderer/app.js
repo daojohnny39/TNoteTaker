@@ -1309,6 +1309,7 @@ let prefs = {
   storageHostDir: '',
   storageHostKey: '',
   storageSharePolicy: 'shared-classes',
+  starredBranches: [],
 };
 
 // Saved lectures (the Lectures section below): the list from the main process,
@@ -2347,6 +2348,7 @@ const settingsOpen = () => settings.classList.contains('open');
 function openSettings(section) {
   if (!signedIn()) return;
   if (!settingsOpen()) {
+    closeMenus({ focus: false });
     focusBeforeSettings = document.activeElement;
     settings.inert = false;
     settings.classList.add('open');
@@ -2378,10 +2380,38 @@ function closeSettings() {
   back.focus({ preventScroll: true });
 }
 
+const CUSTOM_BRANCH_VALUE = '__custom__';
+let customBranchMode = false;
+
+function nightlyBranchName(branches = []) {
+  if (branches.some((b) => b.name === 'release-nightly')) return 'release-nightly';
+  if (branches.some((b) => b.name === 'nightly')) return 'nightly';
+  return 'release-nightly';
+}
+
+const isBuiltinBranch = (name, nightlyName) => name === DEFAULT_BRANCH || name === nightlyName || name === 'nightly' || name === 'release-nightly';
+
+const starredBranchList = () => (Array.isArray(prefs.starredBranches) ? prefs.starredBranches : []);
+
+function toggleStarBranch(name) {
+  const clean = String(name || '').trim();
+  const nightly = nightlyBranchName(branchInfo?.branches);
+  if (!clean || clean.startsWith('-') || /\s/.test(clean) || isBuiltinBranch(clean, nightly)) return;
+  const currentStars = starredBranchList();
+  const exists = currentStars.includes(clean);
+  const next = exists ? currentStars.filter((b) => b !== clean) : [...currentStars, clean];
+  if (!exists) {
+    pickedBranch = clean;
+    customBranchMode = false;
+  }
+  setPrefs({ starredBranches: next });
+}
+
 async function loadBranches() {
   const request = ++branchesRequest;
   branchInfo = null;
   pickedBranch = null;
+  customBranchMode = false;
   renderBranches();
   let info;
   try {
@@ -2395,32 +2425,42 @@ async function loadBranches() {
   renderBranches();
 }
 
-function branchRow({ name, date, subject, local }, current) {
+function branchRow({ value, label, name, date, subject, local, custom, starred }, current) {
   const row = document.createElement('label');
   row.className = 'branch';
   const input = document.createElement('input');
   input.type = 'radio';
   input.name = 'branch';
-  input.value = name;
-  input.checked = name === pickedBranch;
-  input.disabled = Boolean(local);
+  input.value = value;
+  input.checked = value === CUSTOM_BRANCH_VALUE ? customBranchMode : !customBranchMode && value === pickedBranch;
+  input.disabled = Boolean(local && value !== CUSTOM_BRANCH_VALUE);
   input.addEventListener('change', () => {
-    pickedBranch = name;
+    if (value === CUSTOM_BRANCH_VALUE) {
+      customBranchMode = true;
+      renderCustomBranchBox();
+      $('custom-branch-input').focus();
+    } else {
+      customBranchMode = false;
+      pickedBranch = value;
+      renderCustomBranchBox();
+    }
     renderSwitch();
   });
 
   const nameEl = document.createElement('span');
   nameEl.className = 'branch-name';
-  nameEl.textContent = name;
-  nameEl.title = name;
+  nameEl.textContent = label || name;
+  nameEl.title = name || label;
 
   const tag = document.createElement('span');
   tag.className = 'branch-tag';
-  if (name === current) {
+  if (value !== CUSTOM_BRANCH_VALUE && name === current) {
     tag.textContent = 'Current';
     tag.classList.add('current');
   } else if (name === DEFAULT_BRANCH) {
     tag.textContent = 'Default';
+  } else if (custom) {
+    tag.textContent = starred ? 'Starred' : 'Custom';
   }
   // Only the current branch can be missing from GitHub's list.
   const deleted = local && update.state === 'missing' && update.gone && update.branch === name;
@@ -2429,39 +2469,142 @@ function branchRow({ name, date, subject, local }, current) {
     tag.classList.add('warn');
   }
 
+  const head = document.createElement('span');
+  head.className = 'branch-head';
+  head.append(nameEl, tag);
+
   const meta = document.createElement('span');
   meta.className = 'branch-meta';
-  if (deleted) meta.textContent = `Deleted on GitHub (usually after merging), so no more updates come. Switch to ${DEFAULT_BRANCH}.`;
-  else if (local) meta.textContent = 'Only on this computer, so there are no updates to get.';
-  else meta.textContent = `${subject} · ${date}`;
+  if (value === CUSTOM_BRANCH_VALUE) {
+    meta.textContent = 'Type or pick a branch, then star it to save here';
+  } else if (deleted) {
+    meta.textContent = `Deleted on GitHub (usually after merging), so no more updates come. Switch to ${DEFAULT_BRANCH}.`;
+  } else if (local) {
+    meta.textContent = 'Only on this computer, so there are no updates to get.';
+  } else if (subject) {
+    meta.textContent = name && label && label !== name ? `${name} · ${subject} · ${date}` : `${subject} · ${date}`;
+  } else {
+    meta.textContent = name ? `Switch to GitHub branch ${name}` : '';
+  }
   meta.title = meta.textContent;
 
-  row.append(input, nameEl, tag, meta);
+  if (custom && name) {
+    const starBtn = document.createElement('button');
+    starBtn.type = 'button';
+    starBtn.className = 'icon-btn small branch-star';
+    starBtn.setAttribute('aria-pressed', String(Boolean(starred)));
+    starBtn.setAttribute('aria-label', starred ? `Remove ${name} from starred branches` : `Star ${name} to keep as an option`);
+    starBtn.title = starred ? 'Remove from saved branches' : 'Star branch to keep it as an option';
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('class', 'i');
+    svg.setAttribute('aria-hidden', 'true');
+    const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+    use.setAttribute('href', '#i-star');
+    svg.append(use);
+    starBtn.append(svg);
+    starBtn.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      toggleStarBranch(name);
+    });
+    head.append(starBtn);
+  }
+  row.append(input, head, meta);
   return row;
+}
+
+function renderCustomBranchBox() {
+  const box = $('custom-branch-box');
+  box.hidden = !customBranchMode;
+  const typed = $('custom-branch-input').value.trim();
+  const nightly = nightlyBranchName(branchInfo?.branches);
+  const canStar = Boolean(typed && !typed.startsWith('-') && !/\s/.test(typed) && !isBuiltinBranch(typed, nightly));
+  const starred = canStar && starredBranchList().includes(typed);
+  const starBtn = $('custom-branch-star');
+  starBtn.disabled = !canStar;
+  starBtn.setAttribute('aria-pressed', String(starred));
+  starBtn.title = starred ? 'Remove from saved branches' : 'Star this branch to keep it as an option';
 }
 
 function renderBranches() {
   const note = $('branch-note');
   if (!branchInfo) {
     branchList.replaceChildren();
+    $('custom-branch-box').hidden = true;
     note.textContent = 'Loading branches from GitHub…';
     renderSwitch();
     return;
   }
   const { current, branches, message } = branchInfo;
-  const rows = [...branches];
-  // A branch that was never pushed, or was deleted from GitHub, still shows as current.
-  if (current && !rows.some((b) => b.name === current)) rows.unshift({ name: current, local: true });
+  const byName = new Map(branches.map((b) => [b.name, b]));
+  const nightlyName = nightlyBranchName(branches);
+  const rows = [];
+
+  const mainInfo = byName.get(DEFAULT_BRANCH);
+  rows.push({ value: DEFAULT_BRANCH, label: 'Main', name: DEFAULT_BRANCH, date: mainInfo?.date || '', subject: mainInfo?.subject || '' });
+
+  const nightlyInfo = byName.get(nightlyName);
+  rows.push({ value: nightlyName, label: 'Nightly', name: nightlyName, date: nightlyInfo?.date || '', subject: nightlyInfo?.subject || '' });
+
+  const addedCustom = new Set();
+  for (const name of starredBranchList()) {
+    if (isBuiltinBranch(name, nightlyName) || addedCustom.has(name)) continue;
+    addedCustom.add(name);
+    const info = byName.get(name);
+    const isCurrentLocalOnly = current === name && !info;
+    rows.push({
+      value: name,
+      label: name,
+      name,
+      date: info?.date || '',
+      subject: info?.subject || '',
+      local: isCurrentLocalOnly,
+      custom: true,
+      starred: true,
+    });
+  }
+
+  if (current && !isBuiltinBranch(current, nightlyName) && !addedCustom.has(current)) {
+    const info = byName.get(current);
+    rows.push({
+      value: current,
+      label: current,
+      name: current,
+      date: info?.date || '',
+      subject: info?.subject || '',
+      local: !info,
+      custom: true,
+      starred: false,
+    });
+  }
+
+  rows.push({ value: CUSTOM_BRANCH_VALUE, label: 'Custom', name: '' });
+
+  $('known-branches').replaceChildren(
+    ...branches.map((b) => {
+      const opt = document.createElement('option');
+      opt.value = b.name;
+      return opt;
+    }),
+  );
+
   branchList.replaceChildren(...rows.map((row) => branchRow(row, current)));
+  renderCustomBranchBox();
 
   if (message) note.textContent = message;
-  else if (branches.length <= 1) note.textContent = `Only ${DEFAULT_BRANCH} is on GitHub. Push a branch and it shows up here.`;
   else note.textContent = '';
   renderSwitch();
 }
 
+function selectedTargetBranch() {
+  if (!customBranchMode) return pickedBranch;
+  const typed = $('custom-branch-input').value.trim();
+  return typed && !typed.startsWith('-') && !/\s/.test(typed) ? typed : null;
+}
+
 function renderSwitch() {
-  const target = branchInfo && pickedBranch && pickedBranch !== branchInfo.current ? pickedBranch : null;
+  const chosen = selectedTargetBranch();
+  const target = branchInfo && chosen && chosen !== branchInfo.current ? chosen : null;
   const busy = codeLocked();
   switchBtn.textContent = target ? `Switch to ${target}` : 'Switch';
   switchBtn.disabled = !target || busy || isTranscribing();
@@ -2482,8 +2625,16 @@ branchBadge.addEventListener('click', () => {
 $('settings-close').addEventListener('click', closeSettings);
 scrim.addEventListener('click', closeSettings);
 $('refresh-branches').addEventListener('click', loadBranches);
+$('custom-branch-input').addEventListener('input', () => {
+  renderCustomBranchBox();
+  renderSwitch();
+});
+$('custom-branch-star').addEventListener('click', () => {
+  toggleStarBranch($('custom-branch-input').value.trim());
+});
 switchBtn.addEventListener('click', () => {
-  if (pickedBranch) switchBranch(pickedBranch);
+  const target = selectedTargetBranch();
+  if (target) switchBranch(target);
 });
 
 window.addEventListener('keydown', (event) => {
@@ -2577,6 +2728,7 @@ function renderPrefs() {
   $('advanced-toggle').checked = advanced();
   $('notes-toggle').checked = prefs.notesEnabled !== false;
   renderStoragePrefs();
+  if (branchInfo) renderBranches();
   applyNoteFont();
   applyTranscriptLayout();
   syncNotes();
@@ -4665,7 +4817,7 @@ function fillCard(card, meta) {
   if (preview.textContent !== meta.preview) preview.textContent = meta.preview;
   const where = classOf(meta);
   const isShared = Boolean(where?.shareId || meta.shared || meta.readOnly);
-  const whoText = isShared ? `Added by ${LibraryCore.authorLabel(meta, account?.user?.id || '')}` : '';
+  const whoText = isShared ? `Added by ${LibraryCore.authorLabel(meta, login.user?.id || '')}` : '';
   if (authorLine.textContent !== whoText) {
     authorLine.replaceChildren(...(whoText ? [svgIcon('i-users'), el('span', '', whoText)] : []));
   }
@@ -4922,7 +5074,7 @@ function fillTile(tile, info, stat) {
   const meta = info ? LibraryCore.tileMeta(stat) : stat.count ? plural(stat.count, 'lecture') : 'No lectures';
   const [nameEl, metaEl] = tile.querySelector('.tile-text').children;
   if (info?.shareId) {
-    nameEl.replaceChildren(el('span', '', name), el('span', 'tile-shared', 'Shared'));
+    nameEl.replaceChildren(el('span', 'tile-name-text', name), el('span', 'tile-shared', 'Shared'));
   } else if (nameEl.textContent !== name || nameEl.querySelector('.tile-shared')) {
     nameEl.textContent = name;
   }
@@ -4955,7 +5107,7 @@ function renderClassHead(here) {
   const sharedPill = $('class-shared-pill');
   if (info?.shareId) {
     sharedPill.hidden = false;
-    $('class-shared-text').textContent = info.shareOwnerName && info.shareOwnerId !== (account?.user?.id || '')
+    $('class-shared-text').textContent = info.shareOwnerName && info.shareOwnerId !== (login.user?.id || '')
       ? `Linked class · Shared by ${info.shareOwnerName}`
       : 'Shared class · Synced with classmates';
   } else {
@@ -5290,7 +5442,7 @@ function openAltMenu(lectureId, anchor) {
   altAnchor = anchor;
   menuReturn = anchor;
   const allVersions = [session.primary, ...session.others];
-  const selfId = account?.user?.id || '';
+  const selfId = login.user?.id || '';
   const allIds = allVersions.map((v) => v.id);
 
   const items = allVersions.map((entry) => {
@@ -5305,7 +5457,7 @@ function openAltMenu(lectureId, anchor) {
       entry.noteCount ? plural(entry.noteCount, 'note') : '',
     ].filter(Boolean).join(' · ') || entry.title;
     const actions = el('div', 'alt-actions');
-    const openBtn = el('button', 'btn ghost', 'Open');
+    const openBtn = el('button', 'btn', 'Open');
     openBtn.type = 'button';
     openBtn.addEventListener('click', () => {
       closeMenus({ focus: false });

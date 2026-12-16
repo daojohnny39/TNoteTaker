@@ -211,6 +211,18 @@ function cleanPrefs(input) {
   if (typeof input.storageHostKey === 'string' && input.storageHostKey.length <= 256) out.storageHostKey = input.storageHostKey.trim();
   if (typeof input.storageHostSecret === 'string' && input.storageHostSecret.length <= 256) out.storageHostSecret = input.storageHostSecret.trim();
   if (SHARE_POLICIES.includes(input.storageSharePolicy)) out.storageSharePolicy = input.storageSharePolicy;
+  // Saved custom update branches starred in Settings → Updates.
+  if (Array.isArray(input.starredBranches)) {
+    const clean = [];
+    for (const raw of input.starredBranches) {
+      if (typeof raw !== 'string') continue;
+      const name = raw.trim().slice(0, 120);
+      if (!name || name.startsWith('-') || /\s/.test(name) || ['main', 'nightly', 'release-nightly'].includes(name)) continue;
+      if (!clean.includes(name)) clean.push(name);
+      if (clean.length >= 20) break;
+    }
+    out.starredBranches = clean;
+  }
   return out;
 }
 
@@ -241,6 +253,7 @@ function loadPrefs() {
     storageHostKey: '',
     storageHostSecret: '',
     storageSharePolicy: 'shared-classes',
+    starredBranches: [],
   };
   try {
     const saved = cleanPrefs(JSON.parse(fs.readFileSync(prefsFile(), 'utf8')));
