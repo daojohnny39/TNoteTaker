@@ -5537,7 +5537,7 @@ function remoteHomeStorageSummary() {
       percent,
       level: percent >= 95 ? 'full' : percent >= 80 ? 'warn' : 'ok',
       text: `${formatDriveBytes(used)} stored on ${serverName}`,
-      left: cap > 0 ? `${formatDriveBytes(free)} free · ${est.left}` : `Connected to ${serverName} (shared classes)`,
+      left: cap > 0 ? est.left : `Connected to ${serverName} (shared classes)`,
     };
   }
   const cap = st.maxServerStorageBytes > 0
@@ -5552,7 +5552,7 @@ function remoteHomeStorageSummary() {
     percent,
     level: percent >= 95 ? 'full' : percent >= 80 ? 'warn' : 'ok',
     text: cap > 0 ? `${formatDriveBytes(used)} of ${formatDriveBytes(cap)} used` : `${formatDriveBytes(used)} used`,
-    left: cap > 0 ? `${formatDriveBytes(free)} free on ${serverName} · ${est.left}` : `Connected to ${serverName}`,
+    left: cap > 0 ? est.left : `Connected to ${serverName}`,
   };
 }
 
