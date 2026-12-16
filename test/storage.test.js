@@ -956,6 +956,7 @@ test('the app signs no other address: another host, another path on the same hos
         [`${origin}/alice`, `${origin}/bob`, ''],
         [origin, `${origin}/bob`, ''],
         [`${origin}/bob`, `${origin}/bob`, fingerprintOf(cert.cert)],
+        [`${origin}/bob`, `${origin}/bob?x=1`, ''], // requests would go after the query
       ]) {
         answer = { nonce: 'n1', server: 'sha256:someone-else', publicUrl };
         await assert.rejects(() => tryAs(base, pin), (err) => err.code === 'TNT_WRONG_SERVER', `${publicUrl} for ${base}`);
@@ -969,6 +970,17 @@ test('the app signs no other address: another host, another path on the same hos
     });
   } finally {
     await new Promise((r) => fake.close(r));
+  }
+});
+
+test('a server’s address, as a sign-in names it: origin and path, nothing else', () => {
+  const { urlIdentity } = require('../src/storage.js');
+  assert.equal(urlIdentity('HTTPS://Notes.Example:443/tnt/'), 'https://notes.example/tnt');
+  assert.equal(urlIdentity('https://notes.example'), 'https://notes.example');
+  assert.equal(urlIdentity('https://notes.example:8443/'), 'https://notes.example:8443');
+  assert.notEqual(urlIdentity('https://h/alice'), urlIdentity('https://h/bob'));
+  for (const url of ['http://notes.example', 'https://h/a?x=1', 'https://h/a#x', 'https://h/a?', 'not a url', '']) {
+    assert.equal(urlIdentity(url), '', url);
   }
 });
 

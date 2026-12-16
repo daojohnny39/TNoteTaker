@@ -710,7 +710,8 @@ const loginMessage = (server, nonce, userId) => `tnt-login\n${server}\n${nonce}\
 
 // An https address as a sign-in names a server (see signIn): its origin and path,
 // with no trailing slash, so `https://Host:443/tnt/` is `https://host/tnt`. '' when
-// it isn't an https URL.
+// it isn't an https URL, or has a ?query or #fragment (requests go after those, so
+// the path alone wouldn't say where they land).
 function urlIdentity(url) {
   let parsed;
   try {
@@ -718,7 +719,7 @@ function urlIdentity(url) {
   } catch {
     return '';
   }
-  if (parsed.protocol !== 'https:') return '';
+  if (parsed.protocol !== 'https:' || parsed.search || parsed.hash || /[?#]/.test(String(url))) return '';
   return `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`;
 }
 
@@ -1002,6 +1003,10 @@ function createStorageServer(options = {}) {
   // Who asked, for the limit on sign-in challenges: the connection's address, or, from
   // a proxy on this computer (cloudflared, Apache), every request comes from here, so
   // the address the proxy last added to X-Forwarded-For (one a client can't write).
+  // Weaker in two setups, still better than one bucket for everyone: behind Cloudflare
+  // and then a local proxy, that's the Cloudflare edge's address, shared by all who
+  // come through it; a local proxy that doesn't add one (nginx without
+  // `proxy_set_header X-Forwarded-For`) passes on whatever the client wrote.
   function askerAddress(req) {
     const from = req.socket.remoteAddress || '';
     const local = from === '::1' || from.startsWith('127.') || from.startsWith('::ffff:127.');
@@ -1786,6 +1791,7 @@ module.exports = {
   decodeClaimLink,
   makeDeviceKey,
   isDeviceKey,
+  urlIdentity,
   signWithDevice,
   verifyDevice,
   probeCertificate,
