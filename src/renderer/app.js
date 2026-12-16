@@ -1727,7 +1727,12 @@ function playStartupFile() {
   startFile(name, data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength), { muted });
 }
 
-recordBtn.addEventListener('click', () => (mode === 'idle' ? startMic() : stopInput()));
+recordBtn.addEventListener('click', () => {
+  if (mode !== 'idle') stopInput();
+  // A classmate's lecture isn't yours to add to: Record starts your own, in its class.
+  else if (lecture.readOnly) newLecture({ classId: lecture.classId, record: true });
+  else startMic();
+});
 // A file picked here opens as a new lecture in `fileClass`: the class the
 // student was in when they asked for the picker.
 let fileClass = null;
@@ -2869,7 +2874,6 @@ async function testStorageConnection() {
 $('storage-test-folder-btn').addEventListener('click', testStorageConnection);
 $('storage-test-remote-btn').addEventListener('click', testStorageConnection);
 $('storage-host-toggle').addEventListener('change', (event) => setPrefs({ storageHostEnabled: event.target.checked }));
-$('storage-host-toggle').addEventListener('change', (event) => setPrefs({ storageHostEnabled: event.target.checked }));
 $('remote-claim-toggle').addEventListener('click', () => {
   $('remote-claim-box').hidden = !$('remote-claim-box').hidden;
   $('remote-claim-note').textContent = '';
@@ -3734,18 +3738,7 @@ function onLinkState(changed) {
 function applyDevices(next) {
   devices = next;
   if (devices.state === 'offline') host.dropAll('That computer signed out.');
-  const peerServer = next?.devices?.find((d) => d.claimedServerUrl);
-  if (peerServer && !prefs.storageUrl && prefs.storageMode === 'none') {
-    window.tnt.connectOwnedServer(peerServer.claimedServerUrl).then((res) => {
-      if (res?.ok) {
-        prefs.storageMode = 'remote';
-        prefs.storageUrl = peerServer.claimedServerUrl;
-        prefs.storageKey = res.ownerKey || '';
-        renderStoragePrefs();
-        loadRemoteOwnerRules();
-      }
-    }).catch(() => {});
-  }
+  // A server claimed on another computer connects in the main process (prefs:updated).
   syncLink();
 }
 
@@ -4391,7 +4384,15 @@ function lectureData() {
 
 // Called after every change to the lecture on screen.
 function touchLecture() {
-  if (lecture.loading || lecture.readOnly) return;
+  if (lecture.loading) return;
+  if (lecture.readOnly) {
+    // Nothing here is saved; said once per lecture, so an edit isn't lost unknowingly.
+    if (!lecture.toldReadOnly) {
+      lecture.toldReadOnly = true;
+      toast(`This is ${lecture.authorName || 'a classmate'}’s lecture, so changes to it aren’t saved.`, { duration: 6000 });
+    }
+    return;
+  }
   lecture.dirty = true;
   if (lecture.paused || !signedIn()) return;
   // Not pushed back by more changes, so a lecture in progress saves every few seconds.
@@ -5305,6 +5306,9 @@ function renderHome({ added = null } = {}) {
   const sharedClassIds = new Set(classes.filter((c) => c.shareId).map((c) => c.id));
   const sessions = LibraryCore.groupSharedSessions(shown, {
     preferredIds: library.preferredPrimary || [],
+    // The lecture on screen while it records stays a card of its own.
+    pinnedIds: lecture.id && mode !== 'idle' ? [lecture.id] : [],
+    selfId: login.user?.id || '',
     sharedClassIds,
   });
   sessionByPrimary = new Map(sessions.map((s) => [s.primary.id, s]));
@@ -5517,6 +5521,9 @@ function applyMeterState(prefix, { text, left, percent, level, fraction, used })
   requestAnimationFrame(() => requestAnimationFrame(() => (fill.style.width = width)));
 }
 
+// This account's lectures, without classmates' ones (they don't use its storage).
+const ownLectures = () => library.lectures.filter((l) => !l.readOnly);
+
 function remoteHomeStorageSummary() {
   const activeRemote = (prefs.storageMode === 'remote' && prefs.storageUrl) || (prefs.storageHostEnabled && storageHostStatus.url);
   const st = serverConfigCache?.storage;
@@ -5528,7 +5535,7 @@ function remoteHomeStorageSummary() {
   const free = Math.max(0, Number(st.tntFreeBytes) || 0);
   if (!isOwner && !cfg?.allowFriendPersonalBackups) {
     const cap = used + free;
-    const est = LibraryCore.storage({ used, quota: cap || 1, lectures: library.lectures });
+    const est = LibraryCore.storage({ used, quota: cap || 1, lectures: ownLectures() });
     const fraction = cap > 0 ? Math.min(1, used / cap) : 0;
     const percent = Math.round(fraction * 100);
     return {
@@ -5543,7 +5550,7 @@ function remoteHomeStorageSummary() {
   const cap = st.maxServerStorageBytes > 0
     ? Math.min(st.maxServerStorageBytes, used + Math.max(0, Number(st.diskFreeBytes) || free))
     : (st.diskTotalBytes > 0 ? used + free : 0);
-  const est = LibraryCore.storage({ used, quota: cap || 1, lectures: library.lectures });
+  const est = LibraryCore.storage({ used, quota: cap || 1, lectures: ownLectures() });
   const fraction = cap > 0 ? Math.min(1, used / cap) : 0;
   const percent = Math.round(fraction * 100);
   return {
@@ -5558,7 +5565,7 @@ function remoteHomeStorageSummary() {
 
 function renderStorage() {
   const used = library.lectures.filter((l) => !deleting.has(l.id)).reduce((sum, l) => sum + l.size, 0);
-  const info = LibraryCore.storage({ used, quota: library.quota, lectures: library.lectures });
+  const info = LibraryCore.storage({ used, quota: library.quota, lectures: ownLectures() });
   applyMeterState('settings-storage', { ...info, used });
   const homeInfo = remoteHomeStorageSummary() || { ...info, used };
   applyMeterState('storage', homeInfo);

@@ -4,6 +4,7 @@
 // Standalone headless Ubuntu / Linux storage server for TNoteTaker.
 // Uses only Node.js built-ins + ./storage.js (zero Electron/GUI dependencies).
 
+const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { createStorageServer, suggestServerUrl } = require('./storage.js');
@@ -41,34 +42,58 @@ const port = Number(argValue('--port') || process.env.TNT_SERVER_PORT || 47832);
 const host = argValue('--host') || process.env.TNT_SERVER_HOST || '0.0.0.0';
 const publicUrl = argValue('--public-url') || process.env.TNT_PUBLIC_URL || '';
 
-const server = createStorageServer({ rootDir, publicUrl });
+// Whether a server already answers on this port (the systemd service, say).
+function portInUse() {
+  return new Promise((resolve) => {
+    const socket = net.connect({ port, host: '127.0.0.1' });
+    socket.once('connect', () => {
+      socket.destroy();
+      resolve(true);
+    });
+    socket.once('error', () => resolve(false));
+  });
+}
 
-if (hasFlag('--reset-claim')) {
-  const code = server.resetClaim();
-  console.log(`Claim reset cleanly.\nNew Claim Code: ${code}`);
+async function resetClaim() {
+  // A running server keeps its state in memory and would write the old owner back.
+  if (await portInUse()) {
+    console.error(`A server is running on port ${port}. Stop it first (sudo systemctl stop tnote-server), reset, then start it again.`);
+    process.exit(1);
+  }
+  const code = createStorageServer({ rootDir, publicUrl }).resetClaim();
+  console.log(`Claim reset. The old owner key and all earlier class invites no longer work.\nNew Claim Code: ${code}`);
   process.exit(0);
 }
 
-server.listen(port, host).then((addr) => {
-  const snap = server.state();
-  const url = publicUrl || suggestServerUrl(addr.port);
-  console.log(`\nTNoteTaker Storage Server running`);
-  console.log(`  URL:        ${url} (listening on ${host}:${addr.port})`);
-  console.log(`  Directory:  ${rootDir}`);
-  if (snap.claimedBy) {
-    console.log(`  Status:     Claimed by ${snap.ownerName || snap.claimedBy}`);
-  } else {
-    console.log(`  Status:     UNCLAIMED — open TNoteTaker → Settings → Storage and claim with:`);
-    console.log(`  Claim Code: ${snap.claimCode}`);
-  }
-  console.log('');
-}).catch((err) => {
-  console.error(`Failed to start server: ${err.message}`);
-  process.exit(1);
-});
+if (hasFlag('--reset-claim')) {
+  resetClaim();
+} else {
+  start();
+}
 
-for (const sig of ['SIGINT', 'SIGTERM']) {
-  process.on(sig, () => {
-    server.close().then(() => process.exit(0));
+function start() {
+  const server = createStorageServer({ rootDir, publicUrl });
+  server.listen(port, host).then((addr) => {
+    const snap = server.state();
+    const url = publicUrl || suggestServerUrl(addr.port);
+    console.log(`\nTNoteTaker Storage Server running`);
+    console.log(`  URL:        ${url} (listening on ${host}:${addr.port})`);
+    console.log(`  Directory:  ${rootDir}`);
+    if (snap.claimedBy) {
+      console.log(`  Status:     Claimed by ${snap.ownerName || snap.claimedBy}`);
+    } else {
+      console.log(`  Status:     UNCLAIMED — open TNoteTaker → Settings → Storage and claim with:`);
+      console.log(`  Claim Code: ${snap.claimCode}`);
+    }
+    console.log('');
+  }).catch((err) => {
+    console.error(`Failed to start server: ${err.message}`);
+    process.exit(1);
   });
+
+  for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.on(sig, () => {
+      server.close().then(() => process.exit(0));
+    });
+  }
 }

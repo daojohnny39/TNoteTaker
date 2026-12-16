@@ -47,6 +47,8 @@ const MAX_BODY = 8 * 1024 * 1024; // base64 characters; the table allows the sam
 const MAX_TITLE = 200;
 const MAX_PREVIEW = 300;
 const MAX_CLASS_NAME = 60; // the table allows the same
+// A classmate's lecture, unpacked, at most (the app saves up to 50M characters).
+const MAX_SHARED_TEXT = 200 * 1024 * 1024;
 const MAX_CLASSES = 100; // per account; the table allows more, for computers racing to add one
 const LIST_COLUMNS = 'id,title,started_at,duration,preview,note_count,size,updated_at,class_id';
 // The same, on an account whose database has no class_id yet.
@@ -187,6 +189,7 @@ function createLibrary({
 
   const bodyFile = (id) => path.join(folder, `${id}.br`);
   const sharedBodyFile = (id) => path.join(folder, `shared-${id}.br`);
+  const directoryDenied = new Set(); // servers that won't take this account's class list
 
   function authorInfo() {
     const info = typeof getAuthor === 'function' ? getAuthor() : null;
@@ -201,11 +204,34 @@ function createLibrary({
     const configured = typeof getStorage === 'function' ? getStorage() : null;
     if (cls.shareUrl && cls.shareToken) {
       const origin = String(cls.shareUrl).replace(/\/+$/, '');
-      if (configured?.kind === 'remote' && configured.origin === origin) return configured;
+      // Your own class on your own server goes with your key. Anyone else's class
+      // only ever gets their invite, even if the invite points at your server.
+      const mine = !cls.shareOwnerId || cls.shareOwnerId === user;
+      if (mine && configured?.kind === 'remote' && configured.origin === origin) return configured;
       return createRemoteStore(origin, { token: cls.shareToken });
     }
     return configured || null;
   }
+
+  // Takes this account's lecture off a shared class's storage. Queued in the index,
+  // so a delete made offline (or before a restart) still happens on a later sync.
+  function unshare(meta, cls) {
+    if (!meta || !cls?.shareId) return;
+    const queue = (index.sharedDeletes || []).filter((d) => !(d.id === meta.id && d.shareId === cls.shareId));
+    queue.push({
+      id: meta.id,
+      shareId: cls.shareId,
+      shareUrl: cls.shareUrl || '',
+      shareToken: cls.shareToken || '',
+      shareOwnerId: cls.shareOwnerId || '',
+    });
+    index.sharedDeletes = queue;
+    delete meta.sharedRev;
+    delete meta.sharedClassId;
+  }
+
+  // This account's lectures that went to a class's shared storage.
+  const sharedFrom = (key) => Object.values(index.lectures).filter((m) => m.classId === key || m.sharedClassId === key);
 
   function cleanSharedEntry(id, entry) {
     const clean = cleanMeta(entry);
@@ -245,6 +271,11 @@ function createLibrary({
           classRev: Math.floor(number(meta.classRev)),
           sent: Array.isArray(meta.sent) ? meta.sent.filter((h) => typeof h === 'string').slice(-5) : [],
           full: meta.full === true,
+          // Which version went to the shared class and to the storage backup, so a
+          // restart doesn't send everything again.
+          sharedRev: Math.floor(number(meta.sharedRev)) || undefined,
+          sharedClassId: ID.test(String(meta.sharedClassId)) ? meta.sharedClassId : undefined,
+          backedUpRev: Math.floor(number(meta.backedUpRev)) || undefined,
         };
       }
       const classes = {};
@@ -263,6 +294,9 @@ function createLibrary({
           shareOwnerId: String(info.shareOwnerId || ''),
           shareOwnerName: text(info.shareOwnerName || '', 80),
           hidden: Boolean(info.hidden),
+          // A name, color or visibility change not yet sent to shared storage.
+          classMetaDirty: info.classMetaDirty === true,
+          publishedDir: info.publishedDir === true,
         };
       }
       const shared = {};
@@ -279,9 +313,29 @@ function createLibrary({
         deletedClasses: ids(saved.deletedClasses),
         shared,
         preferredPrimary: ids(saved.preferredPrimary),
+        sharedDeletes: (Array.isArray(saved.sharedDeletes) ? saved.sharedDeletes : [])
+          .filter((d) => d && ID.test(String(d.id)) && typeof d.shareId === 'string' && d.shareId)
+          .map((d) => ({
+            id: String(d.id).toLowerCase(),
+            shareId: String(d.shareId),
+            shareUrl: String(d.shareUrl || ''),
+            shareToken: String(d.shareToken || ''),
+            shareOwnerId: String(d.shareOwnerId || ''),
+          })),
+        hiddenShared: ids(saved.hiddenShared),
       };
     } catch {
-      return { quota: DEFAULT_QUOTA, lectures: {}, deleted: [], classes: {}, deletedClasses: [], shared: {}, preferredPrimary: [] };
+      return {
+        quota: DEFAULT_QUOTA,
+        lectures: {},
+        deleted: [],
+        classes: {},
+        deletedClasses: [],
+        shared: {},
+        preferredPrimary: [],
+        sharedDeletes: [],
+        hiddenShared: [],
+      };
     }
   }
 
@@ -520,6 +574,11 @@ function createLibrary({
       if (!meta || gone.has(id)) return;
       moved.push(id);
       if ((meta.classId || null) === target) return;
+      // Out of a shared class: its copy there goes too.
+      for (const key of new Set([meta.classId, meta.sharedClassId])) {
+        const from = key ? index.classes[key] : null;
+        if (from?.shareId) unshare(meta, from);
+      }
       // Only the class goes up (uploadMove()), not the lecture as this computer has it.
       meta.classId = target;
       meta.classRev = (meta.classRev || 0) + 1;
@@ -561,9 +620,7 @@ function createLibrary({
     const hidden = changes.hidden === undefined ? Boolean(info.hidden) : Boolean(changes.hidden);
     if (!name) return { ok: false };
     if (name === info.name && color === info.color && hidden === Boolean(info.hidden)) return { ok: true };
-    const visChanged = hidden !== Boolean(info.hidden);
-    Object.assign(info, { name, color, hidden, dirty: true });
-    if (visChanged || name !== info.name || color !== info.color) info.classMetaDirty = true;
+    Object.assign(info, { name, color, hidden, dirty: true, classMetaDirty: true });
     info.rev++;
     writeIndex();
     emit();
@@ -581,6 +638,9 @@ function createLibrary({
       delete index.shared[sid];
       try { fs.unlinkSync(sharedBodyFile(sid)); } catch {}
     }
+    // Its lectures stay, in no class, so they stop being shared too.
+    const removed = index.classes[key];
+    if (removed?.shareId) for (const meta of sharedFrom(key)) unshare(meta, removed);
     delete index.classes[key];
     writeIndex();
     emit();
@@ -591,13 +651,19 @@ function createLibrary({
   function remove(id) {
     if (!index || !ID.test(String(id))) return { ok: false };
     if (index.shared?.[id] && !index.lectures[id]) {
+      // A classmate's lecture: off this computer's list only, and it stays off.
       delete index.shared[id];
       try { fs.unlinkSync(sharedBodyFile(id)); } catch {}
+      index.hiddenShared = [...(index.hiddenShared || []).filter((x) => x !== id), id].slice(-1000);
       writeIndex();
       emit();
       return { ok: true };
     }
-    const cls = index.lectures[id]?.classId ? index.classes[index.lectures[id].classId] : null;
+    const own = index.lectures[id];
+    for (const key of new Set([own?.classId, own?.sharedClassId])) {
+      const cls = key ? index.classes[key] : null;
+      if (cls?.shareId) unshare(own, cls);
+    }
     gone.add(id);
     // Deleted from the account too, even if it seems never to have got there:
     // its first upload may be on its way.
@@ -607,10 +673,6 @@ function createLibrary({
     writeIndex();
     emit();
     later(0);
-    if (cls?.shareId) {
-      const store = storageForClass(cls);
-      store?.deleteSharedLecture(cls.shareId, id).catch(() => {});
-    }
     const personal = typeof getStorage === 'function' ? getStorage() : null;
     if (personal && user) personal.deletePersonalLecture(user, id).catch(() => {});
     return { ok: true };
@@ -647,7 +709,7 @@ function createLibrary({
       }
       const card = status().lectures.find((m) => m.id === id) || null;
       try {
-        const data = JSON.parse((await decompress(packed)).toString('utf8'));
+        const data = JSON.parse((await decompress(packed, { maxOutputLength: MAX_SHARED_TEXT })).toString('utf8'));
         return { ok: true, meta: card, data, version: shared.sharedUpdatedAt || '' };
       } catch {
         return { ok: false, message: 'This lecture couldn’t be read. It may be damaged.' };
@@ -1076,7 +1138,8 @@ function createLibrary({
     try {
       const existingInfo = await store.getClassInfo(cls.shareId);
       const isOwner = !cls.shareOwnerId || cls.shareOwnerId === me.id;
-      if (!existingInfo || (isOwner && (cls.classMetaDirty || existingInfo.hidden !== Boolean(cls.hidden)))) {
+      // Only the class's owner describes it; a joined class never creates or edits one.
+      if (isOwner && (!existingInfo || cls.classMetaDirty || existingInfo.hidden !== Boolean(cls.hidden))) {
         await store.putClassInfo(cls.shareId, {
           shareId: cls.shareId,
           name: cls.name,
@@ -1087,8 +1150,11 @@ function createLibrary({
           updatedAt: new Date().toISOString(),
         });
         cls.classMetaDirty = false;
-      } else if (existingInfo.name && cls.shareOwnerId && cls.shareOwnerId !== me.id) {
-        cls.name = text(existingInfo.name, MAX_CLASS_NAME) || cls.name;
+      } else if (existingInfo?.name && !isOwner) {
+        // The owner's name for it, unless another class here already has that name.
+        const theirs = text(existingInfo.name, MAX_CLASS_NAME);
+        const clash = Object.values(index.classes).some((c) => c !== cls && c.name.toLowerCase() === theirs.toLowerCase());
+        if (theirs && !clash) cls.name = theirs;
       }
     } catch {
       // Classmate token may still be allowed to list/put lectures even if manifest exists.
@@ -1099,6 +1165,12 @@ function createLibrary({
     const mine = Object.values(index.lectures).filter((m) => m.classId === cls.id && m.hasBody);
     for (const meta of mine) {
       if (meta.sharedRev === meta.rev && meta.sharedClassId === cls.id) continue;
+      // The version being sent: a rename or save during the upload makes a newer one.
+      const sendingRev = meta.rev;
+      // Back in a class it had left: a delete still queued for it there is dropped.
+      if ((index.sharedDeletes || []).some((d) => d.id === meta.id && d.shareId === cls.shareId)) {
+        index.sharedDeletes = index.sharedDeletes.filter((d) => !(d.id === meta.id && d.shareId === cls.shareId));
+      }
       try {
         const packed = fs.readFileSync(bodyFile(meta.id));
         const sharedMeta = {
@@ -1117,8 +1189,12 @@ function createLibrary({
           updatedAt: new Date().toISOString(),
         };
         await store.putSharedLecture(cls.shareId, meta.id, sharedMeta, packed);
-        meta.sharedRev = meta.rev;
-        meta.sharedClassId = cls.id;
+        // save() replaces the lecture's record, so mark the one that's current now.
+        const current = index?.lectures[meta.id];
+        if (current && current.rev === sendingRev && current.classId === cls.id) {
+          current.sharedRev = sendingRev;
+          current.sharedClassId = cls.id;
+        }
       } catch {
         // Retry next sync if drive is temporarily offline or blocked by server owner.
       }
@@ -1134,7 +1210,8 @@ function createLibrary({
       const lid = String(item.id).toLowerCase();
       seen.add(lid);
       // Never shadow one of the user's own local lectures with a shared duplicate.
-      if (index.lectures[lid] || gone.has(lid)) continue;
+      if (index.lectures[lid] || gone.has(lid) || (index.hiddenShared || []).includes(lid)) continue;
+      if ((index.sharedDeletes || []).some((d) => d.id === lid)) continue;
       const clean = cleanSharedEntry(lid, { ...item, classId: cls.id, shareId: cls.shareId });
       if (!clean) continue;
       const prev = index.shared[lid];
@@ -1153,13 +1230,54 @@ function createLibrary({
     return { added };
   }
 
+  // Shared classes and the storage backup sync on their own, so a slow or
+  // switched-off storage server never holds up the account's sync. One at a time;
+  // a kick while one runs makes it go round once more.
+  let externalRunning = false;
+  let externalAgain = false;
+  function kickExternal(forUser) {
+    if (externalRunning) {
+      externalAgain = true;
+      return;
+    }
+    externalRunning = true;
+    (async () => {
+      try {
+        do {
+          externalAgain = false;
+          await syncExternalStorage(forUser).catch(() => {});
+        } while (externalAgain && user === forUser && index);
+      } finally {
+        externalRunning = false;
+      }
+    })();
+  }
+
   async function syncExternalStorage(forUser) {
     if (!index || user !== forUser) return;
+    for (const d of [...(index.sharedDeletes || [])]) {
+      if (user !== forUser || !index) return;
+      const store = storageForClass(d);
+      if (!store) continue;
+      let done = false;
+      try {
+        await store.deleteSharedLecture(d.shareId, d.id);
+        done = true;
+      } catch (err) {
+        // Refused for good (not ours, or no access any more): nothing more to try.
+        done = err?.status === 403 || err?.status === 401;
+      }
+      if (done && index) {
+        index.sharedDeletes = index.sharedDeletes.filter((x) => x !== d);
+        writeIndex();
+      }
+    }
     const personal = typeof getStorage === 'function' ? getStorage() : null;
     if (personal) {
       for (const meta of Object.values(index.lectures)) {
         if (user !== forUser || !index) return;
         if (!meta.hasBody || meta.backedUpRev === meta.rev) continue;
+        const sendingRev = meta.rev;
         try {
           const packed = fs.readFileSync(bodyFile(meta.id));
           await personal.putPersonalLecture(forUser, meta.id, {
@@ -1174,7 +1292,8 @@ function createLibrary({
             size: meta.size,
             updatedAt: new Date().toISOString(),
           }, packed);
-          meta.backedUpRev = meta.rev;
+          const current = index?.lectures[meta.id];
+          if (current && current.rev === sendingRev) current.backedUpRev = sendingRev;
           writeIndex();
         } catch {
           // Leave dirty backup revision for next pass.
@@ -1184,11 +1303,13 @@ function createLibrary({
     let changed = false;
     const me = authorInfo();
     const hostInfo = typeof getHostInfo === 'function' ? getHostInfo() : null;
-    const directoryStore = personal?.kind === 'remote'
+    let directoryStore = personal?.kind === 'remote'
       ? personal
       : (hostInfo?.enabled && hostInfo.url && hostInfo.ownerKey
         ? createRemoteStore(hostInfo.url, { token: hostInfo.ownerKey })
         : null);
+    // Only a server's owner may list classes on it; a friend's server says no once.
+    if (directoryStore && directoryDenied.has(directoryStore.origin)) directoryStore = null;
     for (const cls of Object.values(index.classes)) {
       if (user !== forUser || !index) return;
       // On a remote server or built-in friend host, publish non-shared class headers too
@@ -1209,8 +1330,12 @@ function createLibrary({
             cls.publishedDir = true;
             cls.classMetaDirty = false;
             writeIndex();
-          } catch {
+          } catch (err) {
             // Best-effort directory header publish.
+            if (err?.status === 403) {
+              directoryDenied.add(directoryStore.origin);
+              directoryStore = null;
+            }
           }
         }
         continue;
@@ -1320,18 +1445,23 @@ function createLibrary({
       };
     }
 
-    // Reuse an existing linked class or same-named class instead of duplicating.
-    let existing = Object.values(index.classes).find((c) => c.shareId === parsed.shareId)
-      || Object.values(index.classes).find((c) => c.name.toLowerCase() === parsed.name.toLowerCase());
+    // Only the class already linked to this invite is reused. A class of yours that
+    // just has the same name stays yours: linking it would send all its lectures to
+    // someone else's storage.
+    let existing = Object.values(index.classes).find((c) => c.shareId === parsed.shareId);
 
     if (!existing) {
       if (Object.keys(index.classes).length >= MAX_CLASSES) {
         return { ok: false, message: `You can have up to ${MAX_CLASSES} classes. Delete one you don’t need first.` };
       }
       const id = crypto.randomUUID();
+      const wanted = text(parsed.name, MAX_CLASS_NAME) || 'Shared Class';
+      const taken = (name) => Object.values(index.classes).some((c) => c.name.toLowerCase() === name.toLowerCase());
+      let name = wanted;
+      for (let n = 2; taken(name) && n < 100; n++) name = `${wanted.slice(0, MAX_CLASS_NAME - 5).trim()} (${n})`;
       existing = {
         id,
-        name: text(parsed.name, MAX_CLASS_NAME) || 'Shared Class',
+        name,
         color: colorOf(parsed.color),
         createdAt: new Date().toISOString(),
         rev: 1,
@@ -1371,6 +1501,8 @@ function createLibrary({
       delete index.shared[sid];
       try { fs.unlinkSync(sharedBodyFile(sid)); } catch {}
     }
+    // Stops sharing your lectures too: their copies come off the class's storage.
+    if (cls.shareId) for (const meta of sharedFrom(key)) unshare(meta, cls);
     cls.shareId = '';
     cls.shareUrl = '';
     cls.shareToken = '';
@@ -1378,6 +1510,7 @@ function createLibrary({
     cls.shareOwnerName = '';
     writeIndex();
     emit();
+    later(0);
     return { ok: true };
   }
 
@@ -1398,7 +1531,7 @@ function createLibrary({
     const forUser = user;
     if (!index || !forUser) return;
     if (!client) {
-      await syncExternalStorage(forUser);
+      kickExternal(forUser);
       setSync('unavailable');
       return;
     }
@@ -1476,14 +1609,14 @@ function createLibrary({
         if (user !== forUser) return;
       }
       if (problem) throw problem;
-      await syncExternalStorage(forUser);
+      kickExternal(forUser);
       failures = 0;
       setSync(full ? 'full' : 'synced');
       if (classesShown !== classesOk) emit();
     } catch (err) {
       if (user !== forUser || !index) return;
       const kind = classify(err);
-      await syncExternalStorage(forUser);
+      kickExternal(forUser);
       setSync(kind, kind === 'error' ? String(err?.message || err) : '');
       if (kind === 'unavailable') later(UNAVAILABLE_RETRY, { list: true });
       else if (kind !== 'full') later(RETRY_DELAYS[Math.min(failures++, RETRY_DELAYS.length - 1)], { list: true });

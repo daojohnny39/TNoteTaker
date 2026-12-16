@@ -29,10 +29,17 @@ function makeClaimCode() {
 
 function safeSegment(value, label = 'segment') {
   const s = String(value || '').trim();
-  if (!s || s.length > 120 || s === '.' || s === '..' || !/^[a-zA-Z0-9._-]+$/.test(s)) {
+  if (!s || s.length > 120 || s.startsWith('.') || s.endsWith('.') || !/^[a-zA-Z0-9._-]+$/.test(s)) {
     throw new Error(`Invalid ${label}: "${s}"`);
   }
   return s;
+}
+
+// Ids that name folders on disk (users, classes, lectures). Lowercased, because
+// Windows and macOS folders ignore case: "Victim" and "victim" must be one id,
+// not two users sharing one backup folder.
+function idSegment(value, label = 'id') {
+  return safeSegment(value, label).toLowerCase();
 }
 
 function b64uEncode(bufOrStr) {
@@ -54,7 +61,7 @@ function timingSafeEqualStr(a, b) {
 // classmate was invited to one exact `shareId` without exposing the owner's key.
 function createClassToken(secret, { shareId, ownerId = '', issuedAt = Date.now() }) {
   if (!secret) throw new Error('Storage server secret is required to mint a class token');
-  const payload = b64uEncode(JSON.stringify({ shareId: safeSegment(shareId, 'shareId'), ownerId, iat: issuedAt }));
+  const payload = b64uEncode(JSON.stringify({ shareId: idSegment(shareId, 'shareId'), ownerId, iat: issuedAt }));
   const sig = crypto.createHmac('sha256', String(secret)).update(payload).digest('base64url');
   return `${TOKEN_PREFIX}${payload}.${sig}`;
 }
@@ -71,8 +78,7 @@ function verifyClassToken(secret, token) {
   try {
     const parsed = JSON.parse(b64uDecode(payload).toString('utf8'));
     if (!parsed || typeof parsed.shareId !== 'string') return null;
-    safeSegment(parsed.shareId, 'shareId');
-    return parsed;
+    return { ...parsed, shareId: idSegment(parsed.shareId, 'shareId') };
   } catch {
     return null;
   }
@@ -202,8 +208,8 @@ function createFolderStore(rootDir) {
   const root = path.resolve(String(rootDir || ''));
   if (!rootDir) throw new Error('Storage folder path is required');
 
-  const personalDir = (scope) => path.join(root, 'personal', safeSegment(scope || 'default', 'scope'), 'lectures');
-  const sharedRoot = (shareId) => path.join(root, 'shared', safeSegment(shareId, 'shareId'));
+  const personalDir = (scope) => path.join(root, 'personal', idSegment(scope || 'default', 'scope'), 'lectures');
+  const sharedRoot = (shareId) => path.join(root, 'shared', idSegment(shareId, 'shareId'));
   const sharedLectures = (shareId) => path.join(sharedRoot(shareId), 'lectures');
 
   return {
@@ -239,15 +245,16 @@ function createFolderStore(rootDir) {
       const items = [];
       for (const entry of entries) {
         if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-        const meta = await readJsonIfExists(path.join(dir, entry.name));
-        if (meta && meta.id) items.push(meta);
+        const meta = await readJsonIfExists(path.join(dir, entry.name)).catch(() => null);
+        // A file only speaks for the lecture it's named after.
+        if (meta && String(meta.id || '').toLowerCase() === entry.name.slice(0, -5).toLowerCase()) items.push(meta);
       }
       return items;
     },
 
     async putSharedLecture(shareId, id, meta, bodyBuffer) {
       const dir = sharedLectures(shareId);
-      const safeId = safeSegment(id, 'lecture id');
+      const safeId = idSegment(id, 'lecture id');
       if (bodyBuffer) {
         await atomicWrite(path.join(dir, `${safeId}.br`), bodyBuffer);
       }
@@ -255,13 +262,13 @@ function createFolderStore(rootDir) {
     },
 
     async getSharedLectureBody(shareId, id) {
-      const safeId = safeSegment(id, 'lecture id');
+      const safeId = idSegment(id, 'lecture id');
       return readBufferIfExists(path.join(sharedLectures(shareId), `${safeId}.br`));
     },
 
     async deleteSharedLecture(shareId, id) {
       const dir = sharedLectures(shareId);
-      const safeId = safeSegment(id, 'lecture id');
+      const safeId = idSegment(id, 'lecture id');
       await Promise.all([
         removeIfExists(path.join(dir, `${safeId}.json`)),
         removeIfExists(path.join(dir, `${safeId}.br`)),
@@ -280,15 +287,16 @@ function createFolderStore(rootDir) {
       const items = [];
       for (const entry of entries) {
         if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
-        const meta = await readJsonIfExists(path.join(dir, entry.name));
-        if (meta && meta.id) items.push(meta);
+        const meta = await readJsonIfExists(path.join(dir, entry.name)).catch(() => null);
+        // A file only speaks for the lecture it's named after.
+        if (meta && String(meta.id || '').toLowerCase() === entry.name.slice(0, -5).toLowerCase()) items.push(meta);
       }
       return items;
     },
 
     async putPersonalLecture(scope, id, meta, bodyBuffer) {
       const dir = personalDir(scope);
-      const safeId = safeSegment(id, 'lecture id');
+      const safeId = idSegment(id, 'lecture id');
       if (bodyBuffer) {
         await atomicWrite(path.join(dir, `${safeId}.br`), bodyBuffer);
       }
@@ -296,13 +304,13 @@ function createFolderStore(rootDir) {
     },
 
     async getPersonalLectureBody(scope, id) {
-      const safeId = safeSegment(id, 'lecture id');
+      const safeId = idSegment(id, 'lecture id');
       return readBufferIfExists(path.join(personalDir(scope), `${safeId}.br`));
     },
 
     async deletePersonalLecture(scope, id) {
       const dir = personalDir(scope);
-      const safeId = safeSegment(id, 'lecture id');
+      const safeId = idSegment(id, 'lecture id');
       await Promise.all([
         removeIfExists(path.join(dir, `${safeId}.json`)),
         removeIfExists(path.join(dir, `${safeId}.br`)),
@@ -312,6 +320,11 @@ function createFolderStore(rootDir) {
 }
 
 // Remote HTTP client speaking TNoteTaker's Storage Server API (/v1/...).
+// How long a request may take before it's given up: a server that's off or
+// unreachable shouldn't hold up anything waiting on it.
+const REQUEST_TIMEOUT = 20_000;
+const BODY_TIMEOUT = 5 * 60_000;
+
 function createRemoteStore(baseUrl, { token = '', onFetch = globalThis.fetch } = {}) {
   const origin = String(baseUrl || '').trim().replace(/\/+$/, '');
   if (!origin) throw new Error('Remote storage URL is required');
@@ -329,7 +342,8 @@ function createRemoteStore(baseUrl, { token = '', onFetch = globalThis.fetch } =
       reqHeaders['Content-Type'] = 'application/octet-stream';
       body = buffer;
     }
-    const res = await onFetch(`${origin}${pathname}`, { method, headers: reqHeaders, body });
+    const timeout = buffer !== undefined || pathname.endsWith('/body') ? BODY_TIMEOUT : REQUEST_TIMEOUT;
+    const res = await onFetch(`${origin}${pathname}`, { method, headers: reqHeaders, body, signal: AbortSignal.timeout(timeout) });
     if (res.status === 404) return null;
     if (!res.ok) {
       let message = `${method} ${pathname} failed (${res.status})`;
@@ -361,16 +375,9 @@ function createRemoteStore(baseUrl, { token = '', onFetch = globalThis.fetch } =
       return request('GET', '/v1/server/status', { tokenOverride: '' });
     },
 
-    async claimServer({ claimCode, ownerId, ownerName, serverName, supabaseUrl = '', supabaseAnonKey = '' }) {
+    async claimServer({ claimCode, ownerId, ownerName, serverName }) {
       return request('POST', '/v1/server/claim', {
-        json: { claimCode, ownerId, ownerName, serverName, supabaseUrl, supabaseAnonKey },
-        tokenOverride: '',
-      });
-    },
-
-    async accountAuth(accessToken) {
-      return request('POST', '/v1/server/account-auth', {
-        json: { accessToken },
+        json: { claimCode, ownerId, ownerName, serverName },
         tokenOverride: '',
       });
     },
@@ -590,15 +597,28 @@ function createStorageServer(options = {}) {
   let allowedShareIds = options.allowedShareIds ? new Set(options.allowedShareIds) : null;
   let publicUrl = String(options.publicUrl || '').replace(/\/+$/, '');
 
-  const stateFile = () => path.join(rootDir, 'server-state.json');
+  // The owner key, signing secret and every user's token live here. `stateDir`
+  // keeps them out of the storage folder, which classmates may mount as a NAS.
+  const stateDir = options.stateDir ? path.resolve(String(options.stateDir)) : null;
+  const stateFile = () => path.join(stateDir || rootDir, 'server-state.json');
+  const legacyStateFile = () => path.join(rootDir, 'server-state.json');
 
   function loadInitialState() {
     fs.mkdirSync(rootDir, { recursive: true });
     let saved = null;
+    let fromLegacy = false;
     try {
       saved = JSON.parse(fs.readFileSync(stateFile(), 'utf8'));
     } catch {
       saved = null;
+    }
+    if (!saved && stateDir) {
+      try {
+        saved = JSON.parse(fs.readFileSync(legacyStateFile(), 'utf8'));
+        fromLegacy = true;
+      } catch {
+        saved = null;
+      }
     }
     const baseCfg = defaultServerConfig(options);
     const hasExplicitOwner = Boolean(options.ownerKey);
@@ -608,8 +628,6 @@ function createStorageServer(options = {}) {
       ownerName: saved?.ownerName || String(options.ownerName || 'Owner'),
       ownerKey: hasExplicitOwner ? String(options.ownerKey) : (saved?.ownerKey || ''),
       claimCode: saved?.claimCode || (hasExplicitOwner || saved?.claimedBy ? '' : makeClaimCode()),
-      supabaseUrl: saved?.supabaseUrl || String(options.supabaseUrl || ''),
-      supabaseAnonKey: saved?.supabaseAnonKey || String(options.supabaseAnonKey || ''),
       config: { ...baseCfg, ...(saved?.config || {}) },
       users: saved?.users && typeof saved.users === 'object' ? saved.users : {},
       friendships: Array.isArray(saved?.friendships) ? saved.friendships : [],
@@ -628,18 +646,20 @@ function createStorageServer(options = {}) {
         createdAt: new Date().toISOString(),
       };
     }
-    persistStateSync(state);
+    if (persistStateSync(state) && fromLegacy) fs.rmSync(legacyStateFile(), { force: true });
     return state;
   }
 
   function persistStateSync(targetState = state) {
     try {
-      fs.mkdirSync(rootDir, { recursive: true });
+      fs.mkdirSync(stateDir || rootDir, { recursive: true });
       const tmp = `${stateFile()}.tmp-${process.pid}`;
       fs.writeFileSync(tmp, JSON.stringify(targetState, null, 2));
       fs.renameSync(tmp, stateFile());
+      return true;
     } catch {
       // Ignore write failures during teardown.
+      return false;
     }
   }
 
@@ -697,13 +717,12 @@ function createStorageServer(options = {}) {
       return { ok: false, status: 403, error: 'Server owner disabled shared drive access' };
     }
     if (auth.fromInvite) {
-      if (state.config.sharePolicy === 'shared-classes') {
-        if (auth.shareId !== shareId) {
-          return { ok: false, status: 403, error: 'Token only grants access to its own shared class' };
-        }
-        if (allowedShareIds && !allowedShareIds.has(shareId)) {
-          return { ok: false, status: 403, error: 'This shared class is no longer hosted on this drive' };
-        }
+      // An invite only ever opens its own class, whatever the policy.
+      if (auth.shareId !== shareId) {
+        return { ok: false, status: 403, error: 'Token only grants access to its own shared class' };
+      }
+      if (state.config.sharePolicy === 'shared-classes' && allowedShareIds && !allowedShareIds.has(shareId)) {
+        return { ok: false, status: 403, error: 'This shared class is no longer hosted on this drive' };
       }
       return true;
     }
@@ -727,14 +746,18 @@ function createStorageServer(options = {}) {
       return { ok: true, role: 'owner', userId: state.claimedBy || 'owner' };
     }
 
-    const matchedUser = Object.values(state.users).find((u) => u.token && timingSafeEqualStr(bearer, u.token));
+    // Owner records sign in with the owner key above only, so a rotated or reset
+    // owner key stops working everywhere.
+    const matchedUser = Object.values(state.users).find(
+      (u) => u.role !== 'owner' && u.token && timingSafeEqualStr(bearer, u.token),
+    );
     if (matchedUser) {
       if (target.kind === 'owner') return { ok: false, status: 403, error: 'Server owner key required' };
       if (target.kind === 'personal') {
         if (!state.config.allowFriendPersonalBackups) {
           return { ok: false, status: 403, error: 'Personal backups on this server are restricted to the owner' };
         }
-        if (target.scope !== matchedUser.userId) {
+        if (target.scope !== String(matchedUser.userId).toLowerCase()) {
           return { ok: false, status: 403, error: 'Cannot access another user’s personal backups' };
         }
         return { ok: true, role: matchedUser.role || 'member', userId: matchedUser.userId, user: matchedUser };
@@ -760,8 +783,27 @@ function createStorageServer(options = {}) {
     if (!claims) return { ok: false, status: 403, error: 'Invalid or expired class share token' };
     const check = canAccessSharedClass({ role: 'classmate', fromInvite: true, shareId: claims.shareId }, target.shareId);
     if (check !== true) return check;
-    return { ok: true, role: 'classmate', shareId: claims.shareId };
+    // Invite holders have no account here; the invite itself is who they are.
+    const tokenHash = crypto.createHash('sha256').update(bearer).digest('base64url');
+    return { ok: true, role: 'classmate', shareId: claims.shareId, tokenHash };
   }
+
+  // Who wrote a shared lecture, kept with it on the server so only they (or the
+  // server owner) can change or remove it later.
+  function writerOf(auth) {
+    if (auth.role === 'owner') return 'owner';
+    if (auth.userId) return `user:${auth.userId}`;
+    return `invite:${auth.tokenHash}`;
+  }
+
+  function mayChangeLecture(existing, auth) {
+    if (auth.role === 'owner' || !existing) return true;
+    if (existing.writer) return existing.writer === writerOf(auth);
+    // Saved before writers were recorded: only its registered author.
+    return Boolean(auth.userId && existing.authorId && existing.authorId === auth.userId);
+  }
+
+  const publicLecture = ({ writer, ...meta }) => meta;
 
   function sanitizeUser(u) {
     if (!u) return null;
@@ -808,15 +850,13 @@ function createStorageServer(options = {}) {
           if (!state.claimCode || !timingSafeEqualStr(code, state.claimCode)) {
             return sendJson(res, 403, { error: 'Invalid claim code.' });
           }
-          const ownerId = safeSegment(body.ownerId || crypto.randomUUID(), 'ownerId');
+          const ownerId = idSegment(body.ownerId || crypto.randomUUID(), 'ownerId');
           const ownerName = String(body.ownerName || 'Owner').trim().slice(0, 60) || 'Owner';
           const ownerKey = crypto.randomBytes(24).toString('base64url');
           state.claimedBy = ownerId;
           state.ownerName = ownerName;
           state.ownerKey = ownerKey;
           state.claimCode = '';
-          if (body.supabaseUrl) state.supabaseUrl = String(body.supabaseUrl).trim().replace(/\/+$/, '');
-          if (body.supabaseAnonKey) state.supabaseAnonKey = String(body.supabaseAnonKey).trim();
           if (body.serverName) state.config.serverName = String(body.serverName).trim().slice(0, 80) || state.config.serverName;
           const ownerUser = {
             userId: ownerId,
@@ -830,45 +870,18 @@ function createStorageServer(options = {}) {
           persistStateSync();
           return sendJson(res, 200, { ok: true, ownerKey, user: sanitizeUser(ownerUser), config: state.config });
         }
-        if (parts[2] === 'account-auth' && req.method === 'POST') {
-          if (!state.claimedBy || !state.ownerKey) {
-            return sendJson(res, 409, { error: 'This storage server has not been claimed yet.' });
-          }
-          const body = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString('utf8'));
-          const accessToken = String(body?.accessToken || '').trim();
-          if (!accessToken) return sendJson(res, 401, { error: 'Missing account access token.' });
-          let verifiedUser = null;
-          if (typeof options.verifyAccountToken === 'function') {
-            verifiedUser = await options.verifyAccountToken(accessToken, state);
-          } else if (state.supabaseUrl) {
-            const authRes = await fetch(`${state.supabaseUrl}/auth/v1/user`, {
-              headers: {
-                ...(state.supabaseAnonKey ? { apikey: state.supabaseAnonKey } : {}),
-                Authorization: `Bearer ${accessToken}`,
-              },
-            });
-            if (authRes.ok) verifiedUser = await authRes.json();
-          }
-          if (!verifiedUser?.id || !timingSafeEqualStr(String(verifiedUser.id), String(state.claimedBy))) {
-            return sendJson(res, 403, { error: 'Signed-in account does not match the owner of this server.' });
-          }
-          return sendJson(res, 200, {
-            ok: true,
-            ownerKey: state.ownerKey,
-            user: sanitizeUser(state.users[state.claimedBy]),
-            config: state.config,
-            storage: await getStorageStats(),
-          });
-        }
         if (parts[2] === 'config') {
-          const auth = authorize(req, { kind: req.method === 'PUT' ? 'owner' : 'health' });
+          const auth = authorize(req, { kind: req.method === 'PUT' ? 'owner' : 'user' });
           if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
           if (req.method === 'GET') {
+            const storage = await getStorageStats();
+            // Where the files are on the server's disk is the owner's business.
+            if (auth.role !== 'owner') delete storage.rootDir;
             return sendJson(res, 200, {
               config: state.config,
               claimed: Boolean(state.claimedBy),
               role: auth.role,
-              storage: await getStorageStats(),
+              storage,
               stats: {
                 users: Object.keys(state.users).length,
                 classes: Object.keys(state.classes).length,
@@ -935,7 +948,7 @@ function createStorageServer(options = {}) {
           if (!auth.ok && !state.config.allowFriendRegistration) {
             return sendJson(res, 403, { error: 'The server owner has disabled new friend registrations.' });
           }
-          const userId = safeSegment(body.userId || crypto.randomUUID(), 'userId');
+          const userId = idSegment(body.userId || crypto.randomUUID(), 'userId');
           const displayName = String(body.displayName || '').trim().slice(0, 60) || 'Student';
           let existing = state.users[userId];
           if (existing) {
@@ -1000,7 +1013,7 @@ function createStorageServer(options = {}) {
         if (parts.length === 3 && parts[2] === 'request' && req.method === 'POST') {
           const body = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString('utf8'));
           const code = String(body.friendCode || body.targetFriendCode || '').trim().toUpperCase();
-          const targetId = String(body.targetUserId || '').trim();
+          const targetId = String(body.targetUserId || '').trim().toLowerCase();
           const target = Object.values(state.users).find(
             (u) => (code && u.friendCode === code) || (targetId && u.userId === targetId),
           );
@@ -1038,7 +1051,7 @@ function createStorageServer(options = {}) {
         }
 
         if (parts.length === 4 && parts[3] === 'respond' && req.method === 'POST') {
-          const reqId = safeSegment(parts[2], 'friend request');
+          const reqId = idSegment(parts[2], 'friend request');
           const body = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString('utf8'));
           const f = state.friendships.find((item) => item.id === reqId);
           if (!f) return sendJson(res, 404, { error: 'Friend request not found' });
@@ -1054,17 +1067,19 @@ function createStorageServer(options = {}) {
         }
 
         if (parts.length === 3 && req.method === 'DELETE') {
-          const targetId = safeSegment(parts[2], 'friend id');
-          state.friendships = state.friendships.filter(
-            (f) => f.id !== targetId && !((f.fromId === me && f.toId === targetId) || (f.fromId === targetId && f.toId === me)),
-          );
+          const targetId = idSegment(parts[2], 'friend id');
+          // Only friendships you're part of, found by their id or by the other person's id.
+          state.friendships = state.friendships.filter((f) => {
+            const mine = f.fromId === me || f.toId === me;
+            return !(mine && (f.id === targetId || f.fromId === targetId || f.toId === targetId));
+          });
           persistStateSync();
           return sendJson(res, 200, { ok: true });
         }
 
         // List ONLY non-hidden classes belonging to an approved friend — NEVER contents!
         if (parts.length === 4 && parts[3] === 'classes' && req.method === 'GET') {
-          const friendId = safeSegment(parts[2], 'friend id');
+          const friendId = idSegment(parts[2], 'friend id');
           if (!areFriends(me, friendId)) {
             return sendJson(res, 403, { error: 'You must be approved friends to see their classes.' });
           }
@@ -1101,7 +1116,7 @@ function createStorageServer(options = {}) {
         }
 
         if (parts.length === 4 && parts[3] === 'invite' && req.method === 'POST') {
-          const shareId = safeSegment(parts[2], 'shareId');
+          const shareId = idSegment(parts[2], 'shareId');
           const cls = state.classes[shareId];
           if (!cls) return sendJson(res, 404, { error: 'Shared class not found on this server.' });
           if (auth.role !== 'owner' && cls.ownerId !== me) {
@@ -1121,7 +1136,7 @@ function createStorageServer(options = {}) {
         }
 
         if (parts.length === 4 && parts[3] === 'request-join' && req.method === 'POST') {
-          const shareId = safeSegment(parts[2], 'shareId');
+          const shareId = idSegment(parts[2], 'shareId');
           const cls = state.classes[shareId];
           if (!cls || cls.hidden) {
             return sendJson(res, 403, { error: 'This class is hidden or unavailable. An invite code is required.' });
@@ -1180,7 +1195,7 @@ function createStorageServer(options = {}) {
         }
 
         if (parts.length === 5 && parts[2] === 'join-requests' && parts[4] === 'respond' && req.method === 'POST') {
-          const reqId = safeSegment(parts[3], 'request id');
+          const reqId = idSegment(parts[3], 'request id');
           const body = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString('utf8'));
           const reqEntry = state.joinRequests.find((r) => r.id === reqId);
           if (!reqEntry) return sendJson(res, 404, { error: 'Join request not found' });
@@ -1211,7 +1226,7 @@ function createStorageServer(options = {}) {
         }
 
         if (parts.length === 4 && parts[2] === 'join-requests' && req.method === 'DELETE') {
-          const reqId = safeSegment(parts[3], 'request id');
+          const reqId = idSegment(parts[3], 'request id');
           state.joinRequests = state.joinRequests.filter((r) => !(r.id === reqId && (r.fromId === me || r.classOwnerId === me || auth.role === 'owner')));
           persistStateSync();
           return sendJson(res, 200, { ok: true });
@@ -1220,7 +1235,7 @@ function createStorageServer(options = {}) {
 
       // --- Shared class storage ---
       if (parts[0] === 'v1' && parts[1] === 'shared' && parts.length >= 4) {
-        const shareId = safeSegment(parts[2], 'shareId');
+        const shareId = idSegment(parts[2], 'shareId');
         const auth = authorize(req, { kind: 'shared', shareId });
         if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
 
@@ -1236,15 +1251,18 @@ function createStorageServer(options = {}) {
             if (auth.role !== 'owner' && (!prev || prev.ownerId !== auth.userId)) {
               return sendJson(res, 403, { error: 'Only the server or class owner can create or update shared classes.' });
             }
-            const ownerId = prev?.ownerId || info.ownerId || auth.userId || state.claimedBy || 'owner';
+            const ownerId = prev?.ownerId || (typeof info.ownerId === 'string' && info.ownerId.trim()) || auth.userId || state.claimedBy || 'owner';
+            // Only the fields a class has, so server-state.json can't be stuffed.
             const merged = {
               ...(prev || {}),
-              ...info,
+              name: String(info.name ?? prev?.name ?? '').trim().slice(0, 80) || 'Shared Class',
+              color: String(info.color ?? prev?.color ?? 'clay').slice(0, 20),
+              ownerName: String(info.ownerName ?? prev?.ownerName ?? '').trim().slice(0, 80),
               shareId,
               ownerId,
               hidden: Boolean(info.hidden),
               members: [...new Set([...(prev?.members || []), ownerId, ...(auth.userId ? [auth.userId] : [])])],
-              updatedAt: info.updatedAt || new Date().toISOString(),
+              updatedAt: new Date().toISOString(),
             };
             state.classes[shareId] = merged;
             persistStateSync();
@@ -1255,21 +1273,21 @@ function createStorageServer(options = {}) {
 
         if (parts.length === 4 && parts[3] === 'lectures' && req.method === 'GET') {
           const lectures = await folder.listSharedLectures(shareId);
-          return sendJson(res, 200, { lectures });
+          return sendJson(res, 200, { lectures: lectures.map(publicLecture) });
         }
 
         if (parts.length === 5 && parts[3] === 'lectures') {
-          const id = safeSegment(parts[4], 'lecture id');
+          const id = idSegment(parts[4], 'lecture id');
           const existing = await readJsonIfExists(path.join(folder.root, 'shared', shareId, 'lectures', `${id}.json`));
-          if (auth.role !== 'owner' && existing?.authorId) {
-            const ownerId = state.classes[shareId]?.ownerId;
-            if (auth.userId ? existing.authorId !== auth.userId : (ownerId && existing.authorId === ownerId)) {
-              return sendJson(res, 403, { error: 'You can only update or remove your own recordings in this shared class.' });
-            }
+          if (!mayChangeLecture(existing, auth)) {
+            return sendJson(res, 403, { error: 'You can only update or remove your own recordings in this shared class.' });
           }
           if (req.method === 'PUT') {
             const meta = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString('utf8'));
+            if (!meta || typeof meta !== 'object' || Array.isArray(meta)) return sendJson(res, 400, { error: 'Bad lecture' });
             if (auth.role !== 'owner' && auth.userId) meta.authorId = auth.userId;
+            meta.id = id;
+            meta.writer = existing?.writer || writerOf(auth);
             await folder.putSharedLecture(shareId, id, meta);
             return sendJson(res, 200, { ok: true });
           }
@@ -1280,7 +1298,7 @@ function createStorageServer(options = {}) {
         }
 
         if (parts.length === 6 && parts[3] === 'lectures' && parts[5] === 'body') {
-          const id = safeSegment(parts[4], 'lecture id');
+          const id = idSegment(parts[4], 'lecture id');
           if (req.method === 'GET') {
             const buf = await folder.getSharedLectureBody(shareId, id);
             if (!buf) return sendJson(res, 404, { error: 'Lecture body not found' });
@@ -1289,11 +1307,8 @@ function createStorageServer(options = {}) {
           }
           if (req.method === 'PUT') {
             const existing = await readJsonIfExists(path.join(folder.root, 'shared', shareId, 'lectures', `${id}.json`));
-            if (auth.role !== 'owner' && existing?.authorId) {
-              const ownerId = state.classes[shareId]?.ownerId;
-              if (auth.userId ? existing.authorId !== auth.userId : (ownerId && existing.authorId === ownerId)) {
-                return sendJson(res, 403, { error: 'You can only upload audio for your own recordings in this shared class.' });
-              }
+            if (!mayChangeLecture(existing, auth)) {
+              return sendJson(res, 403, { error: 'You can only upload your own recordings in this shared class.' });
             }
             const buf = await readBody(req, MAX_BODY_BYTES);
             const targetFile = path.join(folder.root, 'shared', shareId, 'lectures', `${id}.br`);
@@ -1307,7 +1322,7 @@ function createStorageServer(options = {}) {
 
       // --- Personal backups (owner always allowed; friends gated by allowFriendPersonalBackups & quota) ---
       if (parts[0] === 'v1' && parts[1] === 'personal' && parts.length >= 4) {
-        const scope = safeSegment(parts[2], 'scope');
+        const scope = idSegment(parts[2], 'scope');
         const auth = authorize(req, { kind: 'personal', scope });
         if (!auth.ok) return sendJson(res, auth.status, { error: auth.error });
 
@@ -1316,7 +1331,7 @@ function createStorageServer(options = {}) {
           return sendJson(res, 200, { lectures });
         }
         if (parts.length === 5 && parts[3] === 'lectures') {
-          const id = safeSegment(parts[4], 'lecture id');
+          const id = idSegment(parts[4], 'lecture id');
           if (req.method === 'PUT') {
             const meta = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString('utf8'));
             await folder.putPersonalLecture(scope, id, meta);
@@ -1328,7 +1343,7 @@ function createStorageServer(options = {}) {
           }
         }
         if (parts.length === 6 && parts[3] === 'lectures' && parts[5] === 'body') {
-          const id = safeSegment(parts[4], 'lecture id');
+          const id = idSegment(parts[4], 'lecture id');
           if (req.method === 'GET') {
             const buf = await folder.getPersonalLectureBody(scope, id);
             if (!buf) return sendJson(res, 404, { error: 'Lecture body not found' });
@@ -1361,9 +1376,15 @@ function createStorageServer(options = {}) {
 
   return {
     state: () => state,
+    // Hands the server to a new owner: the old owner's key and record go, and a new
+    // signing secret means every class invite made before the reset stops working.
     resetClaim() {
+      for (const [id, u] of Object.entries(state.users)) {
+        if (u.role === 'owner' || id === state.claimedBy) delete state.users[id];
+      }
       state.claimedBy = '';
       state.ownerKey = '';
+      state.secret = crypto.randomBytes(24).toString('base64url');
       state.claimCode = makeClaimCode();
       persistStateSync();
       return state.claimCode;

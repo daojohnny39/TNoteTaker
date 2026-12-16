@@ -215,4 +215,11 @@ test('shared class sessions pick the best transcription and keep alternatives', 
   assert.equal(overridden[0].primary.id, 'a');
   assert.equal(overridden[0].best.id, 'b');
   assert.deepEqual(overridden[0].others.map((o) => o.id), ['b']);
+  // Your own recording is the card you see, even when a classmate's scores higher.
+  const mine = groupSharedSessions([missed, complete], { sharedClassIds: new Set([bio]), selfId: 'u-alex' });
+  assert.equal(mine[0].primary.id, 'a');
+  assert.equal(mine[0].best.id, 'b');
+  // The lecture recording right now stays on top of a choice made earlier.
+  const live = groupSharedSessions([missed, complete], { sharedClassIds: new Set([bio]), selfId: 'u-alex', preferredIds: ['b'], pinnedIds: ['a'] });
+  assert.equal(live[0].primary.id, 'a');
 });

@@ -1183,6 +1183,97 @@ test('friends link a shared class via remote storage server, see attribution, an
   }
 });
 
+test('shared classes: a join never takes over a same-named class, and shared copies follow moves, removals and restarts', async () => {
+  const { createStorageServer, createRemoteStore } = require('../src/storage.js');
+  const storageDir = tempDir();
+  const dirA = tempDir();
+  const dirB = tempDir();
+  const server = createStorageServer({ rootDir: storageDir, ownerKey: 'k-owner', claimedBy: USER, secret: 's-lib', sharePolicy: 'shared-classes' });
+  const { port } = await server.listen(0, '127.0.0.1');
+  const url = `http://127.0.0.1:${port}`;
+  const ownerStore = createRemoteStore(url, { token: 'k-owner' });
+  let puts = 0;
+  const counting = { ...ownerStore, putSharedLecture: (...args) => { puts++; return ownerStore.putSharedLecture(...args); } };
+  const accountA = fakeAccount();
+  const accountB = fakeAccount();
+  const timersA = fakeTimers();
+  const timersB = fakeTimers();
+  const hostInfo = { enabled: true, url, secret: 's-lib', sharePolicy: 'shared-classes' };
+  const makeA = () => createLibrary({
+    dataDir: dirA,
+    getClient: () => accountA.client,
+    getStorage: () => counting,
+    getAuthor: () => ({ name: 'Alice' }),
+    getHostInfo: () => hostInfo,
+    timers: timersA,
+  });
+  async function until(check, timers) {
+    for (let i = 0; i < 300; i++) {
+      if (await check()) return true;
+      await timers.flush();
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    return false;
+  }
+  try {
+    let libA = makeA();
+    libA.start(USER);
+    const bio = id(30);
+    libA.addClass({ id: bio, name: 'Biology', color: 'moss' });
+    await libA.save({ meta: meta(1, { classId: bio }), data: body('alice one') });
+    await libA.save({ meta: meta(2, { classId: bio }), data: body('alice two') });
+    const shared = await libA.shareClass(bio);
+    const onServer = () => ownerStore.listSharedLectures(shared.shareId);
+    assert.ok(await until(async () => (await onServer()).length === 2, timersA));
+
+    // Bob's own "Biology" (with a private lecture) stays his: the invite makes a class of its own.
+    const libB = createLibrary({ dataDir: dirB, getClient: () => accountB.client, getAuthor: () => ({ name: 'Bob' }), timers: timersB });
+    libB.start(OTHER);
+    const bobBio = id(40);
+    libB.addClass({ id: bobBio, name: 'Biology', color: 'clay' });
+    await libB.save({ meta: meta(3, { classId: bobBio }), data: body('bob private') });
+    const joined = await libB.joinSharedClass(shared.invite);
+    assert.equal(joined.ok, true);
+    assert.notEqual(joined.id, bobBio);
+    assert.equal(joined.name, 'Biology (2)');
+    libB.refresh();
+    await until(() => libB.status().lectures.filter((l) => l.readOnly).length === 2, timersB);
+    assert.ok(!(await onServer()).some((l) => l.id === id(3)), 'Bob’s private lecture never went to Alice’s server');
+    assert.equal(server.state().classes[shared.shareId].ownerId, USER, 'a join never rewrites the class');
+
+    // A restart doesn't send everything again.
+    const before = puts;
+    libA.stop();
+    libA = makeA();
+    libA.start(USER);
+    libA.refresh();
+    await until(() => false, timersA).catch(() => {});
+    assert.equal(puts, before);
+
+    // Moved out of the class: its shared copy goes, and Bob stops seeing it.
+    await libA.move([id(2)], null);
+    assert.ok(await until(async () => (await onServer()).length === 1, timersA));
+    libB.refresh();
+    assert.ok(await until(() => !libB.status().lectures.some((l) => l.id === id(2)), timersB));
+
+    // Bob takes Alice's lecture off his list: it stays off after the next sync.
+    assert.equal(libB.remove(id(1)).ok, true);
+    libB.refresh();
+    await until(() => false, timersB).catch(() => {});
+    assert.ok(!libB.status().lectures.some((l) => l.id === id(1)));
+    assert.equal((await onServer()).length, 1, 'only Alice can delete her lecture');
+
+    // Alice deletes her lecture: gone from the class.
+    libA.remove(id(1));
+    assert.ok(await until(async () => (await onServer()).length === 0, timersA));
+    libA.stop();
+    libB.stop();
+  } finally {
+    await server.close();
+    for (const dir of [storageDir, dirA, dirB]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Last, so it sees every query the tests above made.
 test('every query names only tables and columns that supabase/setup.sql makes', () => {
   assert.deepEqual([...strays], []);

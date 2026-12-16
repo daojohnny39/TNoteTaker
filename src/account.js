@@ -232,7 +232,10 @@ function describeUser(user) {
   const meta = user.user_metadata && typeof user.user_metadata === 'object' ? user.user_metadata : {};
   const claimedServerUrl = typeof meta.claimedServerUrl === 'string' ? meta.claimedServerUrl.trim().replace(/\/+$/, '') : '';
   const claimedServerName = typeof meta.claimedServerName === 'string' ? meta.claimedServerName.trim().slice(0, 80) : '';
-  return { id: user.id, email: user.email || '', provider, claimedServerUrl, claimedServerName };
+  // The name from Google (or one set on the account), for classmates to see.
+  const rawName = typeof meta.full_name === 'string' ? meta.full_name : typeof meta.name === 'string' ? meta.name : '';
+  const name = rawName.trim().slice(0, 60);
+  return { id: user.id, email: user.email || '', provider, name, claimedServerUrl, claimedServerName };
 }
 
 // `onChange(status)` hears about every change. `openExternal(url)` opens the
@@ -279,9 +282,15 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
 
   const emit = () => onChange(status());
 
+  // The owner key of the storage server this account claimed (user_metadata, so
+  // only this account can read it). Kept out of status(): the window doesn't need it.
+  let claimedKey = '';
+
   function setUser(next) {
     const before = user?.id;
     user = describeUser(next);
+    const key = next?.user_metadata?.claimedServerKey;
+    claimedKey = user && typeof key === 'string' ? key.trim().slice(0, 256) : '';
     if (!user) recovering = false;
     if (user?.id !== before) notice = '';
   }
@@ -523,15 +532,8 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
         session = JSON.parse((await store.getItem(STORAGE_KEY)) || 'null');
       }
       setUser(session?.user);
-      if (session?.user) {
-        // Refresh fresh user_metadata (e.g. claimedServerUrl added on another device).
-        client.auth.getUser().then(({ data: uData }) => {
-          if (uData?.user) {
-            setUser(uData.user);
-            emit();
-          }
-        }).catch(() => {});
-      }
+      // Fresh user_metadata (e.g. a server claimed on another computer).
+      if (session?.user) refreshUser();
     } catch {
       setUser(null);
     }
@@ -539,16 +541,33 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
     emit();
   }
 
-  async function setClaimedServer({ url = '', name = '' } = {}) {
+  async function refreshUser() {
+    if (!client || !user) return;
+    try {
+      const { data } = await client.auth.getUser();
+      if (data?.user && data.user.id === user?.id) {
+        setUser(data.user);
+        emit();
+      }
+    } catch {
+      // Offline: the copy from sign-in stays.
+    }
+  }
+
+  // The claimed server, for this account's other computers to connect to.
+  const claimedServer = () => (user ? { url: user.claimedServerUrl, name: user.claimedServerName, key: claimedKey } : null);
+
+  async function setClaimedServer({ url = '', name = '', key = '' } = {}) {
     if (!client || !user) return { ok: false, message: 'Not signed in' };
     const cleanUrl = String(url || '').trim().replace(/\/+$/, '');
-    const cleanName = String(name || '').trim().slice(0, 80);
-    if (user.claimedServerUrl === cleanUrl && (!cleanName || user.claimedServerName === cleanName)) {
-      return { ok: true, claimedServerUrl: cleanUrl, claimedServerName: user.claimedServerName };
+    const cleanName = String(name || '').trim().slice(0, 80) || (cleanUrl === user.claimedServerUrl ? user.claimedServerName : '');
+    const cleanKey = String(key || '').trim().slice(0, 256);
+    if (user.claimedServerUrl === cleanUrl && user.claimedServerName === cleanName && claimedKey === cleanKey) {
+      return { ok: true, claimedServerUrl: cleanUrl, claimedServerName: cleanName };
     }
     try {
       const { data, error } = await client.auth.updateUser({
-        data: { claimedServerUrl: cleanUrl, claimedServerName: cleanName },
+        data: { claimedServerUrl: cleanUrl, claimedServerName: cleanName, claimedServerKey: cleanKey },
       });
       if (error) return { ok: false, message: error.message };
       if (data?.user) {
@@ -561,20 +580,10 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
     }
   }
 
-  async function accessToken() {
-    if (!client) return '';
-    try {
-      const { data } = await client.auth.getSession();
-      return data?.session?.access_token || '';
-    } catch {
-      return '';
-    }
-  }
-
   return {
     client,
-    config,
-    accessToken,
+    claimedServer,
+    refreshUser,
     setClaimedServer,
     status,
     init,

@@ -207,11 +207,10 @@ test('unclaimed headless server supports claim, owner rules, friends, hidden cla
   }
 });
 
-test('friends connect across separate storage servers and account-auth unlocks claimed server on any instance', async () => {
+test('friends connect across separate storage servers, and the owner key works from any computer', async () => {
   const dirA = tempDir();
   const dirB = tempDir();
-  const verifyAccountToken = async (token) => (token === 'jwt-jack' ? { id: 'acct-jack' } : { id: 'acct-other' });
-  const serverA = createStorageServer({ rootDir: dirA, verifyAccountToken });
+  const serverA = createStorageServer({ rootDir: dirA });
   const serverB = createStorageServer({ rootDir: dirB });
 
   try {
@@ -236,11 +235,10 @@ test('friends connect across separate storage servers and account-auth unlocks c
       ownerName: 'Jack',
     });
 
-    // Instance 2 (different laptop on same account) authenticates via Supabase JWT and configures rules.
-    await assert.rejects(() => createRemoteStore(urlA).accountAuth('jwt-other'), (err) => err.status === 403);
-    const unlocked = await createRemoteStore(urlA).accountAuth('jwt-jack');
-    assert.equal(unlocked.ok, true);
-    const secondLaptop = createRemoteStore(urlA, { token: unlocked.ownerKey });
+    // Instance 2 (a different laptop on the same account) gets the owner key from the
+    // account's metadata, never by sending the server its sign-in token.
+    assert.equal(typeof createRemoteStore(urlA).accountAuth, 'undefined');
+    const secondLaptop = createRemoteStore(urlA, { token: claimA.ownerKey });
     const cfg = await secondLaptop.updateServerConfig({ serverName: 'Jack Multi-Device Server' });
     assert.equal(cfg.config.serverName, 'Jack Multi-Device Server');
 
@@ -368,6 +366,162 @@ test('pre-owned host gives owner a friend code and restricts friends to adding o
     );
   } finally {
     await srv.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an invite opens only its own class, under every policy', async () => {
+  const dir = tempDir();
+  const server = createStorageServer({ rootDir: dir, ownerKey: 'k-owner', secret: 's-1', sharePolicy: 'anyone-with-key' });
+  try {
+    const { port } = await server.listen(0, '127.0.0.1');
+    const url = `http://127.0.0.1:${port}`;
+    const owner = createRemoteStore(url, { token: 'k-owner' });
+    await owner.putClassInfo('class-a', { name: 'A' });
+    await owner.putClassInfo('class-b', { name: 'B' });
+    await owner.putSharedLecture('class-b', 'lec-b', { id: 'lec-b', title: 'Private to B' }, Buffer.from('b'));
+    const inviteA = createRemoteStore(url, { token: createClassToken('s-1', { shareId: 'class-a' }) });
+    assert.equal((await inviteA.listSharedLectures('class-a')).length, 0);
+    await assert.rejects(() => inviteA.listSharedLectures('class-b'), (err) => err.status === 403);
+    await assert.rejects(() => inviteA.getSharedLectureBody('class-b', 'lec-b'), (err) => err.status === 403);
+    // An invite can't read the server's settings (or where its files are).
+    await assert.rejects(() => inviteA.getServerConfig(), (err) => err.status === 403);
+  } finally {
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a changed or reset owner key stops working', async () => {
+  const dir = tempDir();
+  const server = createStorageServer({ rootDir: dir });
+  try {
+    const { port } = await server.listen(0, '127.0.0.1');
+    const url = `http://127.0.0.1:${port}`;
+    const claimed = await createRemoteStore(url).claimServer({ claimCode: server.state().claimCode, ownerId: 'u-old' });
+    const old = createRemoteStore(url, { token: claimed.ownerKey });
+    await old.putClassInfo('bio', { name: 'Bio' });
+    await old.putSharedLecture('bio', 'l1', { id: 'l1' }, Buffer.from('x'));
+    const oldInvite = (await old.createClassInvite('bio')).shareToken;
+
+    // Rotated in the app (the desktop host's "Regenerate key").
+    server.updateConfig({ ownerKey: 'k-rotated' });
+    await assert.rejects(() => old.listSharedLectures('bio'), (err) => err.status === 403);
+    await assert.rejects(() => old.deleteSharedLecture('bio', 'l1'), (err) => err.status === 403);
+    await assert.rejects(() => old.listJoinRequests(), (err) => err.status === 403);
+    assert.equal((await createRemoteStore(url, { token: 'k-rotated' }).listSharedLectures('bio')).length, 1);
+
+    // --reset-claim: the old owner, and invites made before it, are out.
+    const code = server.resetClaim();
+    assert.ok(code.startsWith('TNT-CLAIM-'));
+    await assert.rejects(() => createRemoteStore(url, { token: 'k-rotated' }).listSharedLectures('bio'), (err) => err.status === 403);
+    await assert.rejects(() => createRemoteStore(url, { token: oldInvite }).listSharedLectures('bio'), (err) => err.status === 403);
+    assert.equal(server.state().users['u-old'], undefined);
+    const fresh = await createRemoteStore(url).claimServer({ claimCode: code, ownerId: 'u-new' });
+    assert.equal((await createRemoteStore(url, { token: fresh.ownerKey }).listSharedLectures('bio')).length, 1);
+  } finally {
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('user ids that differ only in case are one user (Windows and Mac folders ignore case)', async () => {
+  const dir = tempDir();
+  const server = createStorageServer({ rootDir: dir, ownerKey: 'k-owner', claimedBy: 'owner', allowFriendPersonalBackups: true });
+  try {
+    const { port } = await server.listen(0, '127.0.0.1');
+    const url = `http://127.0.0.1:${port}`;
+    const anon = createRemoteStore(url);
+    const victim = createRemoteStore(url, { token: (await anon.registerUser({ userId: 'victim-id' })).token });
+    await victim.putPersonalLecture('victim-id', 'p1', { id: 'p1', title: 'Mine' }, Buffer.from('private'));
+    await assert.rejects(() => anon.registerUser({ userId: 'VICTIM-ID' }), (err) => err.status === 403);
+    const other = createRemoteStore(url, { token: (await anon.registerUser({ userId: 'other-id' })).token });
+    await assert.rejects(() => other.listPersonalLectures('VICTIM-ID'), (err) => err.status === 403);
+    await assert.rejects(() => other.getPersonalLectureBody('Victim-Id', 'p1'), (err) => err.status === 403);
+    assert.equal((await victim.listPersonalLectures('victim-id')).length, 1);
+  } finally {
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('shared lectures can be changed only by whoever added them', async () => {
+  const dir = tempDir();
+  const server = createStorageServer({ rootDir: dir, ownerKey: 'k-owner', claimedBy: 'owner', secret: 's-2' });
+  try {
+    const { port } = await server.listen(0, '127.0.0.1');
+    const url = `http://127.0.0.1:${port}`;
+    const owner = createRemoteStore(url, { token: 'k-owner' });
+    await owner.putClassInfo('bio', { name: 'Bio' });
+    await owner.putSharedLecture('bio', 'by-owner', { id: 'by-owner', authorId: 'owner' }, Buffer.from('o'));
+    const alex = createRemoteStore(url, { token: createClassToken('s-2', { shareId: 'bio', issuedAt: 1 }) });
+    const sam = createRemoteStore(url, { token: createClassToken('s-2', { shareId: 'bio', issuedAt: 2 }) });
+    await alex.putSharedLecture('bio', 'by-alex', { id: 'by-alex', authorId: 'u-alex', title: 'v1' }, Buffer.from('a1'));
+    // Alex can update his own; Sam can't touch it, nor the owner's.
+    await alex.putSharedLecture('bio', 'by-alex', { id: 'by-alex', authorId: 'u-alex', title: 'v2' }, Buffer.from('a2'));
+    await assert.rejects(() => sam.putSharedLecture('bio', 'by-alex', { id: 'by-alex', title: 'hijack' }, Buffer.from('s')), (err) => err.status === 403);
+    await assert.rejects(() => sam.deleteSharedLecture('bio', 'by-alex'), (err) => err.status === 403);
+    await assert.rejects(() => sam.deleteSharedLecture('bio', 'by-owner'), (err) => err.status === 403);
+    await assert.rejects(() => alex.putSharedLecture('bio', 'by-owner', { id: 'by-owner' }, Buffer.from('s')), (err) => err.status === 403);
+    const list = await owner.listSharedLectures('bio');
+    assert.equal(list.find((l) => l.id === 'by-alex').title, 'v2');
+    assert.ok(list.every((l) => !('writer' in l)), 'who wrote a lecture stays on the server');
+    assert.deepEqual(await owner.getSharedLectureBody('bio', 'by-alex'), Buffer.from('a2'));
+    // The owner can still remove anything.
+    await owner.deleteSharedLecture('bio', 'by-alex');
+    assert.equal((await owner.listSharedLectures('bio')).length, 1);
+  } finally {
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a friendship can only be removed by someone in it', async () => {
+  const dir = tempDir();
+  const server = createStorageServer({ rootDir: dir, ownerKey: 'k-owner', claimedBy: 'owner', requireFriendApproval: false });
+  try {
+    const { port } = await server.listen(0, '127.0.0.1');
+    const url = `http://127.0.0.1:${port}`;
+    const anon = createRemoteStore(url);
+    const amy = createRemoteStore(url, { token: (await anon.registerUser({ userId: 'amy' })).token });
+    await anon.registerUser({ userId: 'ben' });
+    const eve = createRemoteStore(url, { token: (await anon.registerUser({ userId: 'eve' })).token });
+    const { friendship } = await amy.requestFriend({ targetUserId: 'ben' });
+    await eve.removeFriend(friendship.id);
+    await eve.removeFriend('amy');
+    assert.equal((await amy.listFriends()).friends.length, 1);
+    await amy.removeFriend('ben');
+    assert.equal((await amy.listFriends()).friends.length, 0);
+  } finally {
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('server keys live in stateDir, not in the storage folder', async () => {
+  const root = tempDir();
+  const stateDir = tempDir();
+  try {
+    // A host from before stateDir kept its state in the storage folder: it moves.
+    fs.writeFileSync(path.join(root, 'server-state.json'), JSON.stringify({ secret: 'old-secret', claimedBy: 'u1', ownerKey: 'k1' }));
+    const server = createStorageServer({ rootDir: root, stateDir });
+    assert.equal(server.state().secret, 'old-secret');
+    assert.equal(fs.existsSync(path.join(root, 'server-state.json')), false);
+    assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, 'server-state.json'), 'utf8')).ownerKey, 'k1');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('a lecture file only counts for the lecture it is named after', async () => {
+  const dir = tempDir();
+  try {
+    const store = createFolderStore(dir);
+    await store.putSharedLecture('bio', 'real', { id: 'real', title: 'Real' }, Buffer.from('r'));
+    fs.writeFileSync(path.join(dir, 'shared', 'bio', 'lectures', 'fake.json'), JSON.stringify({ id: 'real', title: 'Fake' }));
+    assert.deepEqual((await store.listSharedLectures('bio')).map((l) => l.title), ['Real']);
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

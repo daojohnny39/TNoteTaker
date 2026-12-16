@@ -208,13 +208,18 @@
   }
 
   // Collapse recordings from the same class session across different classmates into
-  // `{ primary, best, others }`, picking the best transcription unless overridden.
+  // `{ primary, best, others }`. The card shown is the one in `pinnedIds` (the lecture
+  // recording now), else the one picked in `preferredIds`, else your own (`selfId`),
+  // else the best transcription: a classmate's never hides yours unless you say so.
   function groupSharedSessions(lectures, options = {}) {
     const {
       preferredIds = null,
+      pinnedIds = null,
+      selfId = '',
       windowMs = 45 * 60 * 1000,
       sharedClassIds = null,
     } = options;
+    const pinned = pinnedIds instanceof Set ? pinnedIds : new Set(pinnedIds || []);
     const preferred = preferredIds instanceof Set ? preferredIds : new Set(preferredIds || []);
     const byClass = new Map();
     const standalone = [];
@@ -266,7 +271,11 @@
           (a, b) => transcriptionScore(b) - transcriptionScore(a) || timeOf(b) - timeOf(a),
         );
         const best = ranked[0];
-        const chosen = ranked.find((item) => preferred.has(item.id)) || best;
+        const own = (item) => Boolean(selfId) && item.authorId === selfId;
+        const chosen = ranked.find((item) => pinned.has(item.id))
+          || ranked.find((item) => preferred.has(item.id))
+          || ranked.find(own)
+          || best;
         const others = ranked.filter((item) => item.id !== chosen.id);
         return { primary: chosen, best, others, count: ranked.length };
       })

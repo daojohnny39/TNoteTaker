@@ -42,6 +42,7 @@ const {
   suggestServerUrl,
   encodeFriendCard,
   decodeFriendCard,
+  decodeClassInvite,
 } = require('./storage');
 const { AFTER_PID, appEnv, macAppBundle, openNewCopy, restartArgs, waitForExit } = require('./relaunch');
 const { collectSpecs } = require('./specs');
@@ -314,15 +315,18 @@ function writePrefsFile() {
 function resolveAuthorName() {
   const explicit = String(prefs?.displayName || '').trim();
   if (explicit) return explicit;
-  const user = account?.status()?.user;
-  const metaName = user?.user_metadata?.full_name || user?.user_metadata?.name;
+  // Classmates see this name, so it's never made from the email address.
+  const metaName = account?.status()?.user?.name;
   if (typeof metaName === 'string' && metaName.trim()) return metaName.trim().slice(0, 60);
-  if (typeof user?.email === 'string' && user.email.includes('@')) return user.email.split('@')[0].slice(0, 60);
-  try {
-    return os.userInfo().username.slice(0, 60) || 'You';
-  } catch {
-    return 'You';
-  }
+  return 'Classmate';
+}
+
+// The remote server this computer uses as its owner (the one the account claimed),
+// shown to the account's other computers. A friend's server isn't listed.
+function ownedServerUrl() {
+  const claimed = account?.claimedServer?.();
+  if (!prefs || prefs.storageMode !== 'remote' || !prefs.storageUrl || !claimed?.key) return '';
+  return claimed.url === prefs.storageUrl && claimed.key === prefs.storageKey ? prefs.storageUrl : '';
 }
 
 function activeHostRoot() {
@@ -414,6 +418,8 @@ async function syncStorageHost() {
     if (!storageServer) {
       storageServer = createStorageServer({
         rootDir,
+        // Keys and tokens stay with the app, out of a folder classmates may mount.
+        stateDir: path.join(app.getPath('userData'), 'storage-host-state'),
         claimedBy: currentOwnerId(),
         ownerName: resolveAuthorName(),
         ownerKey: prefs.storageHostKey,
@@ -531,16 +537,22 @@ async function syncFriendHost() {
   return friendHostSnapshot();
 }
 
+// A storage key belongs to one server. A new URL with the old key would hand that
+// key to the new server, so the key goes unless the change brings one for it.
+function withKeyForUrl(before, patch) {
+  if (patch.storageUrl === undefined || !before || patch.storageUrl === before.storageUrl) return patch;
+  if (patch.storageKey !== undefined && patch.storageKey !== before.storageKey) return patch;
+  return { ...patch, storageKey: '' };
+}
+
 async function setPrefs(patch) {
   const prevStorage = prefs
     ? `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${prefs.storageKey}|${prefs.storageHostEnabled}|${prefs.storageHostDir}|${prefs.friendHostEnabled}`
     : '';
-  prefs = { ...prefs, ...cleanPrefs(patch) };
+  const cleaned = cleanPrefs(patch);
+  prefs = { ...prefs, ...withKeyForUrl(prefs, cleaned) };
   applyTheme();
-  devices?.update({
-    sharing: prefs.shareEngine,
-    claimedServerUrl: prefs.storageMode === 'remote' ? prefs.storageUrl : '',
-  });
+  devices?.update({ sharing: prefs.shareEngine, claimedServerUrl: ownedServerUrl() });
   writePrefsFile();
   await Promise.all([syncStorageHost(), syncFriendHost()]);
   const nextStorage = `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${prefs.storageKey}|${prefs.storageHostEnabled}|${prefs.storageHostDir}|${prefs.friendHostEnabled}`;
@@ -1084,7 +1096,7 @@ app.whenReady().then(() => {
     return { ok: true, path: res.filePaths[0] };
   });
   ipcMain.handle('storage:test', async (_event, draft) => {
-    const candidate = draft && typeof draft === 'object' ? { ...prefs, ...cleanPrefs(draft) } : prefs;
+    const candidate = draft && typeof draft === 'object' ? { ...prefs, ...withKeyForUrl(prefs, cleanPrefs(draft)) } : prefs;
     if (candidate.storageMode === 'none') return { ok: true, mode: 'none', message: 'Account cloud sync only.' };
     try {
       const backend = createStorageBackend(candidate);
@@ -1134,9 +1146,12 @@ app.whenReady().then(() => {
       return {
         peers: parsed?.peers && typeof parsed.peers === 'object' ? parsed.peers : {},
         serverTokens: parsed?.serverTokens && typeof parsed.serverTokens === 'object' ? parsed.serverTokens : {},
+        // Classes this computer asked to join ("<server url>|<shareId>"): only those
+        // are joined when a server says a request was approved.
+        joins: parsed?.joins && typeof parsed.joins === 'object' ? parsed.joins : {},
       };
     } catch {
-      return { peers: {}, serverTokens: {} };
+      return { peers: {}, serverTokens: {}, joins: {} };
     }
   }
   function savePeerStore(data) {
@@ -1146,7 +1161,9 @@ app.whenReady().then(() => {
     } catch {}
   }
 
-  async function ensureTokenOnServer(targetUrl) {
+  // This computer's token on a server; `register` signs up there if it has none
+  // (only for something the user did, never for a URL that just turned up).
+  async function ensureTokenOnServer(targetUrl, { register = true } = {}) {
     const clean = String(targetUrl || '').trim().replace(/\/+$/, '');
     if (!clean) return '';
     if (clean === prefs.storageUrl && prefs.storageKey) return prefs.storageKey;
@@ -1154,6 +1171,7 @@ app.whenReady().then(() => {
     if (prefs.friendHostEnabled && clean === friendHostState.url && prefs.friendHostKey) return prefs.friendHostKey;
     const store = loadPeerStore();
     if (store.serverTokens[clean]) return store.serverTokens[clean];
+    if (!register || !/^https?:\/\//i.test(clean)) return '';
     const reg = await createRemoteStore(clean).registerUser({
       userId: serverUserId(),
       displayName: resolveAuthorName(),
@@ -1166,47 +1184,73 @@ app.whenReady().then(() => {
     return '';
   }
 
-  async function tryAccountOwnerUnlock(targetUrl, { silent = false } = {}) {
-    const clean = String(targetUrl || '').trim().replace(/\/+$/, '');
-    const accessToken = await account?.accessToken?.();
-    if (!clean || !accessToken) return null;
-    try {
-      const res = await createRemoteStore(clean).accountAuth(accessToken);
-      if (res?.ok && res.ownerKey) {
-        await setPrefs({ storageMode: 'remote', storageUrl: clean, storageKey: res.ownerKey });
-        send('prefs:updated', prefs);
-        const serverName = res.config?.serverName || '';
-        const acctUser = account?.status()?.user;
-        if (acctUser && (acctUser.claimedServerUrl !== clean || (serverName && acctUser.claimedServerName !== serverName))) {
-          account?.setClaimedServer?.({ url: clean, name: serverName }).catch(() => {});
-        }
-        return res;
-      }
-    } catch {
-      if (!silent) {
-        // Account does not own this server or offline.
-      }
-    }
-    return null;
+  // This account's claimed server is kept in its user_metadata, owner key and all,
+  // so its other computers connect without asking the server. The Supabase sign-in
+  // token never goes to a storage server: anyone running one could use it as you.
+  function claimedKeyFor(url) {
+    const claimed = account?.claimedServer?.();
+    return claimed?.key && claimed.url === url ? claimed.key : '';
   }
 
-  let autoUnlockBusy = new Set();
-  async function maybeAutoConnectClaimedServer(candidateUrl = '') {
-    if (!prefs) return;
-    const acctUser = account?.status()?.user;
-    if (!acctUser?.id) return;
-    const url = String(candidateUrl || acctUser.claimedServerUrl || '').trim().replace(/\/+$/, '');
-    if (!url) return;
-    // Never overwrite a user's explicit NAS folder or a different already-configured server.
-    const canAutoAttach = prefs.storageMode === 'none'
-      || (prefs.storageMode === 'remote' && (!prefs.storageUrl || (prefs.storageUrl === url && !prefs.storageKey)));
-    if (!canAutoAttach) return;
-    if (autoUnlockBusy.has(url)) return;
-    autoUnlockBusy.add(url);
+  async function tryAccountOwnerUnlock(targetUrl) {
+    const clean = String(targetUrl || '').trim().replace(/\/+$/, '');
+    const key = claimedKeyFor(clean);
+    if (!clean || !key) return null;
     try {
-      await tryAccountOwnerUnlock(url, { silent: true });
+      const res = await createRemoteStore(clean, { token: key }).getServerConfig();
+      if (res?.role !== 'owner') return null;
+      if (prefs.storageMode !== 'remote' || prefs.storageUrl !== clean || prefs.storageKey !== key) {
+        await setPrefs({ storageMode: 'remote', storageUrl: clean, storageKey: key });
+        send('prefs:updated', prefs);
+      }
+      return { ok: true, ownerKey: key, config: res.config, storage: res.storage };
+    } catch {
+      return null; // offline, or the key was changed on the server
+    }
+  }
+
+  // Keeps the account's record of its claimed server up to date (its name, or the
+  // key, for a server claimed before keys were kept there). Only for the URL the
+  // account already names: a server saying "you're the owner" isn't proof, and the
+  // account's other computers back up everything to the server named here.
+  // `config` is what the server said with this computer's key, as its owner.
+  async function rememberOwnedServer(config) {
+    const claimed = account?.claimedServer?.();
+    if (!claimed || prefs.storageMode !== 'remote' || !prefs.storageUrl || !prefs.storageKey) return;
+    if (claimed.url !== prefs.storageUrl || (claimed.key && claimed.key !== prefs.storageKey)) return;
+    const name = config?.serverName || '';
+    if (claimed.key === prefs.storageKey && (!name || claimed.name === name)) return;
+    await account.setClaimedServer({ url: prefs.storageUrl, name, key: prefs.storageKey });
+    devices?.update({ claimedServerUrl: ownedServerUrl() });
+  }
+
+  let autoUnlockBusy = false;
+  let ownerChecked = ''; // the url|key already checked for rememberOwnedServer()
+  async function maybeAutoConnectClaimedServer() {
+    if (!prefs || autoUnlockBusy) return;
+    const claimed = account?.claimedServer?.();
+    if (!claimed) return;
+    autoUnlockBusy = true;
+    try {
+      if (claimed.url && claimed.key) {
+        // Never overwrite a user's explicit NAS folder or a different already-configured server.
+        const canAutoAttach = prefs.storageMode === 'none'
+          || (prefs.storageMode === 'remote' && (!prefs.storageUrl || (prefs.storageUrl === claimed.url && prefs.storageKey !== claimed.key)));
+        if (canAutoAttach) await tryAccountOwnerUnlock(claimed.url);
+      }
+      // The account names this computer's server but has no key for it yet (claimed
+      // before this version): checked once with this computer's key, then saved.
+      const mineNow = `${prefs.storageUrl}|${prefs.storageKey}`;
+      if (prefs.storageMode === 'remote' && prefs.storageUrl && prefs.storageKey && ownerChecked !== mineNow
+        && claimed.url === prefs.storageUrl && !claimed.key) {
+        ownerChecked = mineNow;
+        const res = await createRemoteStore(prefs.storageUrl, { token: prefs.storageKey }).getServerConfig().catch(() => null);
+        if (res?.role === 'owner') await rememberOwnedServer(res.config);
+      }
+    } catch {
+      // Tried again on the next account change.
     } finally {
-      autoUnlockBusy.delete(url);
+      autoUnlockBusy = false;
     }
   }
 
@@ -1230,15 +1274,15 @@ app.whenReady().then(() => {
         ownerId: serverUserId(),
         ownerName: resolveAuthorName(),
         serverName,
-        supabaseUrl: account?.config?.url || '',
-        supabaseAnonKey: account?.config?.key || '',
       });
       await setPrefs({ storageMode: 'remote', storageUrl: targetUrl, storageKey: res.ownerKey });
       send('prefs:updated', prefs);
       await account?.setClaimedServer?.({
         url: targetUrl,
         name: res.config?.serverName || serverName || '',
+        key: res.ownerKey,
       });
+      devices?.update({ claimedServerUrl: ownedServerUrl() });
       return { ok: true, ...res };
     } catch (err) {
       return { ok: false, message: err.message || 'Could not claim server.' };
@@ -1248,18 +1292,20 @@ app.whenReady().then(() => {
   ipcMain.handle('storage:account-auth', async (_event, url) => {
     const targetUrl = String(url || prefs.storageUrl || '').trim().replace(/\/+$/, '');
     if (!targetUrl) return { ok: false, message: 'Enter a remote server URL first.' };
+    if (!claimedKeyFor(targetUrl)) await account?.refreshUser?.();
     const unlocked = await tryAccountOwnerUnlock(targetUrl);
-    if (!unlocked) return { ok: false, message: 'Signed-in account does not own this claimed server (or offline).' };
+    if (!unlocked) return { ok: false, message: 'Your account hasn’t claimed this server, or it can’t be reached right now.' };
     return unlocked;
   });
 
   ipcMain.handle('storage:register-friend', async (_event, url) => {
     const targetUrl = String(url || prefs.storageUrl || '').trim().replace(/\/+$/, '');
     if (!targetUrl) return { ok: false, message: 'Enter the remote server URL first.' };
-    const client = createRemoteStore(targetUrl, { token: prefs.storageKey || '' });
+    // No key goes with it: the key in prefs is for the server set before, not this one.
+    const client = createRemoteStore(targetUrl);
     try {
       const res = await client.registerUser({ userId: serverUserId(), displayName: resolveAuthorName() });
-      setPrefs({ storageMode: 'remote', storageUrl: targetUrl, storageKey: res.token });
+      await setPrefs({ storageMode: 'remote', storageUrl: targetUrl, storageKey: res.token });
       return { ok: true, ...res };
     } catch (err) {
       return { ok: false, message: err.message || 'Could not register on storage server.' };
@@ -1271,7 +1317,9 @@ app.whenReady().then(() => {
     if (!client) return { ok: false, message: 'No remote server configured.' };
     try {
       const res = await client.getServerConfig();
-      if (res?.role !== 'owner' && prefs.storageUrl) {
+      if (res?.role === 'owner' && prefs.storageMode === 'remote' && client.origin === prefs.storageUrl) {
+        rememberOwnedServer(res.config).catch(() => {});
+      } else if (res?.role !== 'owner' && prefs.storageUrl) {
         const unlocked = await tryAccountOwnerUnlock(prefs.storageUrl);
         if (unlocked) return { ok: true, role: 'owner', config: unlocked.config, storage: unlocked.storage };
       }
@@ -1291,20 +1339,40 @@ app.whenReady().then(() => {
     } catch (err) {
       if (err.status === 403 && (await tryAccountOwnerUnlock(client.origin))) {
         client = activeRemoteClient();
-        return { ok: true, ...(await client.updateServerConfig(patch || {})) };
+        try {
+          return { ok: true, ...(await client.updateServerConfig(patch || {})) };
+        } catch (again) {
+          return { ok: false, message: again.message || 'Could not save server rules.' };
+        }
       }
       return { ok: false, message: err.message || 'Could not save server rules.' };
     }
   });
 
+  // Joins a class a server says this computer was let into, if this computer asked
+  // that server for that class. The invite's own server address is replaced by the
+  // one asked, so a server can't send your recordings somewhere else.
+  async function joinApproved(store, url, shareId, invite) {
+    const key = `${url}|${shareId}`;
+    if (!store.joins[key]) return;
+    const parsed = decodeClassInvite(invite);
+    if (!parsed || parsed.shareId !== String(shareId || '').toLowerCase()) return;
+    const res = await library.joinSharedClass({ ...parsed, storageUrl: url }).catch(() => null);
+    if (res?.ok) {
+      delete store.joins[key];
+      savePeerStore(store);
+    }
+  }
+
   ipcMain.handle('friends:status', async () => {
     const ownClient = activeRemoteClient();
     const ownUrl = ownClient?.origin || '';
     const store = loadPeerStore();
+    // Your own server and the ones you signed up on. A friend's server URL comes
+    // from them, so it's only contacted when you do something with that friend.
     const serverUrls = [...new Set([
       ...(ownUrl ? [ownUrl] : []),
       ...Object.keys(store.serverTokens),
-      ...Object.values(store.peers).map((p) => p.serverUrl).filter(Boolean),
     ])];
 
     const hostMeta = {
@@ -1341,7 +1409,7 @@ app.whenReady().then(() => {
 
     for (const url of serverUrls) {
       try {
-        const token = await ensureTokenOnServer(url);
+        const token = await ensureTokenOnServer(url, { register: false });
         if (!token) continue;
         const c = createRemoteStore(url, { token });
         const [fData, jData] = await Promise.all([
@@ -1363,7 +1431,7 @@ app.whenReady().then(() => {
         for (const req of jData?.incoming || []) joinIncoming.push({ ...req, serverUrl: url });
         for (const req of jData?.outgoing || []) {
           if (req.status === 'approved' && req.invite) {
-            await library.joinSharedClass(req.invite).catch(() => {});
+            await joinApproved(store, url, req.shareId, req.invite);
             await c.dismissJoinRequest(req.id).catch(() => {});
           } else if (req.status === 'pending') {
             joinOutgoing.push({ ...req, serverUrl: url });
@@ -1477,13 +1545,16 @@ app.whenReady().then(() => {
 
   ipcMain.handle('friends:request-join', async (_event, { shareId, serverUrl } = {}) => {
     const sid = typeof shareId === 'string' ? shareId : shareId?.shareId;
-    const targetUrl = serverUrl || activeRemoteClient()?.origin;
+    const targetUrl = String(serverUrl || activeRemoteClient()?.origin || '').trim().replace(/\/+$/, '');
     if (!targetUrl) return { ok: false, message: 'No storage server specified.' };
     try {
       const token = await ensureTokenOnServer(targetUrl);
+      const store = loadPeerStore();
+      store.joins[`${targetUrl}|${String(sid || '').toLowerCase()}`] = true;
+      savePeerStore(store);
       const res = await createRemoteStore(targetUrl, { token }).requestJoinClass(sid);
       if (res?.status === 'approved' && res.invite) {
-        await library.joinSharedClass(res.invite).catch(() => {});
+        await joinApproved(loadPeerStore(), targetUrl, String(sid || '').toLowerCase(), res.invite);
       }
       return { ok: true, ...res };
     } catch (err) {
@@ -1524,21 +1595,25 @@ app.whenReady().then(() => {
     getClient: () => account?.client,
     onChange: (list) => {
       send('devices:status', list);
+      // Another computer claimed a server this one hasn't heard of: read the account again.
       const peerServerUrl = list?.devices?.find((d) => d.claimedServerUrl)?.claimedServerUrl;
-      if (peerServerUrl) maybeAutoConnectClaimedServer(peerServerUrl);
+      if (peerServerUrl && peerServerUrl !== account?.claimedServer?.()?.url && !askedAbout.has(peerServerUrl)) {
+        askedAbout.add(peerServerUrl);
+        account?.refreshUser?.();
+      }
     },
     onSignal: (message) => send('devices:signal', message),
   });
-  devices.update({
-    sharing: prefs.shareEngine,
-    claimedServerUrl: prefs.storageMode === 'remote' ? prefs.storageUrl : '',
-  });
+  const askedAbout = new Set(); // claimed-server urls already looked up in the account
+  devices.update({ sharing: prefs.shareEngine, claimedServerUrl: '' });
   publishSpecs(null, '');
   library = createLibrary({
     dataDir: path.join(userData, 'lectures'),
     getClient: () => account?.client,
+    // Where this account's own lectures are backed up: a folder, or the server this
+    // account claimed. Never a friend's server, even one that takes backups.
     getStorage: () => {
-      const configured = createStorageBackend(prefs);
+      const configured = prefs?.storageMode === 'remote' && !ownedServerUrl() ? null : createStorageBackend(prefs);
       if (configured) return configured;
       if (prefs?.storageHostEnabled && storageServer) {
         return createStorageBackend({ storageMode: 'folder', storageFolder: activeHostRoot() });
@@ -1570,12 +1645,8 @@ app.whenReady().then(() => {
       if (next.state === 'signed-in' || next.state === 'new-password') {
         library.start(next.user.id);
         devices.start(next.user.id);
-        if (next.user?.claimedServerUrl) {
-          maybeAutoConnectClaimedServer(next.user.claimedServerUrl);
-        } else if (prefs.storageMode === 'remote' && prefs.storageUrl && prefs.storageKey) {
-          // If this copy already owns the server, persist it to account metadata for all devices.
-          tryAccountOwnerUnlock(prefs.storageUrl, { silent: true });
-        }
+        maybeAutoConnectClaimedServer();
+        devices.update({ claimedServerUrl: ownedServerUrl() });
       } else if (next.state !== 'loading') {
         library.stop();
         devices.stop();
