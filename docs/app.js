@@ -124,31 +124,39 @@
 
   // Play once when the app frame comes into view. It watches the frame (not the whole
   // section) with threshold 0, so a short viewport can still trigger it. The frame has to
-  // stay in view for a moment, so scrolling past it (a link to #install) doesn't start
-  // the replay out of sight. Pressing Replay first cancels the autoplay.
+  // be in view with no scrolling for 400 ms, so a nav link that scrolls past it (or lands
+  // just after it) doesn't start the replay out of sight. Pressing Replay first cancels
+  // the autoplay.
   const appFrame = document.querySelector('.app-frame');
   if (appFrame && 'IntersectionObserver' in window && !reducedMotion) {
     let dwell = null;
+    let inView = false;
+    const stop = () => {
+      clearTimeout(dwell);
+      dwell = null;
+      obs.disconnect();
+      window.removeEventListener('scroll', arm);
+    };
+    // (Re)start the wait; every scroll event while the frame is in view restarts it.
+    function arm() {
+      clearTimeout(dwell);
+      dwell = inView
+        ? setTimeout(() => {
+            stop();
+            playDemo();
+          }, 400)
+        : null;
+    }
     const obs = new IntersectionObserver(
       (entries) => {
-        const inView = entries[entries.length - 1].isIntersecting;
-        if (inView && !dwell) {
-          dwell = setTimeout(() => {
-            obs.disconnect();
-            playDemo();
-          }, 400);
-        } else if (!inView && dwell) {
-          clearTimeout(dwell);
-          dwell = null;
-        }
+        inView = entries[entries.length - 1].isIntersecting;
+        arm();
       },
       { threshold: 0, rootMargin: '0px 0px -30% 0px' },
     );
     obs.observe(appFrame);
-    replayBtn?.addEventListener('click', () => {
-      clearTimeout(dwell);
-      obs.disconnect();
-    });
+    window.addEventListener('scroll', arm, { passive: true });
+    replayBtn?.addEventListener('click', stop);
   } else {
     showAllNow();
   }
