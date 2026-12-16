@@ -762,3 +762,70 @@ test('no sign-in over plain http: a server’s name there is whatever the reques
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('sign-in works behind a CA-trusted TLS reverse proxy via publicUrl, while rejecting spoofed origins and pinned relays', async () => {
+  const https = require('node:https');
+  const dir = tempDir();
+  const proxyCert = makeCertificate();
+  const proxyPin = fingerprintOf(proxyCert.cert);
+  const backend = createStorageServer({ rootDir: dir, tls: TLS, httpsOnly: true, ownerKey: 'k-owner', claimedBy: 'owner' });
+  const prevAgent = https.globalAgent;
+  const upstreamAgent = new https.Agent({ ca: TLS.cert, checkServerIdentity: () => undefined });
+  let proxy;
+  try {
+    const { port: backendPort } = await backend.listen(0, '127.0.0.1');
+    const backendUrl = `https://127.0.0.1:${backendPort}`;
+    const sam = friendDevice('u-sam');
+    await createRemoteStore(backendUrl, { token: 'k-owner', pin: PIN }).syncFriends([sam.entry]);
+
+    // Front proxy terminates TLS with a different certificate (simulating Cloudflare/Apache),
+    // forwarding Host to the backend over HTTPS.
+    proxy = https.createServer({ cert: proxyCert.cert, key: proxyCert.key }, (req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const up = https.request(`${backendUrl}${req.url}`, {
+          method: req.method,
+          headers: { ...req.headers, host: req.headers.host },
+          agent: upstreamAgent,
+        }, (upRes) => {
+          res.writeHead(upRes.statusCode || 502, upRes.headers);
+          upRes.pipe(res);
+        });
+        up.on('error', (err) => {
+          res.writeHead(502);
+          res.end(err.message);
+        });
+        up.end(Buffer.concat(chunks));
+      });
+    });
+    await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+    const proxyOrigin = `https://127.0.0.1:${proxy.address().port}`;
+    backend.updateConfig({ publicUrl: proxyOrigin });
+
+    // Trust proxy's cert via globalAgent (simulating system CA trust with no pin).
+    https.globalAgent = new https.Agent({ ca: proxyCert.cert, checkServerIdentity: () => undefined });
+    const proxiedStore = createRemoteStore(proxyOrigin);
+    const token = await sam.signIn(proxiedStore);
+    assert.ok(token);
+    assert.equal((await createRemoteStore(proxyOrigin, { token }).classDirectory()).classes.length, 0);
+
+    // Pinned connections MUST still reject a challenge returning an origin instead of sha256:peerFingerprint.
+    await assert.rejects(
+      () => sam.signIn(createRemoteStore(proxyOrigin, { pin: proxyPin })),
+      (err) => err.code === 'TNT_WRONG_SERVER',
+    );
+
+    // Unpinned connections still reject when the server answers with a different origin (evil claiming another host).
+    backend.updateConfig({ publicUrl: 'https://someone-else.example' });
+    await assert.rejects(
+      () => sam.signIn(proxiedStore),
+      (err) => err.code === 'TNT_WRONG_SERVER',
+    );
+  } finally {
+    https.globalAgent = prevAgent;
+    if (proxy) await new Promise((r) => proxy.close(r));
+    await backend.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

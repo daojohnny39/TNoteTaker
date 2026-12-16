@@ -393,7 +393,7 @@ function probeCertificate(url, { timeout = 10_000 } = {}) {
 // sent: against `pin` (a fingerprint) when there is one, otherwise against the
 // certificates the computer trusts. A certificate that fails says so
 // (TNT_CERT_MISMATCH, TNT_UNTRUSTED_CERT), with its fingerprint.
-function send(url, { method = 'GET', headers = {}, body = null, timeout = REQUEST_TIMEOUT, pin = '' } = {}) {
+function send(url, { method = 'GET', headers = {}, body = null, timeout = REQUEST_TIMEOUT, pin = '', freshTls = false } = {}) {
   return new Promise((resolve, reject) => {
     let target;
     try {
@@ -410,6 +410,9 @@ function send(url, { method = 'GET', headers = {}, body = null, timeout = REQUES
     const options = { method, headers: { ...headers }, timeout };
     if (body != null) options.headers['Content-Length'] = Buffer.byteLength(body);
     const want = cleanFingerprint(pin);
+    // A sign-in needs the peer certificate itself; TLS session resumption in Node
+    // leaves socket.getPeerCertificate(true) empty (`{}`), so force a fresh handshake.
+    if (secure && freshTls && !want) options.session = Buffer.alloc(0);
     let mismatch = null;
     if (secure && want) {
       options.createConnection = (_opts, done) => {
@@ -479,6 +482,12 @@ function createRemoteStore(baseUrl, { token = '', writerKey = '', pin = '', onRe
   const writerKeys = (Array.isArray(writerKey) ? writerKey : [writerKey]).filter(Boolean).slice(0, 5);
   const origin = String(baseUrl || '').trim().replace(/\/+$/, '');
   if (!origin) throw new Error('Remote storage URL is required');
+  let normalizedOrigin = origin;
+  try {
+    normalizedOrigin = new URL(origin).origin;
+  } catch {
+    // Keep raw trimmed origin when not parseable (rejected by send()).
+  }
   const pinned = cleanFingerprint(pin);
 
   async function request(method, pathname, { json, buffer, headers = {}, tokenOverride, withPeer = false } = {}) {
@@ -500,7 +509,7 @@ function createRemoteStore(baseUrl, { token = '', writerKey = '', pin = '', onRe
       throw Object.assign(new Error('This server only takes secure (https) connections now.'), { status: 426, code: 'TNT_NEEDS_HTTPS' });
     }
     onRequest?.(method, `${origin}${pathname}`, reqHeaders);
-    const res = await send(`${origin}${pathname}`, { method, headers: reqHeaders, body, timeout, pin: pinned });
+    const res = await send(`${origin}${pathname}`, { method, headers: reqHeaders, body, timeout, pin: pinned, freshTls: withPeer });
     if (res.status === 404) return null;
     if (res.status === 426 && origin.startsWith('http:')) httpsOnlyOrigins.add(origin);
     if (res.status < 200 || res.status >= 300) {
@@ -565,15 +574,17 @@ function createRemoteStore(baseUrl, { token = '', writerKey = '', pin = '', onRe
     async signIn({ userId, publicKey, sign }) {
       const { data, peerFingerprint } = await request('POST', '/v1/auth/challenge', { json: {}, tokenOverride: '', withPeer: true });
       const { nonce, server } = data || {};
-      // Only what this connection really is gets signed: the certificate it came over.
-      // A server naming another server (to pass the signature on and sign in there as
-      // you) gets nothing.
+      // Only what this connection really is gets signed: the certificate it came over,
+      // or when using a CA-verified HTTPS URL (no pin, e.g. behind Cloudflare/Apache),
+      // this exact URL's origin. A server naming another server gets nothing.
       // Over https only: plain http says nothing about which server answered (anyone
       // can name any host), so a signature there could be passed on.
       if (!peerFingerprint) {
         throw Object.assign(new Error('Signing in to a friend’s server needs a secure (https) connection.'), { code: 'TNT_NEEDS_HTTPS' });
       }
-      if (server !== `sha256:${peerFingerprint}` || typeof nonce !== 'string') {
+      const matchesCert = server === `sha256:${peerFingerprint}`;
+      const matchesOrigin = !pinned && (server === origin || server === normalizedOrigin);
+      if ((!matchesCert && !matchesOrigin) || typeof nonce !== 'string') {
         throw Object.assign(new Error('This server asked to be signed in to as a different server, so it wasn’t.'), { code: 'TNT_WRONG_SERVER' });
       }
       const signature = await sign(loginMessage(server, nonce, userId));
@@ -957,9 +968,28 @@ function createStorageServer(options = {}) {
   const challenges = new Map();
   const CHALLENGE_MS = 2 * 60_000;
 
+  function publicOriginInfo() {
+    if (!publicUrl || !publicUrl.startsWith('https://')) return null;
+    try {
+      const parsed = new URL(publicUrl);
+      return { origin: parsed.origin, host: parsed.host.toLowerCase() };
+    } catch {
+      return null;
+    }
+  }
+
   // What this server is, in what a device signs to sign in here (see loginMessage):
-  // its certificate. Sign-ins are over https only (see the challenge below).
-  const serverIdentity = () => `sha256:${fingerprint}`;
+  // when reached via its configured https publicUrl host (e.g. behind a TLS reverse
+  // proxy whose edge certificate differs from ours), that public origin; otherwise
+  // its own TLS certificate. Sign-ins are over https only (see the challenge below).
+  const serverIdentity = (req) => {
+    const pub = publicOriginInfo();
+    if (pub) {
+      const host = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '').split(',')[0].trim().toLowerCase();
+      if (host === pub.host) return pub.origin;
+    }
+    return `sha256:${fingerprint}`;
+  };
 
   function canAccessSharedClass(auth, shareId) {
     if (auth.role === 'owner') return true;
@@ -1277,14 +1307,16 @@ function createStorageServer(options = {}) {
         }
         while (challenges.size >= 1000) challenges.delete(challenges.keys().next().value);
         const nonce = crypto.randomBytes(24).toString('base64url');
-        challenges.set(nonce, { expires: now + CHALLENGE_MS, from });
-        return sendJson(res, 200, { nonce, server: serverIdentity(req) });
+        const identity = serverIdentity(req);
+        challenges.set(nonce, { expires: now + CHALLENGE_MS, from, identity });
+        return sendJson(res, 200, { nonce, server: identity });
       }
 
       if (parts[0] === 'v1' && parts[1] === 'auth' && parts[2] === 'login' && req.method === 'POST') {
         const body = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString('utf8'));
         const nonce = String(body?.nonce || '');
-        const expires = challenges.get(nonce)?.expires;
+        const challenge = challenges.get(nonce);
+        const expires = challenge?.expires;
         challenges.delete(nonce); // one try per challenge
         let userId = '';
         try {
@@ -1294,10 +1326,12 @@ function createStorageServer(options = {}) {
         }
         const user = state.users[userId];
         const key = String(body?.publicKey || '');
+        const identity = serverIdentity(req);
         const ok = expires > Date.now()
+          && challenge?.identity === identity
           && isFriend(userId)
           && user.keys.includes(key)
-          && verifyDevice(key, loginMessage(serverIdentity(req), nonce, userId), String(body?.signature || ''));
+          && verifyDevice(key, loginMessage(identity, nonce, userId), String(body?.signature || ''));
         if (!ok) return sendJson(res, 403, { error: 'Only the server owner’s friends can sign in here. Ask them to add your TNoteTaker email as a friend.' });
         const token = `${SESSION_PREFIX}${crypto.randomBytes(24).toString('base64url')}`;
         const expiresAt = new Date(Date.now() + SESSION_DAYS * 24 * 60 * 60 * 1000).toISOString();

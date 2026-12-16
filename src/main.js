@@ -531,6 +531,7 @@ async function syncStorageHost() {
   }
   const snap = storageHostSnapshot();
   send('storage:host-status', snap);
+  if (snap.running) library?.refresh?.();
   return snap;
 }
 
@@ -608,7 +609,9 @@ async function syncFriendHost() {
   } catch (err) {
     friendHostState = { enabled: true, running: false, url: '', port: prefs.friendHostPort, error: err.message };
   }
-  return friendHostSnapshot();
+  const snap = friendHostSnapshot();
+  if (snap.running) library?.refresh?.();
+  return snap;
 }
 
 // The storage key, only while the URL is the one it was given for (storage-keys.js).

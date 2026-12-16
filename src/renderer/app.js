@@ -6654,16 +6654,24 @@ async function loadFriendClasses(friend) {
   wrap.hidden = false;
   $('friend-classes-heading').textContent = `${friend.displayName || friend.email}’s classes`;
   const list = $('friend-classes-list');
-  list.replaceChildren();
+  const loadingRow = el('li', 'friend-row');
+  loadingRow.append(el('span', 'friend-sub', 'Loading classes…'));
+  list.replaceChildren(loadingRow);
+  wrap.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
   const res = await window.tnt.friendClasses(friend.userId).catch((err) => ({ ok: false, classes: [], message: err.message }));
+  if (selectedFriend?.userId !== friend.userId) return;
   if (!res?.ok) {
-    $('friends-problem').textContent = res?.message || 'Couldn’t load their classes.';
+    const msg = res?.message || 'Couldn’t load their classes.';
+    $('friends-problem').textContent = msg;
+    const errRow = el('li', 'friend-row');
+    errRow.append(el('span', 'friend-sub', msg));
+    list.replaceChildren(errRow);
     return;
   }
   const classes = res.classes || [];
   if (!classes.length) {
     const empty = el('li', 'friend-row');
-    empty.append(el('span', 'friend-sub', 'No shared classes yet.'));
+    empty.append(el('span', 'friend-sub', 'No visible classes shared yet.'));
     list.replaceChildren(empty);
     return;
   }

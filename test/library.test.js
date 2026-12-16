@@ -1395,6 +1395,63 @@ test('a class joined over http moves to https when its server does, if its certi
   }
 });
 
+test('syncExternalStorage publishes non-hidden class directory headers to a pinned HTTPS friend host', async () => {
+  const { createStorageServer, createRemoteStore, makeDeviceKey, signWithDevice } = require('../src/storage.js');
+  const { makeCertificate, fingerprintOf } = require('../src/tls.js');
+  const tls = makeCertificate();
+  const pin = fingerprintOf(tls.cert);
+  const hostDir = tempDir();
+  const libDir = tempDir();
+  const host = createStorageServer({
+    rootDir: hostDir,
+    tls,
+    httpsOnly: true,
+    claimedBy: USER,
+    ownerKey: 'k-host',
+    secret: 's-host',
+    allowFriendSharedClasses: true,
+    requireJoinApproval: true,
+  });
+  try {
+    const { port } = await host.listen(0, '127.0.0.1');
+    const url = `https://127.0.0.1:${port}`;
+    const friendKey = makeDeviceKey();
+    await createRemoteStore(url, { token: 'k-host', pin }).syncFriends([
+      { userId: OTHER, displayName: 'Friend', keys: [friendKey.publicKey] },
+    ]);
+    const account = fakeAccount();
+    const timers = fakeTimers();
+    const lib = createLibrary({
+      dataDir: libDir,
+      getClient: () => account.client,
+      getAuthor: () => ({ name: 'Owner' }),
+      getHostInfo: () => ({ enabled: true, url, ownerKey: 'k-host', pin, sharePolicy: 'shared-classes' }),
+      timers,
+    });
+    lib.start(USER);
+    lib.addClass({ id: id(1), name: 'Physics', color: 'sage' });
+    lib.addClass({ id: id(2), name: 'Private Diary', color: 'slate', hidden: true });
+    lib.refresh();
+    for (let i = 0; i < 40; i++) {
+      await timers.flush();
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    const friendAnon = createRemoteStore(url, { pin });
+    const friendToken = await friendAnon.signIn({
+      userId: OTHER,
+      publicKey: friendKey.publicKey,
+      sign: (m) => signWithDevice(friendKey.privateKey, m),
+    });
+    const dir = await createRemoteStore(url, { token: friendToken, pin }).classDirectory();
+    assert.deepEqual(dir.classes.map((c) => c.name), ['Physics']);
+    lib.stop();
+  } finally {
+    await host.close();
+    fs.rmSync(hostDir, { recursive: true, force: true });
+    fs.rmSync(libDir, { recursive: true, force: true });
+  }
+});
+
 // Last, so it sees every query the tests above made.
 test('every query names only tables and columns that supabase/setup.sql makes', () => {
   assert.deepEqual([...strays], []);
