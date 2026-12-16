@@ -220,6 +220,14 @@ function cleanPrefs(input) {
   // The URL the key was given for (set by setPrefs, never by the window).
   if (typeof input.storageKeyUrl === 'string' && input.storageKeyUrl.length <= 512) out.storageKeyUrl = input.storageKeyUrl.trim();
   if (typeof input.storageAutoOff === 'boolean') out.storageAutoOff = input.storageAutoOff;
+  // The server this computer last put in each account's profile (user id → url).
+  if (input.publishedServer && typeof input.publishedServer === 'object' && !Array.isArray(input.publishedServer)) {
+    const published = {};
+    for (const [id, url] of Object.entries(input.publishedServer).slice(0, 20)) {
+      if (/^[0-9a-f-]{36}$/i.test(id) && typeof url === 'string' && url.length <= 300) published[id] = url;
+    }
+    out.publishedServer = published;
+  }
   // Certificate fingerprints of servers with a certificate they made themselves
   // (origin → SHA-256, see tls.js): the app takes no other certificate from them.
   if (input.serverPins && typeof input.serverPins === 'object' && !Array.isArray(input.serverPins)) {
@@ -345,8 +353,8 @@ function resolveAuthorName() {
 // shown to the account's other computers. A friend's server isn't listed.
 // The certificate fingerprint to insist on for `url` ('' for http, or for a
 // certificate from an authority the computer trusts): one you confirmed, or one
-// that came from somewhere already trusted (your account's claimed server, your
-// friends' profiles, this computer's own servers).
+// that came from somewhere already trusted (your account's claimed server, this
+// computer's own servers).
 function originOf(url) {
   try {
     return new URL(String(url || '')).origin;
@@ -363,8 +371,9 @@ function pinFor(url) {
   if (claimed?.pin && originOf(claimed.url) === origin) return claimed.pin;
   if (storageServer && originOf(storageHostState.url) === origin) return storageServer.fingerprint();
   if (friendServer && originOf(friendHostState.url) === origin) return friendServer.fingerprint();
-  const friend = friendList.find((f) => f.serverPin && originOf(f.serverUrl) === origin);
-  return friend?.serverPin || '';
+  // (A friend's fingerprint is used for that friend's server only, in friendStore():
+  // anyone can put any address in their profile.)
+  return '';
 }
 
 // Remembers a fingerprint the user confirmed (or one from a claim link).
@@ -1315,8 +1324,10 @@ app.whenReady().then(() => {
     try {
       if (claimed.url && claimed.key) {
         // Never overwrite a user's explicit NAS folder or a different already-configured server.
+        // (Or the same server still at its http address, after Make it secure on another computer.)
+        const httpTwin = prefs.storageUrl && claimed.url.startsWith('https:') && prefs.storageUrl === claimed.url.replace(/^https:/, 'http:');
         const canAutoAttach = (prefs.storageMode === 'none' && !prefs.storageAutoOff)
-          || (prefs.storageMode === 'remote' && (!prefs.storageUrl || (prefs.storageUrl === claimed.url && storageKey() !== claimed.key)));
+          || (prefs.storageMode === 'remote' && (!prefs.storageUrl || httpTwin || (prefs.storageUrl === claimed.url && storageKey() !== claimed.key)));
         if (canAutoAttach) await tryAccountOwnerUnlock(claimed.url);
       }
       // The account names this computer's server but has no key for it yet (claimed
@@ -1530,26 +1541,39 @@ app.whenReady().then(() => {
 
   // The server your friends reach you on, in your profile.
   let lastProfile = '';
+  // The account's claimed server (whichever computer claimed it), else a server this
+  // computer runs. A computer with neither leaves the profile alone, so it doesn't
+  // blank the server another computer published; it clears only one it published.
   async function publishProfile() {
-    if (!account?.status()?.user) return;
-    const owned = ownedServerUrl();
-    const server = owned
-      ? { url: owned, pin: pinFor(owned) }
+    const user = account?.status()?.user;
+    if (!user) return;
+    const claimed = account.claimedServer?.();
+    const server = claimed?.url && claimed.key
+      ? { url: claimed.url, pin: claimed.pin || '' }
       : prefs.storageHostEnabled && storageServer && storageHostState.url
         ? { url: storageHostState.url, pin: storageServer.fingerprint() }
         : prefs.friendHostEnabled && friendServer && friendHostState.url
           ? { url: friendHostState.url, pin: friendServer.fingerprint() }
-          : { url: '', pin: '' };
-    const profile = { name: resolveAuthorName(), url: server.url, pin: server.pin };
-    const signature = JSON.stringify([account.status().user.id, profile]);
+          : null;
+    const mineBefore = prefs.publishedServer?.[user.id] || '';
+    if (!server && !mineBefore) return;
+    const profile = { name: resolveAuthorName(), url: server?.url || '', pin: server?.pin || '' };
+    const signature = JSON.stringify([user.id, profile]);
     if (signature === lastProfile) return;
     const res = await account.setProfile(profile);
-    if (res.ok) lastProfile = signature;
+    if (!res.ok || account.status()?.user?.id !== user.id) return;
+    lastProfile = signature;
+    prefs = { ...prefs, publishedServer: { ...(prefs.publishedServer || {}), [user.id]: profile.url } };
+    writePrefsFile();
   }
 
   // Tells this account's servers who its friends are (and their computers' keys).
   let lastFriendSync = '';
+  let friendsLoadedFor = ''; // the account friendList is for ('' until loaded)
   async function syncFriendsToServers({ force = false } = {}) {
+    // Never a list that isn't this account's (not loaded yet, or the last account's):
+    // it would lock out its real friends.
+    if (!friendsLoadedFor || friendsLoadedFor !== account?.status()?.user?.id) return;
     const entries = friendList.map((f) => ({ userId: f.userId, displayName: f.displayName || f.email, keys: f.keys }));
     const servers = ownServers();
     const signature = JSON.stringify([entries, servers.map((s) => s.url)]);
@@ -1568,29 +1592,39 @@ app.whenReady().then(() => {
   // The friend list from the account, with this computer's key listed, the profile
   // up to date, and this account's servers told. Quietly: for sign-in and a timer.
   async function refreshFriends() {
+    const forUser = account?.status()?.user?.id;
     const res = await account?.friends?.();
     if (!res?.ok) return res || { ok: false, message: 'Sign in first.' };
+    // Signed out, or someone else signed in, while it was asked: not theirs.
+    if (!forUser || account.status()?.user?.id !== forUser) return { ok: false, message: 'Signed out.' };
     friendList = res.friends;
+    friendsLoadedFor = forUser;
+    cleanUpRequests(res).catch(() => {});
     account.deviceKey().catch(() => {});
     publishProfile().catch(() => {});
     syncFriendsToServers().catch(() => {});
     return res;
   }
 
-  // Sessions on friends' servers (origin → token), from signing in with this
-  // computer's key. Kept in memory only.
+  // Sessions on friends' servers, from signing in with this computer's key: one per
+  // account, server and certificate, kept in memory only and dropped when the
+  // account changes (see the account's onChange below).
   const friendSessions = new Map();
+  const sessionKey = (url, pin) => `${account?.status()?.user?.id || ''}|${originOf(url)}|${pin}`;
 
   async function friendStore(friend) {
     const url = String(friend?.serverUrl || '').replace(/\/+$/, '');
     if (!url) throw new Error(`${friend?.displayName || friend?.email || 'This friend'} hasn’t set up a server for sharing classes yet.`);
     const pin = friend.serverPin || pinFor(url);
-    let token = friendSessions.get(originOf(url));
+    const key = sessionKey(url, pin);
+    let token = friendSessions.get(key);
     if (!token) {
       const device = await account.deviceKey();
       if (!device) throw new Error('Sign in first.');
       token = await createRemoteStore(url, { pin }).signIn(device);
-      friendSessions.set(originOf(url), token);
+      // Only for the account that signed in (it may have changed meanwhile).
+      if (sessionKey(url, pin) !== key) throw new Error('Signed out.');
+      friendSessions.set(key, token);
     }
     return createRemoteStore(url, { token, pin });
   }
@@ -1601,9 +1635,29 @@ app.whenReady().then(() => {
       return await fn(await friendStore(friend));
     } catch (err) {
       if (err.status !== 401) throw err;
-      friendSessions.delete(originOf(friend.serverUrl));
+      friendSessions.delete(sessionKey(friend.serverUrl, friend.serverPin || pinFor(friend.serverUrl)));
       return fn(await friendStore(friend));
     }
+  }
+
+  // Another account (or none): nothing of the last one's carries over.
+  let friendsFor = '';
+  function forgetFriendsIfAccountChanged(userId) {
+    if ((userId || '') === friendsFor) return;
+    friendsFor = userId || '';
+    friendSessions.clear();
+    friendList = [];
+    friendsLoadedFor = '';
+    lastProfile = '';
+    lastFriendSync = '';
+  }
+
+  // A request left over between two people who are friends now (both had asked):
+  // taken back or declined, so it doesn't show as waiting.
+  async function cleanUpRequests(res) {
+    const friendEmails = new Set(res.friends.map((f) => f.email.toLowerCase()));
+    for (const r of res.outgoing) if (friendEmails.has(r.email.toLowerCase())) await account.cancelFriendRequest(r.id);
+    for (const r of res.incoming) if (friendEmails.has(r.email.toLowerCase())) await account.answerFriend(r.id, false);
   }
 
   // Joins a class a friend's server says this computer was let into, if this
@@ -1632,6 +1686,7 @@ app.whenReady().then(() => {
   const publicFriend = (f) => ({ userId: f.userId, email: f.email, displayName: f.displayName, hasServer: Boolean(f.serverUrl) });
 
   ipcMain.handle('friends:status', async () => {
+    const forUser = account?.status()?.user?.id;
     const res = await refreshFriends();
     if (!res?.ok) return { ...res, ...hostMeta() };
     // Class join requests waiting for you, on your servers.
@@ -1663,12 +1718,14 @@ app.whenReady().then(() => {
         // Their server is off: asked again next time.
       }
     }
+    if (account.status()?.user?.id !== forUser) return { ok: false, message: 'Signed out.', ...hostMeta() };
     return {
       ok: true,
       me: { email: account.status()?.user?.email || '', displayName: resolveAuthorName() },
       friends: friendList.map(publicFriend),
-      incoming: res.incoming,
-      outgoing: res.outgoing,
+      // (Leftovers between people who are friends now go in cleanUpRequests().)
+      incoming: res.incoming.filter((r) => !friendList.some((f) => f.email.toLowerCase() === r.email.toLowerCase())),
+      outgoing: res.outgoing.filter((r) => !friendList.some((f) => f.email.toLowerCase() === r.email.toLowerCase())),
       joinIncoming,
       joinOutgoing,
       ...hostMeta(),
@@ -1796,6 +1853,14 @@ app.whenReady().then(() => {
     },
     getAuthor: () => ({ name: resolveAuthorName() }),
     getWriterKeys: () => account?.writerKeys?.() || [],
+    // A shared class's server certificate: one trusted for that address, or its
+    // owner's, from their profile (a friend's fingerprint is only for their own server).
+    getPinFor: (url, cls) => {
+      const own = pinFor(url);
+      if (own) return own;
+      const owner = cls?.shareOwnerId && friendList.find((f) => f.userId === cls.shareOwnerId);
+      return owner?.serverPin && originOf(owner.serverUrl) === originOf(url) ? owner.serverPin : '';
+    },
     getHostInfo: () => activeShareHostSnapshot(),
     onChange: (status) => {
       send('library:status', status);
@@ -1816,6 +1881,7 @@ app.whenReady().then(() => {
     focusApp: focusWindow,
     onChange: (next) => {
       send('account:status', next);
+      forgetFriendsIfAccountChanged(next.state === 'signed-in' || next.state === 'new-password' ? next.user?.id : '');
       // Signed in (even offline): find the account's other computers, and its lectures.
       if (next.state === 'signed-in' || next.state === 'new-password') {
         library.start(next.user.id);

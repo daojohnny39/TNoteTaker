@@ -14,7 +14,7 @@ test('plain http is readable unless it stays on this computer or goes over Tails
   assert.equal(connectionSecurity('http://100.94.189.39:47832').tailscale, true);
   assert.equal(connectionSecurity('http://100.94.189.39:47832').encrypted, true);
   assert.equal(connectionSecurity('http://100.128.0.1:47832').tailscale, false, 'outside 100.64.0.0/10');
-  assert.equal(connectionSecurity('http://box.tail073a44.ts.net:47832').encrypted, true);
+  assert.equal(connectionSecurity('http://box.tail073a44.ts.net:47832').encrypted, false, 'a name could be anyone’s on open Wi-Fi');
   assert.equal(connectionSecurity('http://127.0.0.1:47832').encrypted, true);
   assert.equal(connectionSecurity('http://[::1]:47832').encrypted, true);
 });

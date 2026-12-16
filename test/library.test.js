@@ -1299,6 +1299,67 @@ test('shared classes: a join never takes over a same-named class, and shared cop
   }
 });
 
+test('a class joined over http moves to https when its server does, if its certificate can be checked', async () => {
+  const { createStorageServer, createRemoteStore } = require('../src/storage.js');
+  const { makeCertificate, fingerprintOf } = require('../src/tls.js');
+  const tls = makeCertificate();
+  const pin = fingerprintOf(tls.cert);
+  const storageDir = tempDir();
+  const opts = { rootDir: storageDir, ownerKey: 'k-owner', claimedBy: OTHER, secret: 's-up', tls };
+  let server = createStorageServer({ ...opts, httpsOnly: false });
+  const { port } = await server.listen(0, '127.0.0.1');
+  const dirs = [tempDir(), tempDir()];
+  try {
+    const owner = createRemoteStore(`http://127.0.0.1:${port}`, { token: 'k-owner' });
+    const bio = 'cccccccc-0000-4000-8000-00000000c1a5';
+    await owner.putClassInfo(bio, { name: 'Bio', ownerId: OTHER, ownerName: 'Owner' });
+    const minted = await owner.createClassInvite(bio);
+    assert.ok(minted.storageUrl.startsWith('http:'));
+    // Two classmates: one whose app knows the certificate (say from the owner's
+    // profile), one whose app doesn't.
+    const make = (dir, known) => {
+      const lib = createLibrary({
+        dataDir: dir,
+        getClient: () => fakeAccount().client,
+        getAuthor: () => ({ name: 'Mate' }),
+        getWriterKeys: () => ['mate-writer-key-0123456789abcdef-secret'],
+        getPinFor: () => known,
+        timers: fakeTimers(),
+      });
+      lib.start(USER);
+      return lib;
+    };
+    const knows = make(dirs[0], pin);
+    const doesnt = make(dirs[1], '');
+    assert.equal((await knows.joinSharedClass(minted.invite)).ok, true);
+    assert.equal((await doesnt.joinSharedClass(minted.invite)).ok, true);
+    // The server goes https only.
+    await server.close();
+    server = createStorageServer({ ...opts, httpsOnly: true });
+    await server.listen(port, '127.0.0.1');
+    const secureOwner = createRemoteStore(`https://127.0.0.1:${port}`, { token: 'k-owner', pin });
+    await secureOwner.putSharedLecture(bio, 'aaaaaaaa-0000-4000-8000-00000000c1a5', { id: 'aaaaaaaa-0000-4000-8000-00000000c1a5', title: 'Cells', authorId: OTHER }, Buffer.from('x'));
+    const classOf = (lib) => lib.status().classes.find((c) => c.shareId === bio);
+    const joinedId = (lib) => classOf(lib).id;
+    // A join again (or any sync) meets the 426.
+    await knows.joinSharedClass({ ...require('../src/storage.js').decodeClassInvite(minted.invite) });
+    await doesnt.joinSharedClass({ ...require('../src/storage.js').decodeClassInvite(minted.invite) });
+    assert.ok(classOf(knows).shareUrl.startsWith('https:'), 'moved to https with the known certificate');
+    assert.ok(knows.status().lectures.some((l) => l.title === 'Cells'), 'and syncs there');
+    assert.equal(classOf(doesnt).shareNeedsInvite, true, 'the other waits for a new invite');
+    assert.ok(classOf(doesnt).shareUrl.startsWith('http:'));
+    assert.ok(joinedId(knows) && joinedId(doesnt));
+    // A new https invite for the same class is taken, and it syncs again.
+    const fresh = await secureOwner.createClassInvite(bio);
+    assert.equal((await doesnt.joinSharedClass(fresh.invite)).ok, true);
+    assert.equal(classOf(doesnt).shareNeedsInvite, false);
+    assert.ok(doesnt.status().lectures.some((l) => l.title === 'Cells'));
+  } finally {
+    await server.close();
+    for (const dir of [storageDir, ...dirs]) fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Last, so it sees every query the tests above made.
 test('every query names only tables and columns that supabase/setup.sql makes', () => {
   assert.deepEqual([...strays], []);

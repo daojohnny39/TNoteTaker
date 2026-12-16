@@ -5592,7 +5592,11 @@ function renderClassHead(here) {
   const stat = { count: here.length, duration: here.reduce((sum, l) => sum + (Number(l.duration) || 0), 0) };
   $('class-count').textContent = info || stat.count ? LibraryCore.classMeta(stat) : 'No lectures';
   const sharedPill = $('class-shared-pill');
-  if (info?.hidden) {
+  if (info?.shareNeedsInvite) {
+    // Its server moved to https, and its certificate couldn't be checked from here.
+    sharedPill.hidden = false;
+    $('class-shared-text').textContent = `Not syncing · Ask ${info.shareOwnerName || 'its owner'} for a new invite (their server is secure-only now)`;
+  } else if (info?.hidden) {
     sharedPill.hidden = false;
     $('class-shared-text').textContent = info.shareId
       ? 'Hidden class · Invite code only'

@@ -97,7 +97,8 @@ function start() {
     console.error(`Couldn't load the TLS certificate: ${err.message}`);
     process.exit(1);
   }
-  const server = createStorageServer({ rootDir, publicUrl, tls, httpsOnly: !allowHttp });
+  // A certificate given to it is from an authority (no pin); a self-made one is pinned.
+  const server = createStorageServer({ rootDir, publicUrl, tls, tlsTrusted: Boolean(certFile), httpsOnly: !allowHttp });
   server.listen(port, host).then((addr) => {
     const snap = server.state();
     const url = publicUrl || suggestServerUrl(addr.port).replace(/^http:/, 'https:');

@@ -35,6 +35,7 @@ const {
   createClassToken,
   encodeClassInvite,
   decodeClassInvite,
+  probeCertificate,
 } = require('./storage.js');
 const { promisify } = require('node:util');
 
@@ -165,6 +166,7 @@ function createLibrary({
   getAuthor = null,
   getHostInfo = null,
   getWriterKeys = null,
+  getPinFor = null,
   onChange,
   timers = globalThis,
 }) {
@@ -213,7 +215,9 @@ function createLibrary({
       // sees the one for its class, so it can't use it for the account's lectures elsewhere.
       const secrets = typeof getWriterKeys === 'function' ? getWriterKeys() || [] : [];
       const writerKey = secrets.map((secret) => crypto.createHmac('sha256', secret).update(`tnt-writer:${cls.shareId}`).digest('base64url'));
-      return Object.assign(createRemoteStore(origin, { token: cls.shareToken, writerKey, pin: cls.sharePin || '' }), { byInvite: true });
+      // The invite's fingerprint, else one the user trusted for that address.
+      const pin = cls.sharePin || (typeof getPinFor === 'function' ? getPinFor(origin, cls) || '' : '');
+      return Object.assign(createRemoteStore(origin, { token: cls.shareToken, writerKey, pin }), { byInvite: true });
     }
     return configured || null;
   }
@@ -299,6 +303,7 @@ function createLibrary({
           shareToken: String(info.shareToken || ''),
           // The class server's certificate fingerprint (see tls.js), from the invite.
           sharePin: /^[0-9A-F]{64}$/.test(String(info.sharePin || '')) ? info.sharePin : '',
+          shareNeedsInvite: info.shareNeedsInvite === true,
           shareOwnerId: String(info.shareOwnerId || ''),
           shareOwnerName: text(info.shareOwnerName || '', 80),
           hidden: Boolean(info.hidden),
@@ -425,6 +430,8 @@ function createLibrary({
       shareOwnerId: c.shareOwnerId || '',
       shareOwnerName: c.shareOwnerName || '',
       hidden: Boolean(c.hidden),
+      // Its server now takes https only, and its certificate couldn't be checked.
+      shareNeedsInvite: c.shareNeedsInvite === true,
     }));
     // classesSynced: false while the account's database hasn't got classes, so
     // they (and moves) stay on this computer for now.
@@ -1138,8 +1145,44 @@ function createLibrary({
     return 'ok';
   }
 
-  async function syncOneSharedClass(cls, forUser) {
-    if (!cls?.shareId || !index || user !== forUser) return { added: 0 };
+  // A class whose server now takes https only (it answered 426 at its http address):
+  // moved to its https address when its certificate can be trusted (one from an
+  // authority, or a fingerprint known for it: this computer's own server, or the
+  // owner's, from their profile). Otherwise it waits for a new invite.
+  async function moveShareToHttps(cls, forUser) {
+    const secureUrl = cls.shareUrl.replace(/^http:/i, 'https:');
+    const known = typeof getPinFor === 'function' ? getPinFor(secureUrl, cls) || '' : '';
+    let seen = null;
+    try {
+      seen = await probeCertificate(secureUrl);
+    } catch {
+      // No https there either: try again on the next sync.
+      return false;
+    }
+    if (user !== forUser || !index) return false;
+    if (seen.trusted || (known && known === seen.fingerprint)) {
+      Object.assign(cls, { shareUrl: secureUrl, sharePin: seen.trusted ? '' : known, shareNeedsInvite: false });
+    } else {
+      cls.shareNeedsInvite = true;
+    }
+    writeIndex();
+    emit();
+    return !cls.shareNeedsInvite;
+  }
+
+  async function syncOneSharedClass(cls, forUser, { moved = false } = {}) {
+    if (!cls?.shareId || !index || user !== forUser || cls.shareNeedsInvite) return { added: 0 };
+    try {
+      return await syncSharedClassNow(cls, forUser);
+    } catch (err) {
+      const httpsOnly = err?.status === 426 || err?.code === 'TNT_NEEDS_HTTPS';
+      if (!httpsOnly || moved || !/^http:/i.test(cls.shareUrl || '')) throw err;
+      if (!(await moveShareToHttps(cls, forUser))) return { added: 0 };
+      return syncOneSharedClass(cls, forUser, { moved: true });
+    }
+  }
+
+  async function syncSharedClassNow(cls, forUser) {
     const store = storageForClass(cls);
     if (!store) return { added: 0 };
     const me = authorInfo();
@@ -1482,7 +1525,10 @@ function createLibrary({
     // Anything else would send this class's lectures somewhere new.
     if (existing) {
       const yours = !existing.shareOwnerId || existing.shareOwnerId === user;
-      const elsewhere = (existing.shareUrl || '') !== (parsed.storageUrl || '') || existing.shareOwnerId !== parsed.ownerId;
+      // (Its server moving from http to https at the same address is the same server.)
+      const before = existing.shareUrl || '';
+      const sameServer = before === (parsed.storageUrl || '') || (/^http:/i.test(before) && before.replace(/^http:/i, 'https:') === parsed.storageUrl);
+      const elsewhere = !sameServer || existing.shareOwnerId !== parsed.ownerId;
       if (yours || elsewhere) {
         return { ok: false, message: 'You already have this class. Unlink it first to use a different invite for it.' };
       }
@@ -1515,6 +1561,7 @@ function createLibrary({
       shareUrl: parsed.storageUrl || '',
       shareToken: parsed.shareToken || '',
       sharePin: parsed.pin || '',
+      shareNeedsInvite: false,
       shareOwnerId: parsed.ownerId || '',
       shareOwnerName: parsed.ownerName || '',
     });

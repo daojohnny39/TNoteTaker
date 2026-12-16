@@ -57,9 +57,13 @@ function timingSafeEqualStr(a, b) {
 
 // Create a class-scoped HMAC token so the storage host can verify that a
 // classmate was invited to one exact `shareId` without exposing the owner's key.
-function createClassToken(secret, { shareId, ownerId = '', issuedAt = Date.now() }) {
+// `forUser`: a token for one friend (an approved join), which stops working when
+// they're no longer the owner's friend. Without it, an invite anyone holding it can use.
+function createClassToken(secret, { shareId, ownerId = '', issuedAt = Date.now(), forUser = '' }) {
   if (!secret) throw new Error('Storage server secret is required to mint a class token');
-  const payload = b64uEncode(JSON.stringify({ shareId: idSegment(shareId, 'shareId'), ownerId, iat: issuedAt }));
+  const claims = { shareId: idSegment(shareId, 'shareId'), ownerId, iat: issuedAt };
+  if (forUser) claims.uid = idSegment(forUser, 'userId');
+  const payload = b64uEncode(JSON.stringify(claims));
   const sig = crypto.createHmac('sha256', String(secret)).update(payload).digest('base64url');
   return `${TOKEN_PREFIX}${payload}.${sig}`;
 }
@@ -443,7 +447,9 @@ function send(url, { method = 'GET', headers = {}, body = null, timeout = REQUES
         if (size > MAX_ANSWER_BYTES) req.destroy(new Error('The server’s answer is too big.'));
         else chunks.push(chunk);
       });
-      res.on('end', () => resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks) }));
+      // The certificate this answer came over (for signIn(): which server it really is).
+      const peer = secure ? fingerprintOf(res.socket?.getPeerCertificate?.(true)?.raw) : '';
+      res.on('end', () => resolve({ status: res.statusCode || 0, headers: res.headers, body: Buffer.concat(chunks), peerFingerprint: peer }));
       res.on('error', reject);
     });
     req.on('timeout', () => req.destroy(Object.assign(new Error('The server took too long to answer.'), { code: 'TNT_TIMEOUT' })));
@@ -475,7 +481,7 @@ function createRemoteStore(baseUrl, { token = '', writerKey = '', pin = '', onRe
   if (!origin) throw new Error('Remote storage URL is required');
   const pinned = cleanFingerprint(pin);
 
-  async function request(method, pathname, { json, buffer, headers = {}, tokenOverride } = {}) {
+  async function request(method, pathname, { json, buffer, headers = {}, tokenOverride, withPeer = false } = {}) {
     const authToken = tokenOverride ?? token;
     const reqHeaders = { ...headers };
     if (authToken) reqHeaders.Authorization = `Bearer ${authToken}`;
@@ -490,9 +496,13 @@ function createRemoteStore(baseUrl, { token = '', writerKey = '', pin = '', onRe
       body = buffer;
     }
     const timeout = buffer !== undefined || pathname.endsWith('/body') ? BODY_TIMEOUT : REQUEST_TIMEOUT;
+    if (httpsOnlyOrigins.has(origin)) {
+      throw Object.assign(new Error('This server only takes secure (https) connections now.'), { status: 426, code: 'TNT_NEEDS_HTTPS' });
+    }
     onRequest?.(method, `${origin}${pathname}`, reqHeaders);
     const res = await send(`${origin}${pathname}`, { method, headers: reqHeaders, body, timeout, pin: pinned });
     if (res.status === 404) return null;
+    if (res.status === 426 && origin.startsWith('http:')) httpsOnlyOrigins.add(origin);
     if (res.status < 200 || res.status >= 300) {
       let message = `${method} ${pathname} failed (${res.status})`;
       try {
@@ -506,8 +516,8 @@ function createRemoteStore(baseUrl, { token = '', writerKey = '', pin = '', onRe
       throw err;
     }
     const ct = String(res.headers['content-type'] || '');
-    if (ct.includes('application/json')) return JSON.parse(res.body.toString('utf8'));
-    return res.body;
+    const data = ct.includes('application/json') ? JSON.parse(res.body.toString('utf8')) : res.body;
+    return withPeer ? { data, peerFingerprint: res.peerFingerprint } : data;
   }
 
   return {
@@ -553,7 +563,15 @@ function createRemoteStore(baseUrl, { token = '', writerKey = '', pin = '', onRe
     // returns the signature (base64url) and `publicKey` is the key's SPKI (base64url).
     // Returns a session token for this server.
     async signIn({ userId, publicKey, sign }) {
-      const { nonce, server } = await request('POST', '/v1/auth/challenge', { json: {}, tokenOverride: '' });
+      const { data, peerFingerprint } = await request('POST', '/v1/auth/challenge', { json: {}, tokenOverride: '', withPeer: true });
+      const { nonce, server } = data || {};
+      // Only what this connection really is gets signed: the certificate it came over,
+      // or the address it was made to. A server naming another server (to pass the
+      // signature on and sign in there as you) gets nothing.
+      const mine = [`http:${new URL(origin).host}`, ...(peerFingerprint ? [`sha256:${peerFingerprint}`] : [])];
+      if (!mine.includes(server) || typeof nonce !== 'string') {
+        throw Object.assign(new Error('This server asked to be signed in to as a different server, so it wasn’t.'), { code: 'TNT_WRONG_SERVER' });
+      }
       const signature = await sign(loginMessage(server, nonce, userId));
       const res = await request('POST', '/v1/auth/login', {
         json: { userId, publicKey, nonce, signature },
@@ -659,6 +677,10 @@ function createRemoteStore(baseUrl, { token = '', writerKey = '', pin = '', onRe
     },
   };
 }
+
+// Servers that answered "https only" (426) at their http address: nothing more is
+// sent there, keys included, until the app moves to https.
+const httpsOnlyOrigins = new Set();
 
 // What a device signs to sign in to a server: bound to that server (its certificate
 // fingerprint, or its address over plain http), so a server can't pass the
@@ -1000,12 +1022,17 @@ function createStorageServer(options = {}) {
 
     if (target.kind === 'health') {
       const parsed = verifyClassToken(state.secret, bearer);
-      if (parsed && state.config.sharePolicy !== 'owner-only') return { ok: true, role: 'classmate', shareId: parsed.shareId };
+      const stillIn = !parsed?.uid || (isFriend(parsed.uid) && state.classes[parsed.shareId]?.members?.includes(parsed.uid));
+      if (parsed && stillIn && state.config.sharePolicy !== 'owner-only') return { ok: true, role: 'classmate', shareId: parsed.shareId };
       return { ok: false, status: 403, error: 'Invalid storage key' };
     }
 
     const claims = verifyClassToken(state.secret, bearer);
     if (!claims) return { ok: false, status: 403, error: 'Invalid or expired class share token' };
+    // A friend's join: only while they're the owner's friend and in the class.
+    if (claims.uid && (!isFriend(claims.uid) || !state.classes[claims.shareId]?.members?.includes(claims.uid))) {
+      return { ok: false, status: 403, error: 'You’re no longer in this class. Ask the owner to add you again.' };
+    }
     const check = canAccessSharedClass({ role: 'classmate', fromInvite: true, shareId: claims.shareId }, target.shareId);
     if (check !== true) return check;
     // Invite holders have no account here: who they are is their writer key, or for
@@ -1050,8 +1077,8 @@ function createStorageServer(options = {}) {
   }
 
   // The certificate to pin for the address in effectiveOrigin(): this server's own,
-  // unless a public URL (say behind a proxy with its own certificate) is set.
-  const originPin = (req) => (!publicUrl && req.socket.encrypted ? fingerprint : '');
+  // when it made it itself (`tlsTrusted`: one from an authority, which needs no pin).
+  const originPin = (req) => (req.socket.encrypted && !options.tlsTrusted ? fingerprint : '');
 
   function effectiveOrigin(req) {
     if (publicUrl) return publicUrl;
@@ -1230,17 +1257,23 @@ function createStorageServer(options = {}) {
 
       if (parts[0] === 'v1' && parts[1] === 'auth' && parts[2] === 'challenge' && req.method === 'POST') {
         const now = Date.now();
-        for (const [nonce, expires] of challenges) if (expires < now) challenges.delete(nonce);
-        if (challenges.size > 1000) return sendJson(res, 429, { error: 'Too many sign-ins at once. Try again in a minute.' });
+        const from = req.socket.remoteAddress || '';
+        for (const [nonce, c] of challenges) if (c.expires < now) challenges.delete(nonce);
+        // 20 waiting per address; past 1,000 in all, the oldest go. So nobody can
+        // use them up and keep everyone else from signing in.
+        if ([...challenges.values()].filter((c) => c.from === from).length >= 20) {
+          return sendJson(res, 429, { error: 'Too many sign-ins at once. Try again in a minute.' });
+        }
+        while (challenges.size >= 1000) challenges.delete(challenges.keys().next().value);
         const nonce = crypto.randomBytes(24).toString('base64url');
-        challenges.set(nonce, now + CHALLENGE_MS);
+        challenges.set(nonce, { expires: now + CHALLENGE_MS, from });
         return sendJson(res, 200, { nonce, server: serverIdentity(req) });
       }
 
       if (parts[0] === 'v1' && parts[1] === 'auth' && parts[2] === 'login' && req.method === 'POST') {
         const body = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString('utf8'));
         const nonce = String(body?.nonce || '');
-        const expires = challenges.get(nonce);
+        const expires = challenges.get(nonce)?.expires;
         challenges.delete(nonce); // one try per challenge
         let userId = '';
         try {
@@ -1345,7 +1378,7 @@ function createStorageServer(options = {}) {
           if (existing) return sendJson(res, 200, { ok: true, status: 'pending', request: existing });
 
           const myUser = state.users[me];
-          const shareToken = createClassToken(state.secret, { shareId, ownerId: cls.ownerId });
+          const shareToken = createClassToken(state.secret, { shareId, ownerId: cls.ownerId, forUser: me });
           const invite = encodeClassInvite({
             shareId: cls.shareId,
             name: cls.name,
@@ -1402,7 +1435,7 @@ function createStorageServer(options = {}) {
           const cls = state.classes[reqEntry.shareId];
           if (body.action === 'approve' && cls) {
             cls.members = [...new Set([...(cls.members || []), reqEntry.fromId])];
-            const shareToken = createClassToken(state.secret, { shareId: cls.shareId, ownerId: cls.ownerId });
+            const shareToken = createClassToken(state.secret, { shareId: cls.shareId, ownerId: cls.ownerId, forUser: reqEntry.fromId });
             reqEntry.status = 'approved';
             reqEntry.invite = encodeClassInvite({
               shareId: cls.shareId,

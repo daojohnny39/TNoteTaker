@@ -619,3 +619,118 @@ test('a replaced writer key still opens its lectures and moves them to the new k
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a server can’t get a signature meant for another server (relaying a sign-in)', async () => {
+  const https = require('node:https');
+  const dir = tempDir();
+  const victim = createStorageServer({ rootDir: dir, tls: TLS, httpsOnly: true, ownerKey: 'k-v', claimedBy: 'u-carol' });
+  const mallory = makeCertificate();
+  let relay;
+  try {
+    const { port } = await victim.listen(0, '127.0.0.1');
+    const victimUrl = `https://127.0.0.1:${port}`;
+    const alice = friendDevice('u-alice');
+    await createRemoteStore(victimUrl, { token: 'k-v', pin: PIN }).syncFriends([alice.entry]);
+    // Mallory's server hands Alice a challenge naming the victim's server, as a relay
+    // would (with a real nonce from the victim, the signature would sign her in there).
+    relay = https.createServer({ cert: mallory.cert, key: mallory.key }, (req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ nonce: 'victims-nonce', server: `sha256:${PIN}` }));
+    });
+    await new Promise((r) => relay.listen(0, '127.0.0.1', r));
+    const relayUrl = `https://127.0.0.1:${relay.address().port}`;
+    let signed = false;
+    await assert.rejects(
+      () => createRemoteStore(relayUrl, { pin: fingerprintOf(mallory.cert) }).signIn({
+        userId: 'u-alice',
+        publicKey: alice.key.publicKey,
+        sign: (m) => {
+          signed = true;
+          return signWithDevice(alice.key.privateKey, m);
+        },
+      }),
+      (err) => err.code === 'TNT_WRONG_SERVER',
+    );
+    assert.equal(signed, false, 'nothing was signed');
+  } finally {
+    relay?.close();
+    await victim.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a friend’s join stops working once they’re unfriended; a plain invite doesn’t', async () => {
+  const dir = tempDir();
+  const server = createStorageServer({ rootDir: dir, ownerKey: 'k-owner', claimedBy: 'owner', secret: 's-4' });
+  try {
+    const { port } = await server.listen(0, '127.0.0.1');
+    const url = `http://127.0.0.1:${port}`;
+    const owner = createRemoteStore(url, { token: 'k-owner' });
+    await owner.putClassInfo('bio', { name: 'Bio', ownerId: 'owner' });
+    const pal = friendDevice('u-pal');
+    await owner.syncFriends([pal.entry]);
+    const palStore = createRemoteStore(url, { token: await pal.signIn(createRemoteStore(url)) });
+    await palStore.requestJoinClass('bio');
+    const { incoming } = await owner.listJoinRequests();
+    const approved = await owner.respondJoinRequest(incoming[0].id, 'approve');
+    const joined = createRemoteStore(url, { token: decodeClassInvite(approved.request.invite).shareToken });
+    assert.equal((await joined.listSharedLectures('bio')).length, 0);
+    const plain = createRemoteStore(url, { token: (await owner.createClassInvite('bio')).shareToken });
+    await owner.syncFriends([]);
+    await assert.rejects(() => joined.listSharedLectures('bio'), (err) => err.status === 403);
+    assert.equal((await plain.listSharedLectures('bio')).length, 0, 'an invite you hand out still works');
+  } finally {
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sign-in challenges: 20 waiting per address', async () => {
+  const dir = tempDir();
+  const server = createStorageServer({ rootDir: dir, ownerKey: 'k-owner', claimedBy: 'owner' });
+  try {
+    const { port } = await server.listen(0, '127.0.0.1');
+    const ask = () => fetch(`http://127.0.0.1:${port}/v1/auth/challenge`, { method: 'POST' });
+    for (let i = 0; i < 20; i++) assert.equal((await ask()).status, 200);
+    assert.equal((await ask()).status, 429);
+  } finally {
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('after a server says https only, nothing more goes to its http address', async () => {
+  const dir = tempDir();
+  const server = createStorageServer({ rootDir: dir, tls: TLS, httpsOnly: true, ownerKey: 'k-owner', claimedBy: 'owner' });
+  try {
+    const { port } = await server.listen(0, '127.0.0.1');
+    const sent = [];
+    const store = createRemoteStore(`http://127.0.0.1:${port}`, { token: 'k-owner', onRequest: (m, u) => sent.push(u) });
+    await assert.rejects(() => store.getServerConfig(), (err) => err.status === 426);
+    await assert.rejects(() => store.listSharedLectures('bio'), (err) => err.code === 'TNT_NEEDS_HTTPS');
+    assert.equal(sent.length, 1, 'the key went out once, not again');
+  } finally {
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('invites carry a self-made certificate’s fingerprint, even with a public address; not one from an authority', async () => {
+  const dirs = [tempDir(), tempDir()];
+  const selfMade = createStorageServer({ rootDir: dirs[0], tls: TLS, httpsOnly: true, ownerKey: 'k1', claimedBy: 'o', publicUrl: 'https://notes.example:47832' });
+  const authority = createStorageServer({ rootDir: dirs[1], tls: TLS, tlsTrusted: true, httpsOnly: true, ownerKey: 'k2', claimedBy: 'o' });
+  try {
+    const [a, b] = await Promise.all([selfMade.listen(0, '127.0.0.1'), authority.listen(0, '127.0.0.1')]);
+    const s1 = createRemoteStore(`https://127.0.0.1:${a.port}`, { token: 'k1', pin: PIN });
+    await s1.putClassInfo('bio', { name: 'Bio' });
+    const m1 = await s1.createClassInvite('bio');
+    assert.equal(m1.storageUrl, 'https://notes.example:47832');
+    assert.equal(m1.pin, PIN);
+    const s2 = createRemoteStore(`https://127.0.0.1:${b.port}`, { token: 'k2', pin: PIN });
+    await s2.putClassInfo('bio', { name: 'Bio' });
+    assert.equal((await s2.createClassInvite('bio')).pin, '');
+  } finally {
+    await Promise.all([selfMade.close(), authority.close()]);
+    for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+  }
+});

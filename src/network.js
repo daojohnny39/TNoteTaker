@@ -29,7 +29,9 @@ function connectionSecurity(url) {
     return { scheme: '', host: '', encrypted: true, tailscale: false, loopback: false };
   }
   const host = u.hostname.replace(/^\[|\]$/g, '');
-  const tailscale = isTailscaleIp(host) || /\.ts\.net$/i.test(host);
+  // By address only: a *.ts.net name could be answered by anyone on an open Wi-Fi
+  // while Tailscale is off, and then it's plain http.
+  const tailscale = isTailscaleIp(host);
   const loopback = isLoopback(host);
   const https = u.protocol === 'https:';
   return { scheme: u.protocol.replace(':', ''), host, https, tailscale, loopback, encrypted: https || tailscale || loopback };
