@@ -9,6 +9,10 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,400;0,500;0,600;1,400;1,500;1,600&family=Karla:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css">
+  <script>
+    // Set the theme before the first paint so dark-mode visitors don't see a light flash.
+    document.documentElement.dataset.theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  </script>
 </head>
 <body>
   <header class="topbar">
@@ -111,7 +115,7 @@
             <span class="app-saved">Saved</span>
           </div>
           <div class="app-topbar-right">
-            <span class="engine-badge" title="Offloaded over WebRTC to RTX 4060 Ti">GPU · Vulkan · 0.1 s/pass</span>
+            <span class="engine-badge" title="Whisper offloaded over WebRTC to a desktop RTX 5070">Desktop GPU · CUDA · 0.1 s/pass</span>
           </div>
         </div>
 
@@ -218,19 +222,19 @@
                   <svg class="flow-svg" viewBox="0 0 310 112" aria-label="Glycolysis to Krebs Cycle to Electron Transport diagram">
                     <rect class="box" x="6" y="10" width="84" height="34" rx="8"></rect>
                     <text x="48" y="31" text-anchor="middle">Glycolysis</text>
-                    <path class="arrow" d="M 92 27 C 102 26, 108 27, 118 27"></path>
-                    <path class="arrow" d="M 112 22 L 119 27 L 112 32"></path>
-                    <text class="edge-label" x="105" y="18" text-anchor="middle">2 pyr</text>
+                    <path class="arrow" d="M 92 27 C 104 26, 120 27, 136 27"></path>
+                    <path class="arrow" d="M 130 22 L 137 27 L 130 32"></path>
+                    <text class="edge-label" x="113" y="18" text-anchor="middle">2 pyr</text>
 
-                    <rect class="box" x="122" y="10" width="86" height="34" rx="8"></rect>
-                    <text x="165" y="31" text-anchor="middle">Krebs Cycle</text>
+                    <rect class="box" x="140" y="10" width="86" height="34" rx="8"></rect>
+                    <text x="183" y="31" text-anchor="middle">Krebs Cycle</text>
 
-                    <path class="arrow" d="M 165 45 C 166 56, 165 60, 165 67"></path>
-                    <path class="arrow" d="M 160 61 L 165 68 L 170 61"></path>
-                    <text class="edge-label" x="218" y="60">NADH / FADH₂</text>
+                    <path class="arrow" d="M 183 45 C 184 56, 183 60, 183 67"></path>
+                    <path class="arrow" d="M 178 61 L 183 68 L 188 61"></path>
+                    <text class="edge-label" x="192" y="60">NADH / FADH₂</text>
 
-                    <rect class="box accent" x="88" y="70" width="154" height="34" rx="8"></rect>
-                    <text x="165" y="91" text-anchor="middle">Electron Transport</text>
+                    <rect class="box accent" x="106" y="70" width="154" height="34" rx="8"></rect>
+                    <text x="183" y="91" text-anchor="middle">Electron Transport</text>
                   </svg>
                 </article>
 
@@ -277,7 +281,7 @@
       <figure class="arch-diagram">
         <div class="arch-node">
           <p class="arch-title">16 kHz PCM Capture</p>
-          <p class="arch-sub">100 ms frames from microphone, media file, or transcript</p>
+          <p class="arch-sub">100 ms frames from the microphone or a media file</p>
         </div>
 
         <div class="arch-split" aria-hidden="true">
@@ -408,24 +412,24 @@
 
       <div class="install-box">
         <div class="install-tabs" role="tablist" aria-label="Operating system">
-          <button type="button" class="install-tab active" role="tab" aria-selected="true" data-os="mac">macOS</button>
-          <button type="button" class="install-tab" role="tab" aria-selected="false" data-os="windows">Windows</button>
-          <button type="button" class="install-tab" role="tab" aria-selected="false" data-os="linux">Linux</button>
+          <button type="button" class="install-tab active" role="tab" id="tab-mac" aria-controls="panel-mac" aria-selected="true" data-os="mac">macOS</button>
+          <button type="button" class="install-tab" role="tab" id="tab-windows" aria-controls="panel-windows" aria-selected="false" tabindex="-1" data-os="windows">Windows</button>
+          <button type="button" class="install-tab" role="tab" id="tab-linux" aria-controls="panel-linux" aria-selected="false" tabindex="-1" data-os="linux">Linux</button>
         </div>
 
-        <div class="install-panel active" data-os="mac">
-          <p class="install-note">macOS 13 Ventura or later (Apple Silicon recommended for Metal GPU acceleration). Installs Electron, Homebrew tools, models, and <strong>TNoteTaker.app</strong>.</p>
+        <div class="install-panel active" role="tabpanel" id="panel-mac" aria-labelledby="tab-mac" data-os="mac">
+          <p class="install-note">Apple silicon recommended (Whisper runs on the GPU through Metal). Needs <a href="https://brew.sh" target="_blank" rel="noopener noreferrer">Homebrew</a>, Git and Node.js 22.12+. <code>npm run setup</code> downloads the models and <code>npm run mac-app</code> puts <strong>TNoteTaker</strong> in Applications.</p>
           <div class="cmd-wrap">
             <pre><code id="cmd-mac">brew install whisper-cpp
 git clone https://github.com/daojohnny39/TNoteTaker.git
 cd TNoteTaker &amp;&amp; npm install &amp;&amp; npm run setup &amp;&amp; npm run mac-app</code></pre>
             <button type="button" class="copy-btn" data-copy="cmd-mac">Copy</button>
           </div>
-          <p class="install-alt">Or download <code>TNoteTaker-Setup.dmg</code> from the <a href="https://github.com/daojohnny39/TNoteTaker/releases/tag/installers" target="_blank" rel="noopener noreferrer">Installers release</a>.</p>
+          <p class="install-alt">Or download <code>TNoteTaker-Setup.dmg</code> (macOS 13 Ventura or later, installs what's missing) from the <a href="https://github.com/daojohnny39/TNoteTaker/releases/tag/installers" target="_blank" rel="noopener noreferrer">Installers release</a>.</p>
         </div>
 
-        <div class="install-panel" data-os="windows">
-          <p class="install-note">Windows 10/11 (x64). Automatically fetches the NVIDIA CUDA build of <code>whisper.cpp</code> when an NVIDIA GPU is found, or the CPU build otherwise.</p>
+        <div class="install-panel" role="tabpanel" id="panel-windows" aria-labelledby="tab-windows" data-os="windows">
+          <p class="install-note">Windows 10/11 (x64). Needs Git and Node.js 22.12+. <code>npm run setup</code> fetches the NVIDIA CUDA build of <code>whisper.cpp</code> when it finds an NVIDIA GPU, or the CPU build otherwise.</p>
           <div class="cmd-wrap">
             <pre><code id="cmd-windows">git clone https://github.com/daojohnny39/TNoteTaker.git
 cd TNoteTaker
@@ -434,10 +438,10 @@ npm run setup
 npm start</code></pre>
             <button type="button" class="copy-btn" data-copy="cmd-windows">Copy</button>
           </div>
-          <p class="install-alt">Or run <code>TNoteTaker-Setup.exe</code> from the <a href="https://github.com/daojohnny39/TNoteTaker/releases/tag/installers" target="_blank" rel="noopener noreferrer">Installers release</a>.</p>
+          <p class="install-alt">Or run <code>TNoteTaker-Setup.exe</code> (installs what's missing) from the <a href="https://github.com/daojohnny39/TNoteTaker/releases/tag/installers" target="_blank" rel="noopener noreferrer">Installers release</a>.</p>
         </div>
 
-        <div class="install-panel" data-os="linux">
+        <div class="install-panel" role="tabpanel" id="panel-linux" aria-labelledby="tab-linux" data-os="linux">
           <p class="install-note">No <code>sudo</code> required. Installs Node.js 22+ in <code>~/.local</code> if missing, sets up models (or uses a CUDA/Vulkan <code>whisper-server</code> on <code>PATH</code>), and adds a desktop launcher.</p>
           <div class="cmd-wrap">
             <pre><code id="cmd-linux">git clone https://github.com/daojohnny39/TNoteTaker.git

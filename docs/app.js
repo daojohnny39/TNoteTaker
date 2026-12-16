@@ -2,10 +2,16 @@
   const root = document.documentElement;
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
-  // Theme toggle (follows system by default, persists per session/choice)
+  // Theme: follows the system (set before first paint in index.html) until the visitor
+  // clicks the toggle; that choice lasts until the page is reloaded.
   const themeBtn = document.getElementById('theme-toggle');
-  if (window.matchMedia('(prefers-color-scheme: dark)').matches) root.dataset.theme = 'dark';
+  const darkQuery = window.matchMedia('(prefers-color-scheme: dark)');
+  let themeChosen = false;
+  darkQuery.addEventListener('change', (e) => {
+    if (!themeChosen) root.dataset.theme = e.matches ? 'dark' : 'light';
+  });
   themeBtn?.addEventListener('click', () => {
+    themeChosen = true;
     root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
   });
 
@@ -137,15 +143,27 @@
   // Install OS tabs + auto-detect visitor platform
   const tabs = [...document.querySelectorAll('.install-tab')];
   const panels = [...document.querySelectorAll('.install-panel')];
-  function selectOs(os) {
+  function selectOs(os, focus = false) {
     for (const tab of tabs) {
       const active = tab.dataset.os === os;
       tab.classList.toggle('active', active);
       tab.setAttribute('aria-selected', String(active));
+      tab.tabIndex = active ? 0 : -1;
+      if (active && focus) tab.focus();
     }
     for (const panel of panels) panel.classList.toggle('active', panel.dataset.os === os);
   }
-  for (const tab of tabs) tab.addEventListener('click', () => selectOs(tab.dataset.os));
+  for (const tab of tabs) {
+    tab.addEventListener('click', () => selectOs(tab.dataset.os));
+    // Arrow keys, Home and End move between tabs (WAI-ARIA tabs pattern).
+    tab.addEventListener('keydown', (e) => {
+      const i = tabs.indexOf(tab);
+      const next = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+      if (next === undefined) return;
+      e.preventDefault();
+      selectOs(tabs[(next + tabs.length) % tabs.length].dataset.os, true);
+    });
+  }
 
   const ua = navigator.userAgent || '';
   if (/Linux/i.test(ua) && !/Android/i.test(ua)) selectOs('linux');

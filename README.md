@@ -276,6 +276,13 @@ Each pass costs about the same no matter how much audio it covers. Turbo keeps t
 
 What this means: on a CPU-only laptop, turbo runs far behind live. Those machines need a smaller model (e.g. `small`), Parakeet (the whisper.cpp release now includes `parakeet-cli`), or cloud speech-to-text.
 
+## Website (GitHub Pages)
+
+`docs/` is TNoteTaker's web page: plain HTML, CSS and JavaScript with no build step. Its interactive preview of the lecture screen is a mockup drawn for the page, not the app's own code. To look at it, open `docs/index.html` in a browser.
+
+- **Publishing:** `.github/workflows/pages.yml` puts it on GitHub Pages whenever a push to `main` changes `docs/` (or from the Actions tab). The repo's Settings → Pages → Source has to be **GitHub Actions** for that, once.
+- **Fonts:** `docs/fonts/` holds copies of the note fonts in `src/renderer/fonts/`, with their licenses. Copy them again if those change.
+
 ## License
 
-TNoteTaker is released under the [MIT License](LICENSE). The fonts in `src/renderer/fonts/` keep their own licenses, which sit next to them: the SIL Open Font License for Inter, Playpen Sans, Shantell Sans and OpenDyslexic, and MIT for Comic Mono.
+TNoteTaker is released under the [MIT License](LICENSE). The fonts in `src/renderer/fonts/` (and their copies in `docs/fonts/`) keep their own licenses, which sit next to them: the SIL Open Font License for Inter, Playpen Sans, Shantell Sans and OpenDyslexic, and MIT for Comic Mono.
