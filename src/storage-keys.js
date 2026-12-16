@@ -8,7 +8,8 @@
 // tied to the URL when it's typed in its own field (a patch with the key and no
 // URL), when it's new, or when main says so (`bindKey`: a claim, a sign-up, the
 // account's own key). The same key coming back with another URL (the Test button
-// sending a field the window didn't clear) stays tied to its old URL.
+// sending a field the window didn't clear) stays tied to its old URL. A key typed
+// before any URL is for the first URL typed after it.
 function mergeStoragePrefs(before, cleaned, { bindKey = false } = {}) {
   const { storageKeyUrl: _fromWindow, ...patch } = cleaned;
   const next = { ...before, ...patch };
@@ -16,6 +17,10 @@ function mergeStoragePrefs(before, cleaned, { bindKey = false } = {}) {
     const typed = patch.storageUrl === undefined;
     const fresh = patch.storageKey !== (before?.storageKey || '');
     if (bindKey || typed || fresh) next.storageKeyUrl = patch.storageKey ? next.storageUrl || '' : '';
+  }
+  const waiting = before?.storageKey && !before.storageUrl && !before.storageKeyUrl;
+  if (waiting && patch.storageUrl && next.storageKey === before.storageKey && next.storageKeyUrl === '') {
+    next.storageKeyUrl = patch.storageUrl;
   }
   return next;
 }

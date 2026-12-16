@@ -2849,8 +2849,9 @@ $('storage-mode-segmented').addEventListener('change', (event) => {
 });
 $('storage-folder-input').addEventListener('change', (event) => setPrefs({ storageFolder: event.target.value.trim() }));
 $('storage-url-input').addEventListener('change', (event) => {
-  // A new server needs its own key: the old one isn't sent to it.
-  if (event.target.value.trim().replace(/\/+$/, '') !== prefs.storageUrl) $('storage-key-input').value = '';
+  // A new server needs its own key: the old one isn't sent to it. A key typed
+  // before any URL stays, for this one (main.js ties it).
+  if (prefs.storageUrl && event.target.value.trim().replace(/\/+$/, '') !== prefs.storageUrl) $('storage-key-input').value = '';
   setPrefs({ storageUrl: event.target.value.trim() });
 });
 $('storage-key-input').addEventListener('change', (event) => setPrefs({ storageKey: event.target.value.trim() }));
