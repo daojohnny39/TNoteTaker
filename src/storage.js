@@ -361,9 +361,16 @@ function createRemoteStore(baseUrl, { token = '', onFetch = globalThis.fetch } =
       return request('GET', '/v1/server/status', { tokenOverride: '' });
     },
 
-    async claimServer({ claimCode, ownerId, ownerName, serverName }) {
+    async claimServer({ claimCode, ownerId, ownerName, serverName, supabaseUrl = '', supabaseAnonKey = '' }) {
       return request('POST', '/v1/server/claim', {
-        json: { claimCode, ownerId, ownerName, serverName },
+        json: { claimCode, ownerId, ownerName, serverName, supabaseUrl, supabaseAnonKey },
+        tokenOverride: '',
+      });
+    },
+
+    async accountAuth(accessToken) {
+      return request('POST', '/v1/server/account-auth', {
+        json: { accessToken },
         tokenOverride: '',
       });
     },
@@ -581,6 +588,8 @@ function createStorageServer(options = {}) {
       ownerName: saved?.ownerName || String(options.ownerName || 'Owner'),
       ownerKey: hasExplicitOwner ? String(options.ownerKey) : (saved?.ownerKey || ''),
       claimCode: saved?.claimCode || (hasExplicitOwner || saved?.claimedBy ? '' : makeClaimCode()),
+      supabaseUrl: saved?.supabaseUrl || String(options.supabaseUrl || ''),
+      supabaseAnonKey: saved?.supabaseAnonKey || String(options.supabaseAnonKey || ''),
       config: { ...baseCfg, ...(saved?.config || {}) },
       users: saved?.users && typeof saved.users === 'object' ? saved.users : {},
       friendships: Array.isArray(saved?.friendships) ? saved.friendships : [],
@@ -747,6 +756,8 @@ function createStorageServer(options = {}) {
           state.ownerName = ownerName;
           state.ownerKey = ownerKey;
           state.claimCode = '';
+          if (body.supabaseUrl) state.supabaseUrl = String(body.supabaseUrl).trim().replace(/\/+$/, '');
+          if (body.supabaseAnonKey) state.supabaseAnonKey = String(body.supabaseAnonKey).trim();
           if (body.serverName) state.config.serverName = String(body.serverName).trim().slice(0, 80) || state.config.serverName;
           const ownerUser = {
             userId: ownerId,
@@ -759,6 +770,35 @@ function createStorageServer(options = {}) {
           state.users[ownerId] = ownerUser;
           persistStateSync();
           return sendJson(res, 200, { ok: true, ownerKey, user: sanitizeUser(ownerUser), config: state.config });
+        }
+        if (parts[2] === 'account-auth' && req.method === 'POST') {
+          if (!state.claimedBy || !state.ownerKey) {
+            return sendJson(res, 409, { error: 'This storage server has not been claimed yet.' });
+          }
+          const body = JSON.parse((await readBody(req, MAX_JSON_BYTES)).toString('utf8'));
+          const accessToken = String(body?.accessToken || '').trim();
+          if (!accessToken) return sendJson(res, 401, { error: 'Missing account access token.' });
+          let verifiedUser = null;
+          if (typeof options.verifyAccountToken === 'function') {
+            verifiedUser = await options.verifyAccountToken(accessToken, state);
+          } else if (state.supabaseUrl) {
+            const authRes = await fetch(`${state.supabaseUrl}/auth/v1/user`, {
+              headers: {
+                ...(state.supabaseAnonKey ? { apikey: state.supabaseAnonKey } : {}),
+                Authorization: `Bearer ${accessToken}`,
+              },
+            });
+            if (authRes.ok) verifiedUser = await authRes.json();
+          }
+          if (!verifiedUser?.id || !timingSafeEqualStr(String(verifiedUser.id), String(state.claimedBy))) {
+            return sendJson(res, 403, { error: 'Signed-in account does not match the owner of this server.' });
+          }
+          return sendJson(res, 200, {
+            ok: true,
+            ownerKey: state.ownerKey,
+            user: sanitizeUser(state.users[state.claimedBy]),
+            config: state.config,
+          });
         }
         if (parts[2] === 'config') {
           const auth = authorize(req, { kind: req.method === 'PUT' ? 'owner' : 'health' });
@@ -882,6 +922,7 @@ function createStorageServer(options = {}) {
               userId: otherId,
               displayName: otherUser?.displayName || (f.fromId === me ? f.toName : f.fromName),
               friendCode: otherUser?.friendCode || '',
+              peerServerUrl: f.fromId === me ? (f.toServerUrl || '') : (f.fromServerUrl || ''),
               status: f.status,
               createdAt: f.createdAt,
             };
@@ -914,12 +955,15 @@ function createStorageServer(options = {}) {
             return sendJson(res, 200, { ok: true, friendship: existing });
           }
           const myUser = state.users[me];
+          const fromServerUrl = String(body.fromServerUrl || '').trim().replace(/\/+$/, '');
           const friendship = {
             id: crypto.randomUUID(),
             fromId: me,
             fromName: myUser?.displayName || 'Student',
+            fromServerUrl,
             toId: target.userId,
             toName: target.displayName,
+            toServerUrl: '',
             status: state.config.requireFriendApproval ? 'pending' : 'approved',
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),

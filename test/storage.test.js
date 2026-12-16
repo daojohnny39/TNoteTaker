@@ -11,6 +11,8 @@ const {
   verifyClassToken,
   encodeClassInvite,
   decodeClassInvite,
+  encodeFriendCard,
+  decodeFriendCard,
   createFolderStore,
   createRemoteStore,
   createStorageServer,
@@ -202,5 +204,78 @@ test('unclaimed headless server supports claim, owner rules, friends, hidden cla
   } finally {
     await server.close();
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('friends connect across separate storage servers and account-auth unlocks claimed server on any instance', async () => {
+  const dirA = tempDir();
+  const dirB = tempDir();
+  const verifyAccountToken = async (token) => (token === 'jwt-jack' ? { id: 'acct-jack' } : { id: 'acct-other' });
+  const serverA = createStorageServer({ rootDir: dirA, verifyAccountToken });
+  const serverB = createStorageServer({ rootDir: dirB });
+
+  try {
+    const [addrA, addrB] = await Promise.all([serverA.listen(0, '127.0.0.1'), serverB.listen(0, '127.0.0.1')]);
+    const urlA = `http://127.0.0.1:${addrA.port}`;
+    const urlB = `http://127.0.0.1:${addrB.port}`;
+
+    // Instance 1 claims Server A on Jack's account and creates a class on Server A.
+    const claimA = await createRemoteStore(urlA).claimServer({
+      claimCode: serverA.state().claimCode,
+      ownerId: 'acct-jack',
+      ownerName: 'Jack',
+      serverName: 'Jack Ubuntu Server',
+    });
+    const jackOnA = createRemoteStore(urlA, { token: claimA.ownerKey });
+    await jackOnA.putClassInfo('chem-1', {
+      shareId: 'chem-1',
+      name: 'Chemistry 101',
+      color: 'ochre',
+      hidden: false,
+      ownerId: 'acct-jack',
+      ownerName: 'Jack',
+    });
+
+    // Instance 2 (different laptop on same account) authenticates via Supabase JWT and configures rules.
+    await assert.rejects(() => createRemoteStore(urlA).accountAuth('jwt-other'), (err) => err.status === 403);
+    const unlocked = await createRemoteStore(urlA).accountAuth('jwt-jack');
+    assert.equal(unlocked.ok, true);
+    const secondLaptop = createRemoteStore(urlA, { token: unlocked.ownerKey });
+    const cfg = await secondLaptop.updateServerConfig({ serverName: 'Jack Multi-Device Server' });
+    assert.equal(cfg.config.serverName, 'Jack Multi-Device Server');
+
+    // Sam has his OWN separate Server B.
+    const claimB = await createRemoteStore(urlB).claimServer({
+      claimCode: serverB.state().claimCode,
+      ownerId: 'acct-sam',
+      ownerName: 'Sam',
+      serverName: 'Sam Home NAS',
+    });
+
+    // Jack shares his friend card; Sam uses his own Server B URL as `fromServerUrl` on Server A.
+    const jackCard = encodeFriendCard({
+      storageUrl: urlA,
+      userId: 'acct-jack',
+      displayName: 'Jack',
+      friendCode: claimA.user.friendCode,
+    });
+    const parsedCard = decodeFriendCard(jackCard);
+    const samOnA = await createRemoteStore(parsedCard.storageUrl).registerUser({ userId: 'acct-sam', displayName: 'Sam' });
+    const samPeerA = createRemoteStore(parsedCard.storageUrl, { token: samOnA.token });
+    const fr = await samPeerA.requestFriend({
+      friendCode: parsedCard.friendCode,
+      targetUserId: parsedCard.userId,
+      fromServerUrl: urlB,
+    });
+    await secondLaptop.respondFriend(fr.friendship.id, 'approve');
+
+    // Sam still keeps his own Server B storage untouched while viewing Jack's non-hidden class on Server A.
+    assert.equal((await createRemoteStore(urlB, { token: claimB.ownerKey }).getServerConfig()).config.serverName, 'Sam Home NAS');
+    const visibleOnA = await samPeerA.getFriendClasses('acct-jack');
+    assert.deepEqual(visibleOnA.classes.map((c) => c.name), ['Chemistry 101']);
+  } finally {
+    await Promise.all([serverA.close(), serverB.close()]);
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
   }
 });

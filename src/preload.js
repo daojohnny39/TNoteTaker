@@ -84,16 +84,17 @@ contextBridge.exposeInMainWorld('tnt', {
   // Remote Ubuntu server claiming, owner rules, friends, and class join requests.
   remoteServerStatus: (url) => ipcRenderer.invoke('storage:server-status', url),
   claimRemoteServer: (opts) => ipcRenderer.invoke('storage:claim-server', opts),
+  connectOwnedServer: (url) => ipcRenderer.invoke('storage:account-auth', url),
   registerFriendAccount: (url) => ipcRenderer.invoke('storage:register-friend', url),
   getRemoteServerConfig: () => ipcRenderer.invoke('storage:server-config'),
   updateRemoteServerConfig: (patch) => ipcRenderer.invoke('storage:update-server-config', patch),
   friendsStatus: () => ipcRenderer.invoke('friends:status'),
   requestFriend: (input) => ipcRenderer.invoke('friends:request', input),
-  respondFriend: (id, action) => ipcRenderer.invoke('friends:respond', { id, action }),
-  removeFriend: (id) => ipcRenderer.invoke('friends:remove', id),
-  friendClasses: (friendId) => ipcRenderer.invoke('friends:classes', friendId),
-  requestJoinFriendClass: (shareId) => ipcRenderer.invoke('friends:request-join', shareId),
-  respondJoinFriendClass: (reqId, action) => ipcRenderer.invoke('friends:respond-join', { reqId, action }),
+  respondFriend: (id, action, serverUrl) => ipcRenderer.invoke('friends:respond', { id, action, serverUrl }),
+  removeFriend: (id, serverUrl) => ipcRenderer.invoke('friends:remove', { id, serverUrl }),
+  friendClasses: (friendId, serverUrl) => ipcRenderer.invoke('friends:classes', { friendId, serverUrl }),
+  requestJoinFriendClass: (shareId, serverUrl) => ipcRenderer.invoke('friends:request-join', { shareId, serverUrl }),
+  respondJoinFriendClass: (reqId, action, serverUrl) => ipcRenderer.invoke('friends:respond-join', { reqId, action, serverUrl }),
   // The window is closing: saved before it goes, so this one waits for the answer.
   closingLectures: (request) => ipcRenderer.sendSync('library:closing', request),
 });

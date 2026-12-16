@@ -826,6 +826,13 @@
           </div>
 
           <div class="storage-sub" id="storage-remote-box" hidden>
+            <div class="storage-host-panel" id="remote-account-discovery" hidden>
+              <span class="label">Claimed server found on your account</span>
+              <div class="input-row">
+                <span class="help" id="remote-discovered-url"></span>
+                <button class="btn primary" id="remote-connect-account-btn" type="button">Connect</button>
+              </div>
+            </div>
             <label class="label" for="storage-url-input">Remote storage server URL</label>
             <input class="input" id="storage-url-input" type="url" placeholder="http://192.168.1.116:47832" spellcheck="false" autocomplete="off">
             <label class="label" for="storage-key-input">Access key (owner key or member token)</label>
@@ -834,8 +841,9 @@
               <button class="btn" id="storage-test-remote-btn" type="button">Test</button>
             </div>
             <div class="input-row">
-              <button class="btn" id="remote-claim-toggle" type="button">Claim new Ubuntu server…</button>
-              <button class="btn" id="remote-register-friend-btn" type="button">Connect as friend</button>
+              <button class="btn" id="remote-claim-toggle" type="button">Claim server…</button>
+              <button class="btn" id="remote-auth-account-btn" type="button" title="Sign in as owner using your TNoteTaker account">Connect with account</button>
+              <button class="btn" id="remote-register-friend-btn" type="button">Join as friend</button>
             </div>
             <div class="storage-host-panel" id="remote-claim-box" hidden>
               <label class="label" for="remote-claim-code-input">One-time Claim Code (from your Ubuntu server terminal)</label>

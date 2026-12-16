@@ -2882,7 +2882,49 @@ $('remote-register-friend-btn').addEventListener('click', async () => {
   loadRemoteOwnerRules();
 });
 
+async function connectWithAccount(urlOverride = '') {
+  const url = (urlOverride || $('storage-url-input').value).trim();
+  const note = $('storage-test-note');
+  if (!url) {
+    note.textContent = 'Enter your claimed server URL first.';
+    note.dataset.kind = 'warn';
+    return;
+  }
+  note.textContent = 'Verifying server ownership with your account…';
+  note.dataset.kind = '';
+  const res = await window.tnt.connectOwnedServer(url).catch((err) => ({ ok: false, message: err.message }));
+  if (!res?.ok) {
+    note.textContent = res?.message || 'Could not verify ownership with this account.';
+    note.dataset.kind = 'warn';
+    return;
+  }
+  prefs.storageMode = 'remote';
+  prefs.storageUrl = url.replace(/\/+$/, '');
+  prefs.storageKey = res.ownerKey || '';
+  renderStoragePrefs();
+  note.textContent = `Connected as owner (${res.config?.serverName || url}).`;
+  note.dataset.kind = 'ok';
+  loadRemoteOwnerRules();
+}
+
+$('remote-connect-account-btn').addEventListener('click', () => {
+  const url = $('remote-account-discovery').dataset.url || '';
+  connectWithAccount(url);
+});
+$('remote-auth-account-btn').addEventListener('click', () => connectWithAccount());
+
 async function loadRemoteOwnerRules() {
+  const discBox = $('remote-account-discovery');
+  const peerServer = devices?.devices?.find((d) => d.claimedServerUrl && d.claimedServerUrl !== prefs.storageUrl);
+  if (discBox) {
+    if (peerServer?.claimedServerUrl) {
+      discBox.hidden = false;
+      discBox.dataset.url = peerServer.claimedServerUrl;
+      $('remote-discovered-url').textContent = `${peerServer.name}: ${peerServer.claimedServerUrl}`;
+    } else {
+      discBox.hidden = true;
+    }
+  }
   const box = $('remote-owner-rules');
   if (!box) return;
   const activeUrl = (prefs.storageMode === 'remote' && prefs.storageUrl) || (prefs.storageHostEnabled && storageHostStatus.url);
@@ -3477,6 +3519,18 @@ function onLinkState(changed) {
 function applyDevices(next) {
   devices = next;
   if (devices.state === 'offline') host.dropAll('That computer signed out.');
+  const peerServer = next?.devices?.find((d) => d.claimedServerUrl);
+  if (peerServer && !prefs.storageUrl && prefs.storageMode === 'none') {
+    window.tnt.connectOwnedServer(peerServer.claimedServerUrl).then((res) => {
+      if (res?.ok) {
+        prefs.storageMode = 'remote';
+        prefs.storageUrl = peerServer.claimedServerUrl;
+        prefs.storageKey = res.ownerKey || '';
+        renderStoragePrefs();
+        loadRemoteOwnerRules();
+      }
+    }).catch(() => {});
+  }
   syncLink();
 }
 
@@ -6103,15 +6157,17 @@ async function refreshFriendsDialog() {
   const content = $('friends-content');
   statusMsg.textContent = 'Connecting to remote server…';
   const res = await window.tnt.friendsStatus().catch((err) => ({ ok: false, message: err.message }));
-  if (!res?.ok || !res.connected) {
-    statusMsg.textContent = res?.message || 'Connect to a remote storage server in Settings first.';
+  if (!res?.ok) {
+    statusMsg.textContent = res?.message || 'Could not reach friends servers.';
     content.hidden = true;
     return;
   }
-  statusMsg.textContent = '';
+  statusMsg.textContent = res.connected
+    ? 'Friends can each use their own server — share your friend card to connect across servers.'
+    : 'You don’t have a storage server configured yet. Paste a friend’s tnt-friend:... card to connect to theirs.';
   content.hidden = false;
   lastFriendCard = res.friendCard || '';
-  $('my-friend-code').textContent = res.me?.friendCode || '—';
+  $('my-friend-code').textContent = res.me?.friendCode || (res.origin ? '—' : 'Local user');
   $('copy-friend-card-btn').disabled = !lastFriendCard;
 
   const incoming = res.incoming || [];
@@ -6125,13 +6181,13 @@ async function refreshFriendsDialog() {
       const approve = el('button', 'btn primary', 'Approve');
       approve.type = 'button';
       approve.addEventListener('click', async () => {
-        await window.tnt.respondFriend(req.id, 'approve').catch(() => {});
+        await window.tnt.respondFriend(req.id, 'approve', req.serverUrl).catch(() => {});
         await refreshFriendsDialog();
       });
       const decline = el('button', 'btn', 'Decline');
       decline.type = 'button';
       decline.addEventListener('click', async () => {
-        await window.tnt.respondFriend(req.id, 'decline').catch(() => {});
+        await window.tnt.respondFriend(req.id, 'decline', req.serverUrl).catch(() => {});
         await refreshFriendsDialog();
       });
       actions.append(approve, decline);
@@ -6151,13 +6207,13 @@ async function refreshFriendsDialog() {
       const approve = el('button', 'btn primary', 'Approve');
       approve.type = 'button';
       approve.addEventListener('click', async () => {
-        await window.tnt.respondJoinFriendClass(req.id, 'approve').catch(() => {});
+        await window.tnt.respondJoinFriendClass(req.id, 'approve', req.serverUrl).catch(() => {});
         await refreshFriendsDialog();
       });
       const decline = el('button', 'btn', 'Decline');
       decline.type = 'button';
       decline.addEventListener('click', async () => {
-        await window.tnt.respondJoinFriendClass(req.id, 'decline').catch(() => {});
+        await window.tnt.respondJoinFriendClass(req.id, 'decline', req.serverUrl).catch(() => {});
         await refreshFriendsDialog();
       });
       actions.append(approve, decline);
@@ -6180,7 +6236,7 @@ async function refreshFriendsDialog() {
       const removeBtn = el('button', 'btn ghost', 'Remove');
       removeBtn.type = 'button';
       removeBtn.addEventListener('click', async () => {
-        await window.tnt.removeFriend(f.userId).catch(() => {});
+        await window.tnt.removeFriend(f.userId, f.serverUrl).catch(() => {});
         if (selectedFriend?.userId === f.userId) $('friend-classes-wrap').hidden = true;
         await refreshFriendsDialog();
       });
@@ -6201,11 +6257,12 @@ async function loadFriendClasses(friend) {
   $('friend-classes-heading').textContent = `${friend.displayName}’s classes`;
   const list = $('friend-classes-list');
   list.replaceChildren();
-  const res = await window.tnt.friendClasses(friend.userId).catch((err) => ({ ok: false, classes: [], message: err.message }));
+  const res = await window.tnt.friendClasses(friend.userId, friend.serverUrl).catch((err) => ({ ok: false, classes: [], message: err.message }));
   if (!res?.ok) {
     $('friends-problem').textContent = res?.message || 'Couldn’t load friend classes.';
     return;
   }
+  const serverUrl = res.serverUrl || friend.serverUrl || '';
   const classes = res.classes || [];
   if (!classes.length) {
     const empty = el('li', 'friend-row');
@@ -6233,7 +6290,7 @@ async function loadFriendClasses(friend) {
         btn.textContent = 'Request to join';
         btn.addEventListener('click', async () => {
           btn.disabled = true;
-          const r = await window.tnt.requestJoinFriendClass(c.shareId).catch((err) => ({ ok: false, message: err.message }));
+          const r = await window.tnt.requestJoinFriendClass(c.shareId, serverUrl).catch((err) => ({ ok: false, message: err.message }));
           if (!r?.ok) {
             $('friends-problem').textContent = r?.message || 'Request failed.';
             btn.disabled = false;

@@ -527,8 +527,20 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
     emit();
   }
 
+  async function accessToken() {
+    if (!client) return '';
+    try {
+      const { data } = await client.auth.getSession();
+      return data?.session?.access_token || '';
+    } catch {
+      return '';
+    }
+  }
+
   return {
     client,
+    config,
+    accessToken,
     status,
     init,
     signInWithGoogle,

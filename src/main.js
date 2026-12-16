@@ -408,7 +408,10 @@ function setPrefs(patch) {
     : '';
   prefs = { ...prefs, ...cleanPrefs(patch) };
   applyTheme();
-  devices?.update({ sharing: prefs.shareEngine });
+  devices?.update({
+    sharing: prefs.shareEngine,
+    claimedServerUrl: prefs.storageMode === 'remote' ? prefs.storageUrl : '',
+  });
   writePrefsFile();
   syncStorageHost().then(() => {
     const nextStorage = `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${prefs.storageKey}|${prefs.storageHostEnabled}|${prefs.storageHostDir}`;
@@ -980,6 +983,60 @@ app.whenReady().then(() => {
     return account?.status()?.user?.id || prefs.serverClientId || (prefs.serverClientId = crypto.randomUUID(), writePrefsFile(), prefs.serverClientId);
   }
 
+  const peerStoreFile = () => path.join(app.getPath('userData'), 'friends-peers.json');
+  function loadPeerStore() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(peerStoreFile(), 'utf8'));
+      return {
+        peers: parsed?.peers && typeof parsed.peers === 'object' ? parsed.peers : {},
+        serverTokens: parsed?.serverTokens && typeof parsed.serverTokens === 'object' ? parsed.serverTokens : {},
+      };
+    } catch {
+      return { peers: {}, serverTokens: {} };
+    }
+  }
+  function savePeerStore(data) {
+    try {
+      fs.mkdirSync(path.dirname(peerStoreFile()), { recursive: true });
+      fs.writeFileSync(peerStoreFile(), JSON.stringify(data, null, 2));
+    } catch {}
+  }
+
+  async function ensureTokenOnServer(targetUrl) {
+    const clean = String(targetUrl || '').trim().replace(/\/+$/, '');
+    if (!clean) return '';
+    if (clean === prefs.storageUrl && prefs.storageKey) return prefs.storageKey;
+    if (prefs.storageHostEnabled && clean === storageHostState.url && prefs.storageHostKey) return prefs.storageHostKey;
+    const store = loadPeerStore();
+    if (store.serverTokens[clean]) return store.serverTokens[clean];
+    const reg = await createRemoteStore(clean).registerUser({
+      userId: serverUserId(),
+      displayName: resolveAuthorName(),
+    });
+    if (reg?.token) {
+      store.serverTokens[clean] = reg.token;
+      savePeerStore(store);
+      return reg.token;
+    }
+    return '';
+  }
+
+  async function tryAccountOwnerUnlock(targetUrl) {
+    const clean = String(targetUrl || '').trim().replace(/\/+$/, '');
+    const accessToken = await account?.accessToken?.();
+    if (!clean || !accessToken) return null;
+    try {
+      const res = await createRemoteStore(clean).accountAuth(accessToken);
+      if (res?.ok && res.ownerKey) {
+        setPrefs({ storageMode: 'remote', storageUrl: clean, storageKey: res.ownerKey });
+        return res;
+      }
+    } catch {
+      // Account does not own this server or offline.
+    }
+    return null;
+  }
+
   ipcMain.handle('storage:server-status', async (_event, url) => {
     const client = activeRemoteClient(url);
     if (!client) return { ok: false, message: 'Enter a remote server URL first.' };
@@ -1000,12 +1057,22 @@ app.whenReady().then(() => {
         ownerId: serverUserId(),
         ownerName: resolveAuthorName(),
         serverName,
+        supabaseUrl: account?.config?.url || '',
+        supabaseAnonKey: account?.config?.key || '',
       });
       setPrefs({ storageMode: 'remote', storageUrl: targetUrl, storageKey: res.ownerKey });
       return { ok: true, ...res };
     } catch (err) {
       return { ok: false, message: err.message || 'Could not claim server.' };
     }
+  });
+
+  ipcMain.handle('storage:account-auth', async (_event, url) => {
+    const targetUrl = String(url || prefs.storageUrl || '').trim().replace(/\/+$/, '');
+    if (!targetUrl) return { ok: false, message: 'Enter a remote server URL first.' };
+    const unlocked = await tryAccountOwnerUnlock(targetUrl);
+    if (!unlocked) return { ok: false, message: 'Signed-in account does not own this claimed server (or offline).' };
+    return unlocked;
   });
 
   ipcMain.handle('storage:register-friend', async (_event, url) => {
@@ -1025,126 +1092,200 @@ app.whenReady().then(() => {
     const client = activeRemoteClient();
     if (!client) return { ok: false, message: 'No remote server configured.' };
     try {
-      return { ok: true, ...(await client.getServerConfig()) };
+      const res = await client.getServerConfig();
+      if (res?.role !== 'owner' && prefs.storageUrl) {
+        const unlocked = await tryAccountOwnerUnlock(prefs.storageUrl);
+        if (unlocked) return { ok: true, role: 'owner', config: unlocked.config };
+      }
+      return { ok: true, ...res };
     } catch (err) {
+      const unlocked = await tryAccountOwnerUnlock(client.origin);
+      if (unlocked) return { ok: true, role: 'owner', config: unlocked.config };
       return { ok: false, message: err.message || 'Could not load server settings.' };
     }
   });
 
   ipcMain.handle('storage:update-server-config', async (_event, patch) => {
-    const client = activeRemoteClient();
+    let client = activeRemoteClient();
     if (!client) return { ok: false, message: 'No remote server configured.' };
     try {
-      const res = await client.updateServerConfig(patch || {});
-      return { ok: true, ...res };
+      return { ok: true, ...(await client.updateServerConfig(patch || {})) };
     } catch (err) {
+      if (err.status === 403 && (await tryAccountOwnerUnlock(client.origin))) {
+        client = activeRemoteClient();
+        return { ok: true, ...(await client.updateServerConfig(patch || {})) };
+      }
       return { ok: false, message: err.message || 'Could not save server rules.' };
     }
   });
 
   ipcMain.handle('friends:status', async () => {
-    const client = activeRemoteClient();
-    if (!client) return { ok: false, connected: false, message: 'Connect to a remote storage server in Settings to add friends.' };
-    try {
-      // Ensure user identity exists if connecting for the first time with owner/member token.
-      let [friendsData, joins] = await Promise.all([
-        client.listFriends().catch(async (err) => {
-          if (err.status === 401 || err.status === 403) {
-            const reg = await client.registerUser({ userId: serverUserId(), displayName: resolveAuthorName() });
-            if (reg?.token) setPrefs({ storageKey: reg.token });
-            return createRemoteStore(client.origin, { token: reg.token }).listFriends();
-          }
-          throw err;
-        }),
-        client.listJoinRequests().catch(() => ({ incoming: [], outgoing: [] })),
-      ]);
-      // Auto-link any class join requests that the friend approved since last check.
-      for (const req of joins.outgoing || []) {
-        if (req.status === 'approved' && req.invite) {
-          await library.joinSharedClass(req.invite).catch(() => {});
-          await client.dismissJoinRequest(req.id).catch(() => {});
-        }
-      }
-      const friendCard = friendsData?.me
-        ? encodeFriendCard({
-          storageUrl: client.origin,
-          userId: friendsData.me.userId,
-          displayName: friendsData.me.displayName,
-          friendCode: friendsData.me.friendCode,
-        })
-        : '';
+    const ownClient = activeRemoteClient();
+    const ownUrl = ownClient?.origin || '';
+    const store = loadPeerStore();
+    const serverUrls = [...new Set([
+      ...(ownUrl ? [ownUrl] : []),
+      ...Object.keys(store.serverTokens),
+      ...Object.values(store.peers).map((p) => p.serverUrl).filter(Boolean),
+    ])];
+
+    if (!serverUrls.length) {
       return {
         ok: true,
-        connected: true,
-        origin: client.origin,
-        ...friendsData,
-        friendCard,
-        joinIncoming: joins.incoming || [],
-        joinOutgoing: (joins.outgoing || []).filter((r) => r.status === 'pending'),
+        connected: false,
+        me: { userId: serverUserId(), displayName: resolveAuthorName(), friendCode: '' },
+        friends: [],
+        incoming: [],
+        outgoing: [],
+        joinIncoming: [],
+        joinOutgoing: [],
+        friendCard: '',
       };
-    } catch (err) {
-      return { ok: false, connected: false, message: err.message || 'Could not reach remote server.' };
     }
+
+    let primaryMe = null;
+    const friendsMap = new Map();
+    const incoming = [];
+    const outgoing = [];
+    const joinIncoming = [];
+    const joinOutgoing = [];
+
+    for (const url of serverUrls) {
+      try {
+        const token = await ensureTokenOnServer(url);
+        if (!token) continue;
+        const c = createRemoteStore(url, { token });
+        const [fData, jData] = await Promise.all([
+          c.listFriends(),
+          c.listJoinRequests().catch(() => ({ incoming: [], outgoing: [] })),
+        ]);
+        if (url === ownUrl && fData?.me) primaryMe = fData.me;
+        for (const f of fData?.friends || []) {
+          const targetServer = f.peerServerUrl || url;
+          store.peers[f.userId] = { userId: f.userId, displayName: f.displayName, friendCode: f.friendCode, serverUrl: targetServer };
+          if (!friendsMap.has(f.userId)) friendsMap.set(f.userId, { ...f, serverUrl: targetServer });
+        }
+        for (const req of fData?.incoming || []) incoming.push({ ...req, serverUrl: url });
+        for (const req of fData?.outgoing || []) outgoing.push({ ...req, serverUrl: url });
+        for (const req of jData?.incoming || []) joinIncoming.push({ ...req, serverUrl: url });
+        for (const req of jData?.outgoing || []) {
+          if (req.status === 'approved' && req.invite) {
+            await library.joinSharedClass(req.invite).catch(() => {});
+            await c.dismissJoinRequest(req.id).catch(() => {});
+          } else if (req.status === 'pending') {
+            joinOutgoing.push({ ...req, serverUrl: url });
+          }
+        }
+      } catch {
+        // Keep aggregating across reachable peer servers.
+      }
+    }
+    savePeerStore(store);
+
+    const friendCard = ownUrl && primaryMe
+      ? encodeFriendCard({
+        storageUrl: ownUrl,
+        userId: primaryMe.userId,
+        displayName: primaryMe.displayName,
+        friendCode: primaryMe.friendCode,
+      })
+      : '';
+    return {
+      ok: true,
+      connected: true,
+      origin: ownUrl,
+      me: primaryMe || { userId: serverUserId(), displayName: resolveAuthorName(), friendCode: '' },
+      friends: [...friendsMap.values()],
+      incoming,
+      outgoing,
+      joinIncoming,
+      joinOutgoing,
+      friendCard,
+    };
   });
 
   ipcMain.handle('friends:request', async (_event, input) => {
     const parsed = decodeFriendCard(input);
     if (!parsed) return { ok: false, message: 'Enter a friend code or friend invite card.' };
     try {
-      let targetUrl = parsed.storageUrl || (prefs.storageMode === 'remote' ? prefs.storageUrl : '');
-      if (!targetUrl && prefs.storageHostEnabled) targetUrl = storageHostState.url;
-      if (!targetUrl) return { ok: false, message: 'Connect to a remote storage server first.' };
-      if (targetUrl !== prefs.storageUrl || !prefs.storageKey) {
-        const regClient = createRemoteStore(targetUrl);
-        const reg = await regClient.registerUser({ userId: serverUserId(), displayName: resolveAuthorName() });
-        setPrefs({ storageMode: 'remote', storageUrl: targetUrl, storageKey: reg.token });
+      const ownUrl = activeRemoteClient()?.origin || '';
+      const targetUrl = parsed.storageUrl || ownUrl;
+      if (!targetUrl) return { ok: false, message: 'Paste a tnt-friend:... card or configure a Remote Server first.' };
+      // Never overwrite the caller's own storage server prefs — store a peer token cleanly!
+      const token = await ensureTokenOnServer(targetUrl);
+      const client = createRemoteStore(targetUrl, { token });
+      const res = await client.requestFriend({
+        friendCode: parsed.friendCode,
+        targetUserId: parsed.userId,
+        fromServerUrl: ownUrl,
+      });
+      const f = res?.friendship;
+      if (f) {
+        const otherId = f.fromId === serverUserId() ? f.toId : f.fromId;
+        const store = loadPeerStore();
+        store.peers[otherId] = {
+          userId: otherId,
+          displayName: parsed.displayName || f.toName || 'Friend',
+          friendCode: parsed.friendCode || '',
+          serverUrl: targetUrl,
+        };
+        savePeerStore(store);
       }
-      const client = createRemoteStore(targetUrl, { token: prefs.storageKey });
-      const res = await client.requestFriend({ friendCode: parsed.friendCode, targetUserId: parsed.userId });
       return { ok: true, ...res };
     } catch (err) {
       return { ok: false, message: err.message || 'Could not send friend request.' };
     }
   });
 
-  ipcMain.handle('friends:respond', async (_event, { id, action } = {}) => {
-    const client = activeRemoteClient();
-    if (!client) return { ok: false, message: 'Not connected to a remote server.' };
+  ipcMain.handle('friends:respond', async (_event, { id, action, serverUrl } = {}) => {
+    const targetUrl = serverUrl || activeRemoteClient()?.origin;
+    if (!targetUrl) return { ok: false, message: 'No remote server available.' };
     try {
-      await client.respondFriend(id, action);
+      const token = await ensureTokenOnServer(targetUrl);
+      await createRemoteStore(targetUrl, { token }).respondFriend(id, action);
       return { ok: true };
     } catch (err) {
       return { ok: false, message: err.message || 'Could not respond to friend request.' };
     }
   });
 
-  ipcMain.handle('friends:remove', async (_event, id) => {
-    const client = activeRemoteClient();
-    if (!client) return { ok: false };
+  ipcMain.handle('friends:remove', async (_event, { id, serverUrl } = {}) => {
+    const friendId = typeof id === 'object' ? id.id : id;
+    const store = loadPeerStore();
+    const targetUrl = serverUrl || store.peers[friendId]?.serverUrl || activeRemoteClient()?.origin;
+    delete store.peers[friendId];
+    savePeerStore(store);
+    if (!targetUrl) return { ok: true };
     try {
-      await client.removeFriend(id);
+      const token = await ensureTokenOnServer(targetUrl);
+      await createRemoteStore(targetUrl, { token }).removeFriend(friendId);
       return { ok: true };
     } catch (err) {
       return { ok: false, message: err.message };
     }
   });
 
-  ipcMain.handle('friends:classes', async (_event, friendId) => {
-    const client = activeRemoteClient();
-    if (!client) return { ok: false, classes: [], message: 'Not connected to a remote server.' };
+  ipcMain.handle('friends:classes', async (_event, { friendId, serverUrl } = {}) => {
+    const fid = typeof friendId === 'string' ? friendId : friendId?.friendId;
+    const store = loadPeerStore();
+    const targetUrl = serverUrl || store.peers[fid]?.serverUrl || activeRemoteClient()?.origin;
+    if (!targetUrl) return { ok: false, classes: [], message: 'No storage server known for this friend.' };
     try {
-      const res = await client.getFriendClasses(friendId);
-      return { ok: true, classes: res?.classes || [] };
+      const token = await ensureTokenOnServer(targetUrl);
+      const res = await createRemoteStore(targetUrl, { token }).getFriendClasses(fid);
+      return { ok: true, serverUrl: targetUrl, classes: res?.classes || [] };
     } catch (err) {
       return { ok: false, classes: [], message: err.message || 'Could not load friend classes.' };
     }
   });
 
-  ipcMain.handle('friends:request-join', async (_event, shareId) => {
-    const client = activeRemoteClient();
-    if (!client) return { ok: false, message: 'Not connected to a remote server.' };
+  ipcMain.handle('friends:request-join', async (_event, { shareId, serverUrl } = {}) => {
+    const sid = typeof shareId === 'string' ? shareId : shareId?.shareId;
+    const targetUrl = serverUrl || activeRemoteClient()?.origin;
+    if (!targetUrl) return { ok: false, message: 'No storage server specified.' };
     try {
-      const res = await client.requestJoinClass(shareId);
+      const token = await ensureTokenOnServer(targetUrl);
+      const res = await createRemoteStore(targetUrl, { token }).requestJoinClass(sid);
       if (res?.status === 'approved' && res.invite) {
         await library.joinSharedClass(res.invite).catch(() => {});
       }
@@ -1154,11 +1295,12 @@ app.whenReady().then(() => {
     }
   });
 
-  ipcMain.handle('friends:respond-join', async (_event, { reqId, action } = {}) => {
-    const client = activeRemoteClient();
-    if (!client) return { ok: false, message: 'Not connected to a remote server.' };
+  ipcMain.handle('friends:respond-join', async (_event, { reqId, action, serverUrl } = {}) => {
+    const targetUrl = serverUrl || activeRemoteClient()?.origin;
+    if (!targetUrl) return { ok: false, message: 'Not connected to a remote server.' };
     try {
-      const res = await client.respondJoinRequest(reqId, action);
+      const token = await ensureTokenOnServer(targetUrl);
+      const res = await createRemoteStore(targetUrl, { token }).respondJoinRequest(reqId, action);
       if (action === 'approve' && res?.request?.shareId) {
         await library.ensureClassSharedByShareId(res.request.shareId).catch(() => {});
       }
@@ -1187,7 +1329,10 @@ app.whenReady().then(() => {
     onChange: (list) => send('devices:status', list),
     onSignal: (message) => send('devices:signal', message),
   });
-  devices.update({ sharing: prefs.shareEngine });
+  devices.update({
+    sharing: prefs.shareEngine,
+    claimedServerUrl: prefs.storageMode === 'remote' ? prefs.storageUrl : '',
+  });
   publishSpecs(null, '');
   library = createLibrary({
     dataDir: path.join(userData, 'lectures'),
