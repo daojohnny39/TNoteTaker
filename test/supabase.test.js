@@ -16,15 +16,24 @@ const ROOT = path.join(__dirname, '..');
 const SETUP = parseSetup(fs.readFileSync(path.join(ROOT, 'supabase', 'setup.sql'), 'utf8'));
 const tableNames = (schema) => schema.tables.map((t) => t.name);
 
-test('the check can read all of setup.sql, and finds the lectures and classes tables and lecture_quota()', () => {
+test('the check can read all of setup.sql, and finds the lectures, classes and friends tables and functions', () => {
   // (Which columns: library.test.js holds the app to them.)
   assert.deepEqual(SETUP.unread, []);
-  assert.deepEqual(tableNames(SETUP), ['lectures', 'lecture_quotas', 'classes']);
+  assert.deepEqual(tableNames(SETUP), ['lectures', 'lecture_quotas', 'classes', 'profiles', 'friend_requests', 'friendships']);
   assert.ok(SETUP.tables[0].columns.includes('body') && SETUP.tables[0].columns.includes('updated_at'));
   // Added to a table that was already there, so in an alter table of its own.
   assert.ok(SETUP.tables[0].columns.includes('class_id'));
   // lectures_before_write() and classes_before_write() are trigger functions, which the API can't call.
-  assert.deepEqual(SETUP.functions, [{ name: 'lecture_quota', args: [] }]);
+  assert.deepEqual(SETUP.functions, [
+    { name: 'lecture_quota', args: [] },
+    { name: 'request_friend', args: ['friend_email'] },
+    { name: 'answer_friend', args: ['request', 'accept'] },
+    { name: 'cancel_friend_request', args: ['request'] },
+    { name: 'remove_friend', args: ['friend'] },
+    { name: 'my_friends', args: [] },
+    { name: 'set_profile', args: ['new_name', 'new_url', 'new_pin'] },
+    { name: 'add_device_key', args: ['new_key'] },
+  ]);
 });
 
 test('comments, strings and function bodies are not read as statements', () => {

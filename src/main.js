@@ -41,10 +41,12 @@ const {
   createRemoteStore,
   createStorageServer,
   suggestServerUrl,
-  encodeFriendCard,
-  decodeFriendCard,
   decodeClassInvite,
+  decodeClaimLink,
+  probeCertificate,
 } = require('./storage');
+const { loadOrMakeCertificate, cleanFingerprint } = require('./tls');
+const { connectionSecurity, openNetworkStatus } = require('./network');
 const { AFTER_PID, appEnv, macAppBundle, openNewCopy, restartArgs, waitForExit } = require('./relaunch');
 const { collectSpecs } = require('./specs');
 const { createUpdater } = require('./updater');
@@ -218,6 +220,16 @@ function cleanPrefs(input) {
   // The URL the key was given for (set by setPrefs, never by the window).
   if (typeof input.storageKeyUrl === 'string' && input.storageKeyUrl.length <= 512) out.storageKeyUrl = input.storageKeyUrl.trim();
   if (typeof input.storageAutoOff === 'boolean') out.storageAutoOff = input.storageAutoOff;
+  // Certificate fingerprints of servers with a certificate they made themselves
+  // (origin → SHA-256, see tls.js): the app takes no other certificate from them.
+  if (input.serverPins && typeof input.serverPins === 'object' && !Array.isArray(input.serverPins)) {
+    const pins = {};
+    for (const [origin, fp] of Object.entries(input.serverPins).slice(0, 50)) {
+      const clean = cleanFingerprint(fp);
+      if (clean && /^https:\/\/[^/\s]{1,300}$/i.test(origin)) pins[origin] = clean;
+    }
+    out.serverPins = pins;
+  }
   // Built-in storage server host settings (for a home desktop / NAS-attached machine).
   if (typeof input.storageHostEnabled === 'boolean') out.storageHostEnabled = input.storageHostEnabled;
   if (Number.isFinite(Number(input.storageHostPort))) {
@@ -287,6 +299,7 @@ function loadPrefs() {
     friendHostKey: '',
     friendHostSecret: '',
     starredBranches: [],
+    serverPins: {},
   };
   try {
     const saved = cleanPrefs(JSON.parse(fs.readFileSync(prefsFile(), 'utf8')));
@@ -330,6 +343,43 @@ function resolveAuthorName() {
 
 // The remote server this computer uses as its owner (the one the account claimed),
 // shown to the account's other computers. A friend's server isn't listed.
+// The certificate fingerprint to insist on for `url` ('' for http, or for a
+// certificate from an authority the computer trusts): one you confirmed, or one
+// that came from somewhere already trusted (your account's claimed server, your
+// friends' profiles, this computer's own servers).
+function originOf(url) {
+  try {
+    return new URL(String(url || '')).origin;
+  } catch {
+    return '';
+  }
+}
+
+function pinFor(url) {
+  const origin = originOf(url);
+  if (!origin.startsWith('https:')) return '';
+  const claimed = account?.claimedServer?.();
+  if (prefs?.serverPins?.[origin]) return prefs.serverPins[origin];
+  if (claimed?.pin && originOf(claimed.url) === origin) return claimed.pin;
+  if (storageServer && originOf(storageHostState.url) === origin) return storageServer.fingerprint();
+  if (friendServer && originOf(friendHostState.url) === origin) return friendServer.fingerprint();
+  const friend = friendList.find((f) => f.serverPin && originOf(f.serverUrl) === origin);
+  return friend?.serverPin || '';
+}
+
+// Remembers a fingerprint the user confirmed (or one from a claim link).
+function trustPin(url, pin) {
+  const clean = cleanFingerprint(pin);
+  const origin = originOf(url);
+  if (!clean || !origin.startsWith('https:')) return;
+  if (prefs.serverPins?.[origin] === clean) return;
+  prefs = { ...prefs, serverPins: { ...(prefs.serverPins || {}), [origin]: clean } };
+  writePrefsFile();
+}
+
+let friendList = []; // the account's friends, as account.friends() last said
+let afterStorageChange = null; // tells friends' computers where this account's server is now
+
 function ownedServerUrl() {
   const claimed = account?.claimedServer?.();
   if (!prefs || prefs.storageMode !== 'remote' || !prefs.storageUrl || !claimed?.key) return '';
@@ -353,6 +403,9 @@ function sharedClassAllowList(classes = library?.status()?.classes || []) {
   return classes.map((c) => c.shareId || (c.publishedDir ? c.id : '')).filter(Boolean);
 }
 
+// This computer's own server, as others reach it: https, on its LAN or Tailscale address.
+const hostUrl = (port) => suggestServerUrl(port).replace(/^http:/, 'https:');
+
 function storageHostSnapshot() {
   const allowedShareIds = new Set(sharedClassAllowList());
   return {
@@ -363,6 +416,7 @@ function storageHostSnapshot() {
     ownerKey: prefs?.storageHostKey || '',
     secret: prefs?.storageHostSecret || '',
     sharePolicy: prefs?.storageSharePolicy || 'shared-classes',
+    pin: storageServer?.fingerprint() || '',
     allowedShareIds,
   };
 }
@@ -380,6 +434,7 @@ function friendHostSnapshot() {
     ownerKey: prefs?.friendHostKey || '',
     secret: prefs?.friendHostSecret || '',
     sharePolicy: 'shared-classes',
+    pin: friendServer?.fingerprint() || '',
     allowedShareIds: new Set(sharedClassAllowList()),
   };
 }
@@ -427,6 +482,9 @@ async function syncStorageHost() {
         rootDir,
         // Keys and tokens stay with the app, out of a folder classmates may mount.
         stateDir: path.join(app.getPath('userData'), 'storage-host-state'),
+        // https only, on a certificate made the first time (kept with the keys).
+        tls: loadOrMakeCertificate(path.join(app.getPath('userData'), 'storage-host-state')),
+        httpsOnly: true,
         claimedBy: currentOwnerId(),
         ownerName: resolveAuthorName(),
         ownerKey: prefs.storageHostKey,
@@ -438,7 +496,7 @@ async function syncStorageHost() {
       storageHostState = {
         enabled: true,
         running: true,
-        url: suggestServerUrl(addr.port),
+        url: hostUrl(addr.port),
         port: addr.port,
         error: '',
       };
@@ -454,7 +512,7 @@ async function syncStorageHost() {
         ...storageHostState,
         enabled: true,
         running: true,
-        url: suggestServerUrl(currentPort || prefs.storageHostPort),
+        url: hostUrl(currentPort || prefs.storageHostPort),
         port: currentPort || prefs.storageHostPort,
         error: '',
       };
@@ -495,15 +553,15 @@ async function syncFriendHost() {
     if (!friendServer) {
       friendServer = createStorageServer({
         rootDir,
+        tls: loadOrMakeCertificate(rootDir),
+        httpsOnly: true,
         claimedBy: currentOwnerId(),
         ownerName: resolveAuthorName(),
         ownerKey: prefs.friendHostKey,
         secret: prefs.friendHostSecret,
         sharePolicy: 'shared-classes',
-        allowFriendRegistration: true,
         allowFriendSharedClasses: true,
         allowFriendPersonalBackups: false,
-        requireFriendApproval: true,
         requireJoinApproval: true,
         allowedShareIds,
       });
@@ -517,7 +575,7 @@ async function syncFriendHost() {
       friendHostState = {
         enabled: true,
         running: true,
-        url: suggestServerUrl(addr.port),
+        url: hostUrl(addr.port),
         port: addr.port,
         error: '',
       };
@@ -533,7 +591,7 @@ async function syncFriendHost() {
       friendHostState = {
         enabled: true,
         running: true,
-        url: suggestServerUrl(currentPort),
+        url: hostUrl(currentPort),
         port: currentPort,
         error: '',
       };
@@ -565,7 +623,10 @@ async function setPrefs(patch, { bindKey = false } = {}) {
   writePrefsFile();
   await Promise.all([syncStorageHost(), syncFriendHost()]);
   const nextStorage = `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${storageKey()}|${prefs.storageHostEnabled}|${prefs.storageHostDir}|${prefs.friendHostEnabled}`;
-  if (nextStorage !== prevStorage) library?.refresh();
+  if (nextStorage !== prevStorage) {
+    library?.refresh();
+    afterStorageChange?.();
+  }
   return prefs;
 }
 
@@ -1104,9 +1165,24 @@ app.whenReady().then(() => {
     if (res.canceled || !res.filePaths?.[0]) return { ok: false };
     return { ok: true, path: res.filePaths[0] };
   });
+  // --- storage servers --------------------------------------------------------------
+
+  // A certificate that isn't trusted (yet), as the window shows it: the fingerprint
+  // to check against the one the server shows, and the address it's for.
+  const certProblem = (err, url = '') => (err?.code === 'TNT_UNTRUSTED_CERT' || err?.code === 'TNT_CERT_MISMATCH'
+    ? {
+      ok: false,
+      needsTrust: err.code === 'TNT_UNTRUSTED_CERT',
+      mismatch: err.code === 'TNT_CERT_MISMATCH',
+      fingerprint: err.fingerprint || '',
+      url,
+      message: err.message,
+    }
+    : null);
+
   ipcMain.handle('storage:test', async (_event, draft) => {
     const merged = draft && typeof draft === 'object' ? mergeStoragePrefs(prefs, cleanPrefs(draft)) : prefs;
-    const candidate = { ...merged, storageKey: storageKey(merged) };
+    const candidate = { ...merged, storageKey: storageKey(merged), storagePin: pinFor(merged.storageUrl) };
     if (candidate.storageMode === 'none') return { ok: true, mode: 'none', message: 'Account cloud sync only.' };
     try {
       const backend = createStorageBackend(candidate);
@@ -1115,27 +1191,44 @@ app.whenReady().then(() => {
       if (result.mode === 'remote' && result.role === 'owner') return { ok: true, ...result, ...(await adoptOwnedServer(candidate, result)) };
       return { ok: true, ...result };
     } catch (err) {
-      return { ok: false, message: err.message || 'Could not connect to storage target.' };
+      if (err.status === 426) {
+        return { ok: false, upgrade: true, message: 'This server only takes secure connections. Use Make it secure, or its https:// address.' };
+      }
+      return certProblem(err, candidate.storageUrl) || { ok: false, message: err.message || 'Could not connect to storage target.' };
     }
   });
+
+  // The user compared a server's fingerprint with the one the server shows, and
+  // they match: that certificate is trusted for that address from now on.
+  ipcMain.handle('storage:trust-server', (_event, { url, fingerprint } = {}) => {
+    const clean = cleanFingerprint(fingerprint);
+    if (!clean || !originOf(url).startsWith('https:')) return { ok: false, message: 'That isn’t a fingerprint for an https address.' };
+    trustPin(url, clean);
+    library?.refresh();
+    return { ok: true };
+  });
+
   // A server you typed the owner key for (another computer's "Host storage server",
   // say) becomes this account's server, so lectures back up there, unless the
-  // account already has a different one. Only for a key you gave, never one a
-  // server handed out when you signed up as a friend.
+  // account already has a different one. Only for a key you gave, never a session
+  // from signing in to a friend's server.
   async function adoptOwnedServer(candidate, result) {
     const url = String(candidate.storageUrl || '').replace(/\/+$/, '');
     const key = candidate.storageKey;
     const claimed = account?.claimedServer?.();
-    if (!claimed || !url || !key || key.startsWith('tnt-usr:') || prefs.storageUrl !== url || storageKey() !== key) return {};
+    if (!claimed || !url || !key || key.startsWith('tnt-ses:') || prefs.storageUrl !== url || storageKey() !== key) return {};
     // The account's own server at a new address (moved, or a name for it): it follows.
     if (claimed.url && claimed.url !== url && claimed.key !== key) {
       return { note: `Connected as owner. Lectures back up to ${claimed.name || claimed.url}, the server your account claimed.` };
     }
-    if (claimed.url === url && claimed.key === key) return {};
-    const saved = await account.setClaimedServer({ url, name: result.serverName || '', key });
+    const pin = pinFor(url);
+    if (claimed.url === url && claimed.key === key && claimed.pin === pin) return {};
+    const saved = await account.setClaimedServer({ url, name: result.serverName || '', key, pin });
     if (!saved?.ok) return {};
     devices?.update({ claimedServerUrl: ownedServerUrl() });
     library?.refresh();
+    publishProfile().catch(() => {});
+    syncFriendsToServers({ force: true }).catch(() => {});
     return { note: 'Connected as owner. Your lectures back up here, from all your computers.' };
   }
 
@@ -1164,61 +1257,16 @@ app.whenReady().then(() => {
         || (prefs.storageHostEnabled ? prefs.storageHostKey : '')
         || (prefs.friendHostEnabled ? prefs.friendHostKey : '');
     }
-    return createRemoteStore(url, { token });
+    return createRemoteStore(url, { token, pin: pinFor(url) });
   }
 
   function serverUserId() {
     return currentOwnerId();
   }
 
-  const peerStoreFile = () => path.join(app.getPath('userData'), 'friends-peers.json');
-  function loadPeerStore() {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(peerStoreFile(), 'utf8'));
-      return {
-        peers: parsed?.peers && typeof parsed.peers === 'object' ? parsed.peers : {},
-        serverTokens: parsed?.serverTokens && typeof parsed.serverTokens === 'object' ? parsed.serverTokens : {},
-        // Classes this computer asked to join ("<server url>|<shareId>"): only those
-        // are joined when a server says a request was approved.
-        joins: parsed?.joins && typeof parsed.joins === 'object' ? parsed.joins : {},
-      };
-    } catch {
-      return { peers: {}, serverTokens: {}, joins: {} };
-    }
-  }
-  function savePeerStore(data) {
-    try {
-      fs.mkdirSync(path.dirname(peerStoreFile()), { recursive: true });
-      fs.writeFileSync(peerStoreFile(), JSON.stringify(data, null, 2));
-    } catch {}
-  }
-
-  // This computer's token on a server; `register` signs up there if it has none
-  // (only for something the user did, never for a URL that just turned up).
-  async function ensureTokenOnServer(targetUrl, { register = true } = {}) {
-    const clean = String(targetUrl || '').trim().replace(/\/+$/, '');
-    if (!clean) return '';
-    if (clean === prefs.storageUrl && storageKey()) return storageKey();
-    if (prefs.storageHostEnabled && clean === storageHostState.url && prefs.storageHostKey) return prefs.storageHostKey;
-    if (prefs.friendHostEnabled && clean === friendHostState.url && prefs.friendHostKey) return prefs.friendHostKey;
-    const store = loadPeerStore();
-    if (store.serverTokens[clean]) return store.serverTokens[clean];
-    if (!register || !/^https?:\/\//i.test(clean)) return '';
-    const reg = await createRemoteStore(clean).registerUser({
-      userId: serverUserId(),
-      displayName: resolveAuthorName(),
-    });
-    if (reg?.token) {
-      store.serverTokens[clean] = reg.token;
-      savePeerStore(store);
-      return reg.token;
-    }
-    return '';
-  }
-
-  // This account's claimed server is kept in its user_metadata, owner key and all,
-  // so its other computers connect without asking the server. The Supabase sign-in
-  // token never goes to a storage server: anyone running one could use it as you.
+  // This account's claimed server is kept in its user_metadata, owner key, name and
+  // certificate fingerprint, so its other computers connect without asking the
+  // server. The Supabase sign-in token never goes to a storage server.
   function claimedKeyFor(url) {
     const claimed = account?.claimedServer?.();
     return claimed?.key && claimed.url === url ? claimed.key : '';
@@ -1229,7 +1277,7 @@ app.whenReady().then(() => {
     const key = claimedKeyFor(clean);
     if (!clean || !key) return null;
     try {
-      const res = await createRemoteStore(clean, { token: key }).getServerConfig();
+      const res = await createRemoteStore(clean, { token: key, pin: pinFor(clean) }).getServerConfig();
       if (res?.role !== 'owner') return null;
       if (prefs.storageMode !== 'remote' || prefs.storageUrl !== clean || storageKey() !== key) {
         await setPrefs({ storageMode: 'remote', storageUrl: clean, storageKey: key }, { bindKey: true });
@@ -1253,7 +1301,7 @@ app.whenReady().then(() => {
     if (claimed.url !== prefs.storageUrl || (claimed.key && claimed.key !== key)) return;
     const name = config?.serverName || '';
     if (claimed.key === key && (!name || claimed.name === name)) return;
-    await account.setClaimedServer({ url: prefs.storageUrl, name, key });
+    await account.setClaimedServer({ url: prefs.storageUrl, name, key, pin: pinFor(prefs.storageUrl) });
     devices?.update({ claimedServerUrl: ownedServerUrl() });
   }
 
@@ -1277,7 +1325,7 @@ app.whenReady().then(() => {
       if (prefs.storageMode === 'remote' && prefs.storageUrl && storageKey() && ownerChecked !== mineNow
         && claimed.url === prefs.storageUrl && !claimed.key) {
         ownerChecked = mineNow;
-        const res = await createRemoteStore(prefs.storageUrl, { token: storageKey() }).getServerConfig().catch(() => null);
+        const res = await createRemoteStore(prefs.storageUrl, { token: storageKey(), pin: pinFor(prefs.storageUrl) }).getServerConfig().catch(() => null);
         if (res?.role === 'owner') await rememberOwnedServer(res.config);
       }
     } catch {
@@ -1293,32 +1341,56 @@ app.whenReady().then(() => {
     try {
       return await client.serverStatus();
     } catch (err) {
-      return { ok: false, message: err.message || 'Could not reach storage server.' };
+      return certProblem(err, client.origin) || { ok: false, message: err.message || 'Could not reach storage server.' };
     }
   });
 
-  ipcMain.handle('storage:claim-server', async (_event, { url, claimCode, serverName } = {}) => {
-    const targetUrl = String(url || prefs.storageUrl || '').trim().replace(/\/+$/, '');
-    if (!targetUrl) return { ok: false, message: 'Enter the remote server URL first.' };
-    const client = createRemoteStore(targetUrl);
+  // Claims a new server: from the claim link it printed (address, code and
+  // certificate fingerprint in one), or its address and code, with the fingerprint
+  // checked by the user (`trust`) when it's a certificate the server made itself.
+  // Never over plain http where others could read the code and the owner key.
+  ipcMain.handle('storage:claim-server', async (_event, { url, claimCode, serverName, link, trust } = {}) => {
+    const fromLink = decodeClaimLink(link) || decodeClaimLink(claimCode);
+    let targetUrl = String(fromLink?.url || url || prefs.storageUrl || '').trim().replace(/\/+$/, '');
+    const code = fromLink?.code || String(claimCode || '').trim();
+    if (!targetUrl || !code) return { ok: false, message: 'Paste the claim link your server printed, or its address and claim code.' };
+    let pin = fromLink?.pin || '';
+    if (targetUrl.startsWith('http:')) {
+      const secureUrl = targetUrl.replace(/^http:/, 'https:');
+      if (await probeCertificate(secureUrl).catch(() => null)) targetUrl = secureUrl;
+      else if (!connectionSecurity(targetUrl).encrypted) {
+        return { ok: false, message: 'This server doesn’t take secure connections, so claiming it would send its keys where others can read them. Update the server, or use its Tailscale address.' };
+      }
+    }
+    if (targetUrl.startsWith('https:') && !pin) {
+      let seen;
+      try {
+        seen = await probeCertificate(targetUrl);
+      } catch (err) {
+        return { ok: false, message: `Couldn’t reach the server: ${err.message}` };
+      }
+      if (!seen.trusted) {
+        if (cleanFingerprint(trust) !== seen.fingerprint) return { ok: false, needsTrust: true, fingerprint: seen.fingerprint, url: targetUrl };
+        pin = seen.fingerprint;
+      }
+    }
     try {
-      const res = await client.claimServer({
-        claimCode,
+      const res = await createRemoteStore(targetUrl, { pin }).claimServer({
+        claimCode: code,
         ownerId: serverUserId(),
         ownerName: resolveAuthorName(),
         serverName,
       });
+      if (pin) trustPin(targetUrl, pin);
       await setPrefs({ storageMode: 'remote', storageUrl: targetUrl, storageKey: res.ownerKey }, { bindKey: true });
       send('prefs:updated', prefs);
-      await account?.setClaimedServer?.({
-        url: targetUrl,
-        name: res.config?.serverName || serverName || '',
-        key: res.ownerKey,
-      });
+      await account?.setClaimedServer?.({ url: targetUrl, name: res.config?.serverName || serverName || '', key: res.ownerKey, pin });
       devices?.update({ claimedServerUrl: ownedServerUrl() });
-      return { ok: true, ...res };
+      publishProfile().catch(() => {});
+      syncFriendsToServers({ force: true }).catch(() => {});
+      return { ok: true, url: targetUrl, ...res };
     } catch (err) {
-      return { ok: false, message: err.message || 'Could not claim server.' };
+      return certProblem(err, targetUrl) || { ok: false, message: err.message || 'Could not claim server.' };
     }
   });
 
@@ -1329,20 +1401,6 @@ app.whenReady().then(() => {
     const unlocked = await tryAccountOwnerUnlock(targetUrl);
     if (!unlocked) return { ok: false, message: 'Your account hasn’t claimed this server, or it can’t be reached right now.' };
     return unlocked;
-  });
-
-  ipcMain.handle('storage:register-friend', async (_event, url) => {
-    const targetUrl = String(url || prefs.storageUrl || '').trim().replace(/\/+$/, '');
-    if (!targetUrl) return { ok: false, message: 'Enter the remote server URL first.' };
-    // No key goes with it: the key in prefs is for the server set before, not this one.
-    const client = createRemoteStore(targetUrl);
-    try {
-      const res = await client.registerUser({ userId: serverUserId(), displayName: resolveAuthorName() });
-      await setPrefs({ storageMode: 'remote', storageUrl: targetUrl, storageKey: res.token }, { bindKey: true });
-      return { ok: true, ...res };
-    } catch (err) {
-      return { ok: false, message: err.message || 'Could not register on storage server.' };
-    }
   });
 
   ipcMain.handle('storage:server-config', async () => {
@@ -1360,7 +1418,7 @@ app.whenReady().then(() => {
     } catch (err) {
       const unlocked = await tryAccountOwnerUnlock(client.origin);
       if (unlocked) return { ok: true, role: 'owner', config: unlocked.config, storage: unlocked.storage };
-      return { ok: false, message: err.message || 'Could not load server settings.' };
+      return certProblem(err, client.origin) || { ok: false, message: err.message || 'Could not load server settings.' };
     }
   });
 
@@ -1378,217 +1436,287 @@ app.whenReady().then(() => {
           return { ok: false, message: again.message || 'Could not save server rules.' };
         }
       }
-      return { ok: false, message: err.message || 'Could not save server rules.' };
+      return certProblem(err, client.origin) || { ok: false, message: err.message || 'Could not save server rules.' };
     }
   });
 
-  // Joins a class a server says this computer was let into, if this computer asked
-  // that server for that class. The invite's own server address is replaced by the
-  // one asked, so a server can't send your recordings somewhere else.
-  async function joinApproved(store, url, shareId, invite) {
-    const key = `${url}|${shareId}`;
+  // How private the connection to the storage server is, for the warning in
+  // Settings: plain http others can read, and whether this Wi-Fi is an open one.
+  ipcMain.handle('storage:security', async (_event, url) => {
+    const target = String(url || (prefs.storageMode === 'remote' && prefs.storageUrl) || '').trim();
+    if (!target) return { ok: true, url: '', encrypted: true };
+    const security = connectionSecurity(target);
+    const wifi = security.encrypted ? { wifi: false, name: '', open: null } : await openNetworkStatus();
+    return { ok: true, url: target, ...security, wifi: wifi.wifi, wifiName: wifi.name, openWifi: wifi.open === true };
+  });
+
+  // Moves the storage server from http to https at the same address. A certificate
+  // the server made itself is checked against the fingerprint the account already
+  // has for it, or the user's (`trust`), before the key goes anywhere.
+  ipcMain.handle('storage:make-secure', async (_event, { trust } = {}) => {
+    const url = prefs.storageUrl || '';
+    if (!url.startsWith('http:')) return { ok: true, url };
+    const secureUrl = url.replace(/^http:/, 'https:');
+    let seen;
+    try {
+      seen = await probeCertificate(secureUrl);
+    } catch {
+      return {
+        ok: false,
+        unsupported: true,
+        message: 'This server doesn’t take secure connections yet. Update it to the newest TNoteTaker server (deploy/install-ubuntu-server.sh), or connect to it over Tailscale.',
+      };
+    }
+    const known = pinFor(secureUrl);
+    let pin = '';
+    if (!seen.trusted) {
+      if (known && known !== seen.fingerprint) {
+        return { ok: false, mismatch: true, fingerprint: seen.fingerprint, url: secureUrl, message: 'The certificate at that address isn’t the one your account has for this server. Someone may be in between: don’t switch on this network.' };
+      }
+      if (!known && cleanFingerprint(trust) !== seen.fingerprint) return { ok: false, needsTrust: true, fingerprint: seen.fingerprint, url: secureUrl };
+      pin = seen.fingerprint;
+    }
+    if (pin) trustPin(secureUrl, pin);
+    // The same server, so its key goes along.
+    const claimed = account?.claimedServer?.();
+    await setPrefs({ storageUrl: secureUrl, storageKey: storageKey() }, { bindKey: true });
+    send('prefs:updated', prefs);
+    if (claimed?.url === url) await account.setClaimedServer({ url: secureUrl, name: claimed.name, key: claimed.key, pin });
+    devices?.update({ claimedServerUrl: ownedServerUrl() });
+    publishProfile().catch(() => {});
+    library?.refresh();
+    return { ok: true, url: secureUrl };
+  });
+
+  // --- friends: added by sign-up email, through the account ---------------------
+  //
+  // The friend list lives in the account (supabase/setup.sql). This computer's own
+  // servers let in exactly those friends (syncFriendsToServers), and a friend's
+  // computer signs in to them with its own device key (storage.js signIn). Each
+  // friend's server address and certificate come from their profile, so nothing a
+  // server says can point this app somewhere else.
+
+  const joinStoreFile = () => path.join(app.getPath('userData'), 'friends-peers.json');
+  // Classes this computer asked to join ("<server url>|<shareId>"): only those are
+  // joined when a server says a request was approved.
+  function loadJoinStore() {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(joinStoreFile(), 'utf8'));
+      return { joins: parsed?.joins && typeof parsed.joins === 'object' ? parsed.joins : {} };
+    } catch {
+      return { joins: {} };
+    }
+  }
+  function saveJoinStore(data) {
+    try {
+      fs.mkdirSync(path.dirname(joinStoreFile()), { recursive: true });
+      fs.writeFileSync(joinStoreFile(), JSON.stringify({ joins: data.joins }, null, 2));
+    } catch {}
+  }
+
+  // The servers this account runs: the one it claimed, and this computer's own.
+  function ownServers() {
+    const list = [];
+    const owned = ownedServerUrl();
+    if (owned) list.push({ url: owned, token: storageKey(), pin: pinFor(owned) });
+    if (prefs.storageHostEnabled && storageServer && storageHostState.url) {
+      list.push({ url: storageHostState.url, token: prefs.storageHostKey, pin: storageServer.fingerprint() });
+    }
+    if (prefs.friendHostEnabled && friendServer && friendHostState.url) {
+      list.push({ url: friendHostState.url, token: prefs.friendHostKey, pin: friendServer.fingerprint() });
+    }
+    return list;
+  }
+
+  // The server your friends reach you on, in your profile.
+  let lastProfile = '';
+  async function publishProfile() {
+    if (!account?.status()?.user) return;
+    const owned = ownedServerUrl();
+    const server = owned
+      ? { url: owned, pin: pinFor(owned) }
+      : prefs.storageHostEnabled && storageServer && storageHostState.url
+        ? { url: storageHostState.url, pin: storageServer.fingerprint() }
+        : prefs.friendHostEnabled && friendServer && friendHostState.url
+          ? { url: friendHostState.url, pin: friendServer.fingerprint() }
+          : { url: '', pin: '' };
+    const profile = { name: resolveAuthorName(), url: server.url, pin: server.pin };
+    const signature = JSON.stringify([account.status().user.id, profile]);
+    if (signature === lastProfile) return;
+    const res = await account.setProfile(profile);
+    if (res.ok) lastProfile = signature;
+  }
+
+  // Tells this account's servers who its friends are (and their computers' keys).
+  let lastFriendSync = '';
+  async function syncFriendsToServers({ force = false } = {}) {
+    const entries = friendList.map((f) => ({ userId: f.userId, displayName: f.displayName || f.email, keys: f.keys }));
+    const servers = ownServers();
+    const signature = JSON.stringify([entries, servers.map((s) => s.url)]);
+    if (!servers.length || (!force && signature === lastFriendSync)) return;
+    let allOk = true;
+    for (const srv of servers) {
+      try {
+        await createRemoteStore(srv.url, { token: srv.token, pin: srv.pin }).syncFriends(entries);
+      } catch {
+        allOk = false;
+      }
+    }
+    if (allOk) lastFriendSync = signature;
+  }
+
+  // The friend list from the account, with this computer's key listed, the profile
+  // up to date, and this account's servers told. Quietly: for sign-in and a timer.
+  async function refreshFriends() {
+    const res = await account?.friends?.();
+    if (!res?.ok) return res || { ok: false, message: 'Sign in first.' };
+    friendList = res.friends;
+    account.deviceKey().catch(() => {});
+    publishProfile().catch(() => {});
+    syncFriendsToServers().catch(() => {});
+    return res;
+  }
+
+  // Sessions on friends' servers (origin → token), from signing in with this
+  // computer's key. Kept in memory only.
+  const friendSessions = new Map();
+
+  async function friendStore(friend) {
+    const url = String(friend?.serverUrl || '').replace(/\/+$/, '');
+    if (!url) throw new Error(`${friend?.displayName || friend?.email || 'This friend'} hasn’t set up a server for sharing classes yet.`);
+    const pin = friend.serverPin || pinFor(url);
+    let token = friendSessions.get(originOf(url));
+    if (!token) {
+      const device = await account.deviceKey();
+      if (!device) throw new Error('Sign in first.');
+      token = await createRemoteStore(url, { pin }).signIn(device);
+      friendSessions.set(originOf(url), token);
+    }
+    return createRemoteStore(url, { token, pin });
+  }
+
+  // Runs `fn(store)` on a friend's server, signing in again once if the session ended.
+  async function onFriendServer(friend, fn) {
+    try {
+      return await fn(await friendStore(friend));
+    } catch (err) {
+      if (err.status !== 401) throw err;
+      friendSessions.delete(originOf(friend.serverUrl));
+      return fn(await friendStore(friend));
+    }
+  }
+
+  // Joins a class a friend's server says this computer was let into, if this
+  // computer asked for it. The friend's server address and certificate come from
+  // their profile, not the invite, so a server can't send your recordings elsewhere.
+  async function joinApproved(store, friend, shareId, invite) {
+    const key = `${friend.serverUrl}|${shareId}`;
     if (!store.joins[key]) return false;
     const parsed = decodeClassInvite(invite);
     if (!parsed || parsed.shareId !== String(shareId || '').toLowerCase()) return false;
-    const res = await library.joinSharedClass({ ...parsed, storageUrl: url }).catch(() => null);
+    const res = await library.joinSharedClass({ ...parsed, storageUrl: friend.serverUrl, pin: friend.serverPin || pinFor(friend.serverUrl) }).catch(() => null);
     if (!res?.ok) return false;
     delete store.joins[key];
-    savePeerStore(store);
+    saveJoinStore(store);
     return true;
   }
 
+  const hostMeta = () => ({
+    friendHostEnabled: Boolean(prefs.friendHostEnabled),
+    friendHostUrl: friendHostState.url || '',
+    friendHostError: friendHostState.error || '',
+    storageHostEnabled: Boolean(prefs.storageHostEnabled),
+    hasOwnServer: ownServers().length > 0,
+  });
+
+  const publicFriend = (f) => ({ userId: f.userId, email: f.email, displayName: f.displayName, hasServer: Boolean(f.serverUrl) });
+
   ipcMain.handle('friends:status', async () => {
-    const ownClient = activeRemoteClient();
-    const ownUrl = ownClient?.origin || '';
-    const store = loadPeerStore();
-    // Your own server and the ones you signed up on. A friend's server URL comes
-    // from them, so it's only contacted when you do something with that friend.
-    const serverUrls = [...new Set([
-      ...(ownUrl ? [ownUrl] : []),
-      ...Object.keys(store.serverTokens),
-    ])];
-
-    const hostMeta = {
-      hasOwnServer: Boolean(ownUrl),
-      friendHostEnabled: Boolean(prefs.friendHostEnabled),
-      friendHostUrl: friendHostState.url || '',
-      friendHostError: friendHostState.error || '',
-      storageHostEnabled: Boolean(prefs.storageHostEnabled),
-    };
-
-    if (!serverUrls.length) {
-      return {
-        ok: true,
-        connected: false,
-        ...hostMeta,
-        me: { userId: serverUserId(), displayName: resolveAuthorName(), friendCode: '' },
-        friends: [],
-        incoming: [],
-        outgoing: [],
-        joinIncoming: [],
-        joinOutgoing: [],
-        friendCard: '',
-      };
-    }
-
-    let primaryMe = null;
-    let fallbackMe = null;
-    let fallbackUrl = '';
-    const friendsMap = new Map();
-    const incoming = [];
-    const outgoing = [];
+    const res = await refreshFriends();
+    if (!res?.ok) return { ...res, ...hostMeta() };
+    // Class join requests waiting for you, on your servers.
     const joinIncoming = [];
-    const joinOutgoing = [];
-
-    for (const url of serverUrls) {
+    for (const srv of ownServers()) {
       try {
-        const token = await ensureTokenOnServer(url, { register: false });
-        if (!token) continue;
-        const c = createRemoteStore(url, { token });
-        const [fData, jData] = await Promise.all([
-          c.listFriends(),
-          c.listJoinRequests().catch(() => ({ incoming: [], outgoing: [] })),
-        ]);
-        if (url === ownUrl && fData?.me) primaryMe = fData.me;
-        else if (!fallbackMe && fData?.me?.friendCode) {
-          fallbackMe = fData.me;
-          fallbackUrl = url;
-        }
-        for (const f of fData?.friends || []) {
-          const targetServer = f.peerServerUrl || url;
-          store.peers[f.userId] = { userId: f.userId, displayName: f.displayName, friendCode: f.friendCode, serverUrl: targetServer };
-          if (!friendsMap.has(f.userId)) friendsMap.set(f.userId, { ...f, serverUrl: targetServer });
-        }
-        for (const req of fData?.incoming || []) incoming.push({ ...req, serverUrl: url });
-        for (const req of fData?.outgoing || []) outgoing.push({ ...req, serverUrl: url });
-        for (const req of jData?.incoming || []) joinIncoming.push({ ...req, serverUrl: url });
-        for (const req of jData?.outgoing || []) {
-          if (req.status === 'approved' && req.invite) {
+        const j = await createRemoteStore(srv.url, { token: srv.token, pin: srv.pin }).listJoinRequests();
+        for (const r of j?.incoming || []) joinIncoming.push({ ...r, serverUrl: srv.url });
+      } catch {
+        // That server is off: its requests show next time.
+      }
+    }
+    // Your requests to join friends' classes: joined once approved.
+    const store = loadJoinStore();
+    const joinOutgoing = [];
+    for (const friend of friendList) {
+      if (!friend.serverUrl || !Object.keys(store.joins).some((k) => k.startsWith(`${friend.serverUrl}|`))) continue;
+      try {
+        const j = await onFriendServer(friend, (c) => c.listJoinRequests());
+        for (const r of j?.outgoing || []) {
+          if (r.status === 'approved' && r.invite) {
             // Cleared from the server only once joined, so an approval isn't lost.
-            if (await joinApproved(store, url, req.shareId, req.invite)) await c.dismissJoinRequest(req.id).catch(() => {});
-          } else if (req.status === 'pending') {
-            joinOutgoing.push({ ...req, serverUrl: url });
+            if (await joinApproved(store, friend, r.shareId, r.invite)) await onFriendServer(friend, (c) => c.dismissJoinRequest(r.id)).catch(() => {});
+          } else if (r.status === 'pending') {
+            joinOutgoing.push({ ...r, friendId: friend.userId });
           }
         }
       } catch {
-        // Keep aggregating across reachable peer servers.
+        // Their server is off: asked again next time.
       }
     }
-    savePeerStore(store);
-
-    const activeMe = primaryMe || fallbackMe;
-    const cardUrl = primaryMe ? ownUrl : fallbackUrl;
-    const friendCard = cardUrl && activeMe
-      ? encodeFriendCard({
-        storageUrl: cardUrl,
-        userId: activeMe.userId,
-        displayName: activeMe.displayName,
-        friendCode: activeMe.friendCode,
-      })
-      : '';
     return {
       ok: true,
-      connected: Boolean(serverUrls.length),
-      ...hostMeta,
-      origin: ownUrl || fallbackUrl,
-      me: activeMe || { userId: serverUserId(), displayName: resolveAuthorName(), friendCode: '' },
-      friends: [...friendsMap.values()],
-      incoming,
-      outgoing,
+      me: { email: account.status()?.user?.email || '', displayName: resolveAuthorName() },
+      friends: friendList.map(publicFriend),
+      incoming: res.incoming,
+      outgoing: res.outgoing,
       joinIncoming,
       joinOutgoing,
-      friendCard,
+      ...hostMeta(),
     };
   });
 
-  ipcMain.handle('friends:request', async (_event, input) => {
-    const parsed = decodeFriendCard(input);
-    if (!parsed) return { ok: false, message: 'Enter a friend code or friend invite card.' };
+  ipcMain.handle('friends:request', async (_event, email) => {
+    const res = await account.requestFriend(email);
+    if (res.ok) await refreshFriends().catch(() => {});
+    return res;
+  });
+
+  ipcMain.handle('friends:respond', async (_event, { id, accept } = {}) => {
+    const res = await account.answerFriend(id, accept);
+    if (res.ok) await refreshFriends().catch(() => {});
+    return res;
+  });
+
+  ipcMain.handle('friends:cancel', async (_event, id) => account.cancelFriendRequest(id));
+
+  ipcMain.handle('friends:remove', async (_event, userId) => {
+    const res = await account.removeFriend(userId);
+    // Out of this account's servers at once.
+    if (res.ok) await refreshFriends().catch(() => {});
+    return res;
+  });
+
+  ipcMain.handle('friends:classes', async (_event, userId) => {
+    const friend = friendList.find((f) => f.userId === userId);
+    if (!friend) return { ok: false, classes: [], message: 'That’s not one of your friends.' };
     try {
-      const ownUrl = activeRemoteClient()?.origin || '';
-      const targetUrl = parsed.storageUrl || ownUrl;
-      if (!targetUrl) return { ok: false, message: 'Paste a tnt-friend:... card or configure a Remote Server first.' };
-      // Never overwrite the caller's own storage server prefs — store a peer token cleanly!
-      const token = await ensureTokenOnServer(targetUrl);
-      const client = createRemoteStore(targetUrl, { token });
-      const res = await client.requestFriend({
-        friendCode: parsed.friendCode,
-        targetUserId: parsed.userId,
-        fromServerUrl: ownUrl,
-      });
-      const f = res?.friendship;
-      if (f) {
-        const otherId = f.fromId === serverUserId() ? f.toId : f.fromId;
-        const store = loadPeerStore();
-        store.peers[otherId] = {
-          userId: otherId,
-          displayName: parsed.displayName || f.toName || 'Friend',
-          friendCode: parsed.friendCode || '',
-          serverUrl: targetUrl,
-        };
-        savePeerStore(store);
-      }
-      return { ok: true, ...res };
+      const res = await onFriendServer(friend, (c) => c.classDirectory());
+      return { ok: true, classes: res?.classes || [] };
     } catch (err) {
-      return { ok: false, message: err.message || 'Could not send friend request.' };
+      return { ok: false, classes: [], ...(certProblem(err, friend.serverUrl) || {}), message: err.message || 'Could not load friend classes.' };
     }
   });
 
-  ipcMain.handle('friends:respond', async (_event, { id, action, serverUrl } = {}) => {
-    const targetUrl = serverUrl || activeRemoteClient()?.origin;
-    if (!targetUrl) return { ok: false, message: 'No remote server available.' };
+  ipcMain.handle('friends:request-join', async (_event, { userId, shareId } = {}) => {
+    const friend = friendList.find((f) => f.userId === userId);
+    if (!friend?.serverUrl) return { ok: false, message: 'That friend has no server to join classes on.' };
+    const sid = String(shareId || '').toLowerCase();
     try {
-      const token = await ensureTokenOnServer(targetUrl);
-      await createRemoteStore(targetUrl, { token }).respondFriend(id, action);
-      return { ok: true };
-    } catch (err) {
-      return { ok: false, message: err.message || 'Could not respond to friend request.' };
-    }
-  });
-
-  ipcMain.handle('friends:remove', async (_event, { id, serverUrl } = {}) => {
-    const friendId = typeof id === 'object' ? id.id : id;
-    const store = loadPeerStore();
-    const targetUrl = serverUrl || store.peers[friendId]?.serverUrl || activeRemoteClient()?.origin;
-    delete store.peers[friendId];
-    savePeerStore(store);
-    if (!targetUrl) return { ok: true };
-    try {
-      const token = await ensureTokenOnServer(targetUrl);
-      await createRemoteStore(targetUrl, { token }).removeFriend(friendId);
-      return { ok: true };
-    } catch (err) {
-      return { ok: false, message: err.message };
-    }
-  });
-
-  ipcMain.handle('friends:classes', async (_event, { friendId, serverUrl } = {}) => {
-    const fid = typeof friendId === 'string' ? friendId : friendId?.friendId;
-    const store = loadPeerStore();
-    const targetUrl = serverUrl || store.peers[fid]?.serverUrl || activeRemoteClient()?.origin;
-    if (!targetUrl) return { ok: false, classes: [], message: 'No storage server known for this friend.' };
-    try {
-      const token = await ensureTokenOnServer(targetUrl);
-      const res = await createRemoteStore(targetUrl, { token }).getFriendClasses(fid);
-      return { ok: true, serverUrl: targetUrl, classes: res?.classes || [] };
-    } catch (err) {
-      return { ok: false, classes: [], message: err.message || 'Could not load friend classes.' };
-    }
-  });
-
-  ipcMain.handle('friends:request-join', async (_event, { shareId, serverUrl } = {}) => {
-    const sid = typeof shareId === 'string' ? shareId : shareId?.shareId;
-    const targetUrl = String(serverUrl || activeRemoteClient()?.origin || '').trim().replace(/\/+$/, '');
-    if (!targetUrl) return { ok: false, message: 'No storage server specified.' };
-    try {
-      const token = await ensureTokenOnServer(targetUrl);
-      const store = loadPeerStore();
-      store.joins[`${targetUrl}|${String(sid || '').toLowerCase()}`] = true;
-      savePeerStore(store);
-      const res = await createRemoteStore(targetUrl, { token }).requestJoinClass(sid);
-      if (res?.status === 'approved' && res.invite) {
-        await joinApproved(loadPeerStore(), targetUrl, String(sid || '').toLowerCase(), res.invite);
-      }
+      const store = loadJoinStore();
+      store.joins[`${friend.serverUrl}|${sid}`] = true;
+      saveJoinStore(store);
+      const res = await onFriendServer(friend, (c) => c.requestJoinClass(sid));
+      if (res?.status === 'approved' && res.invite) await joinApproved(loadJoinStore(), friend, sid, res.invite);
       return { ok: true, ...res };
     } catch (err) {
       return { ok: false, message: err.message || 'Could not request to join class.' };
@@ -1596,11 +1724,10 @@ app.whenReady().then(() => {
   });
 
   ipcMain.handle('friends:respond-join', async (_event, { reqId, action, serverUrl } = {}) => {
-    const targetUrl = serverUrl || activeRemoteClient()?.origin;
-    if (!targetUrl) return { ok: false, message: 'Not connected to a remote server.' };
+    const srv = ownServers().find((s) => s.url === serverUrl);
+    if (!srv) return { ok: false, message: 'That request is on a server you don’t run any more.' };
     try {
-      const token = await ensureTokenOnServer(targetUrl);
-      const res = await createRemoteStore(targetUrl, { token }).respondJoinRequest(reqId, action);
+      const res = await createRemoteStore(srv.url, { token: srv.token, pin: srv.pin }).respondJoinRequest(reqId, action);
       if (action === 'approve' && res?.request?.shareId) {
         await library.ensureClassSharedByShareId(res.request.shareId).catch(() => {});
       }
@@ -1609,6 +1736,17 @@ app.whenReady().then(() => {
       return { ok: false, message: err.message || 'Could not respond to join request.' };
     }
   });
+
+  afterStorageChange = () => {
+    publishProfile().catch(() => {});
+    syncFriendsToServers({ force: true }).catch(() => {});
+  };
+
+  // The friend list now and then, so this account's servers follow it.
+  setInterval(() => {
+    if (account?.status()?.state === 'signed-in') refreshFriends().catch(() => {});
+  }, 5 * 60_000).unref?.();
+
   ipcMain.on('library:closing', (event, request) => {
     try {
       for (const id of Array.isArray(request?.remove) ? request.remove : []) library.remove(id);
@@ -1638,6 +1776,7 @@ app.whenReady().then(() => {
     onSignal: (message) => send('devices:signal', message),
   });
   const askedAbout = new Set(); // claimed-server urls already looked up in the account
+  let friendsCheckedAt = 0;
   devices.update({ sharing: prefs.shareEngine, claimedServerUrl: '' });
   publishSpecs(null, '');
   library = createLibrary({
@@ -1646,7 +1785,9 @@ app.whenReady().then(() => {
     // Where this account's own lectures are backed up: a folder, or the server this
     // account claimed. Never a friend's server, even one that takes backups.
     getStorage: () => {
-      const configured = prefs?.storageMode === 'remote' && !ownedServerUrl() ? null : createStorageBackend({ ...prefs, storageKey: storageKey() });
+      const configured = prefs?.storageMode === 'remote' && !ownedServerUrl()
+        ? null
+        : createStorageBackend({ ...prefs, storageKey: storageKey(), storagePin: pinFor(prefs?.storageUrl) });
       if (configured) return configured;
       if (prefs?.storageHostEnabled && storageServer) {
         return createStorageBackend({ storageMode: 'folder', storageFolder: activeHostRoot() });
@@ -1681,6 +1822,11 @@ app.whenReady().then(() => {
         devices.start(next.user.id);
         maybeAutoConnectClaimedServer();
         devices.update({ claimedServerUrl: ownedServerUrl() });
+        // (Account changes come in bursts: once a minute is enough here.)
+        if (Date.now() - friendsCheckedAt > 60_000) {
+          friendsCheckedAt = Date.now();
+          refreshFriends().catch(() => {});
+        }
         if (!account.writerKeys().length) account.ensureWriterKey().then((key) => key && library.refresh());
       } else if (next.state !== 'loading') {
         library.stop();

@@ -213,7 +213,7 @@ function createLibrary({
       // sees the one for its class, so it can't use it for the account's lectures elsewhere.
       const secrets = typeof getWriterKeys === 'function' ? getWriterKeys() || [] : [];
       const writerKey = secrets.map((secret) => crypto.createHmac('sha256', secret).update(`tnt-writer:${cls.shareId}`).digest('base64url'));
-      return Object.assign(createRemoteStore(origin, { token: cls.shareToken, writerKey }), { byInvite: true });
+      return Object.assign(createRemoteStore(origin, { token: cls.shareToken, writerKey, pin: cls.sharePin || '' }), { byInvite: true });
     }
     return configured || null;
   }
@@ -228,6 +228,7 @@ function createLibrary({
       shareId: cls.shareId,
       shareUrl: cls.shareUrl || '',
       shareToken: cls.shareToken || '',
+      sharePin: cls.sharePin || '',
       shareOwnerId: cls.shareOwnerId || '',
     });
     index.sharedDeletes = queue;
@@ -296,6 +297,8 @@ function createLibrary({
           shareId: String(info.shareId || ''),
           shareUrl: String(info.shareUrl || ''),
           shareToken: String(info.shareToken || ''),
+          // The class server's certificate fingerprint (see tls.js), from the invite.
+          sharePin: /^[0-9A-F]{64}$/.test(String(info.sharePin || '')) ? info.sharePin : '',
           shareOwnerId: String(info.shareOwnerId || ''),
           shareOwnerName: text(info.shareOwnerName || '', 80),
           hidden: Boolean(info.hidden),
@@ -325,6 +328,7 @@ function createLibrary({
             shareId: String(d.shareId),
             shareUrl: String(d.shareUrl || ''),
             shareToken: String(d.shareToken || ''),
+            sharePin: /^[0-9A-F]{64}$/.test(String(d.sharePin || '')) ? d.sharePin : '',
             shareOwnerId: String(d.shareOwnerId || ''),
           })),
         hiddenShared: ids(saved.hiddenShared),
@@ -1377,12 +1381,15 @@ function createLibrary({
     }
     if (hostInfo?.enabled && hostInfo.sharePolicy !== 'owner-only' && hostInfo.secret) {
       cls.shareUrl = String(hostInfo.url || '').replace(/\/+$/, '');
+      cls.sharePin = hostInfo.pin || '';
       cls.shareToken = createClassToken(hostInfo.secret, { shareId: cls.shareId, ownerId: cls.shareOwnerId });
     } else if (!hostInfo?.enabled && storage?.kind === 'remote') {
       cls.shareUrl = storage.origin || '';
+      cls.sharePin = storage.pin || '';
     } else if (hostInfo?.sharePolicy === 'owner-only') {
       cls.shareUrl = '';
       cls.shareToken = '';
+      cls.sharePin = '';
     }
     writeIndex();
     emit();
@@ -1391,7 +1398,12 @@ function createLibrary({
       try {
         const minted = await storage.createClassInvite(cls.shareId);
         if (minted?.shareToken) {
-          cls.shareUrl = minted.storageUrl || storage.origin || cls.shareUrl;
+          // The server's public address (with a certificate from an authority) if it
+          // has one, else the address this computer reaches it on, with the
+          // certificate it checked there.
+          const publicAddress = minted.storageUrl && minted.storageUrl !== storage.origin && !minted.pin;
+          cls.shareUrl = publicAddress ? minted.storageUrl : storage.origin || cls.shareUrl;
+          cls.sharePin = publicAddress ? '' : storage.pin || '';
           cls.shareToken = minted.shareToken;
           writeIndex();
         }
@@ -1408,6 +1420,7 @@ function createLibrary({
       ownerName: cls.shareOwnerName,
       storageUrl: cls.shareUrl,
       shareToken: cls.shareToken,
+      pin: cls.sharePin,
     });
     return { ok: true, id: cls.id, shareId: cls.shareId, invite };
   }
@@ -1418,15 +1431,19 @@ function createLibrary({
     const hostInfo = typeof getHostInfo === 'function' ? getHostInfo() : null;
     let storageUrl = cls.shareUrl || '';
     let shareToken = cls.shareToken || '';
+    let pin = cls.sharePin || '';
     if (hostInfo?.enabled && hostInfo.sharePolicy !== 'owner-only' && hostInfo.secret) {
       storageUrl = String(hostInfo.url || '').replace(/\/+$/, '');
       shareToken = createClassToken(hostInfo.secret, { shareId: cls.shareId, ownerId: cls.shareOwnerId || user });
+      pin = hostInfo.pin || '';
       cls.shareUrl = storageUrl;
       cls.shareToken = shareToken;
+      cls.sharePin = pin;
       writeIndex();
     } else if (hostInfo?.sharePolicy === 'owner-only') {
       storageUrl = '';
       shareToken = '';
+      pin = '';
     }
     return {
       ok: true,
@@ -1439,6 +1456,7 @@ function createLibrary({
         ownerName: cls.shareOwnerName,
         storageUrl,
         shareToken,
+        pin,
       }),
     };
   }
@@ -1496,6 +1514,7 @@ function createLibrary({
       shareId: parsed.shareId,
       shareUrl: parsed.storageUrl || '',
       shareToken: parsed.shareToken || '',
+      sharePin: parsed.pin || '',
       shareOwnerId: parsed.ownerId || '',
       shareOwnerName: parsed.ownerName || '',
     });
@@ -1526,6 +1545,7 @@ function createLibrary({
     cls.shareId = '';
     cls.shareUrl = '';
     cls.shareToken = '';
+    cls.sharePin = '';
     cls.shareOwnerId = '';
     cls.shareOwnerName = '';
     writeIndex();

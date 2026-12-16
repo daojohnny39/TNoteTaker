@@ -213,5 +213,249 @@ grant select on public.lecture_quotas to authenticated;
 revoke execute on function public.lecture_quota() from public, anon;
 grant execute on function public.lecture_quota() to authenticated;
 
+-- ---------------------------------------------------------------------------
+-- Friends (src/account.js): people add each other by the email they signed up
+-- with. A request is kept by email, so sending one never tells whether that email
+-- has an account; only someone signed in with that email (confirmed) sees it and
+-- can accept. Once friends, each sees the other's name and email, their storage
+-- server (address and certificate fingerprint) and the public keys of their
+-- computers. A storage server lets in its owner's friends by those keys, so no
+-- server ever sees anyone's sign-in token (src/storage.js).
+--
+-- The tables are read and written only through the functions below, which check
+-- what goes in; nobody can read another account's profile or requests directly.
+
+create table if not exists public.profiles (
+  user_id uuid primary key references auth.users (id) on delete cascade,
+  display_name text not null default '' check (char_length(display_name) <= 60),
+  device_keys text[] not null default '{}' check (cardinality(device_keys) <= 10),
+  server_url text not null default '' check (char_length(server_url) <= 300),
+  server_pin text not null default '' check (server_pin = '' or server_pin ~ '^[0-9A-F]{64}$'),
+  updated_at timestamptz not null default now()
+);
+alter table public.profiles enable row level security;
+
+drop policy if exists "tnotetaker: own profile, read" on public.profiles;
+create policy "tnotetaker: own profile, read"
+on public.profiles
+for select
+to authenticated
+using ((select auth.uid()) = user_id);
+
+create table if not exists public.friend_requests (
+  id uuid primary key default gen_random_uuid(),
+  from_user uuid not null references auth.users (id) on delete cascade,
+  to_email text not null check (char_length(to_email) between 3 and 254),
+  created_at timestamptz not null default now(),
+  unique (from_user, to_email)
+);
+create index if not exists friend_requests_to on public.friend_requests (to_email);
+alter table public.friend_requests enable row level security;
+
+create table if not exists public.friendships (
+  user_a uuid not null references auth.users (id) on delete cascade,
+  user_b uuid not null references auth.users (id) on delete cascade,
+  created_at timestamptz not null default now(),
+  primary key (user_a, user_b),
+  check (user_a < user_b)
+);
+create index if not exists friendships_b on public.friendships (user_b);
+alter table public.friendships enable row level security;
+
+-- Asks `friend_email` to be friends. If they already asked you, you're friends now.
+create or replace function public.request_friend(friend_email text)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  wanted text := lower(trim(coalesce(friend_email, '')));
+  mine text;
+  other uuid;
+begin
+  if me is null then
+    raise exception 'TNT_NOT_SIGNED_IN' using errcode = 'P0001';
+  end if;
+  if char_length(wanted) > 254 or wanted !~ '^[^@[:space:]]+@[^@[:space:]]+\.[^@[:space:]]+$' then
+    raise exception 'TNT_BAD_EMAIL' using errcode = 'P0001';
+  end if;
+  select lower(u.email) into mine from auth.users u where u.id = me and u.email_confirmed_at is not null;
+  if wanted = mine then
+    raise exception 'TNT_OWN_EMAIL' using errcode = 'P0001';
+  end if;
+  select u.id into other from auth.users u where lower(u.email) = wanted and u.email_confirmed_at is not null;
+  if other is not null and mine is not null
+    and exists (select 1 from public.friend_requests r where r.from_user = other and r.to_email = mine) then
+    insert into public.friendships (user_a, user_b) values (least(me, other), greatest(me, other)) on conflict do nothing;
+    delete from public.friend_requests r
+    where (r.from_user = other and r.to_email = mine) or (r.from_user = me and r.to_email = wanted);
+    return;
+  end if;
+  if other is not null
+    and exists (select 1 from public.friendships f where f.user_a = least(me, other) and f.user_b = greatest(me, other)) then
+    return;
+  end if;
+  -- 100 waiting at most per account, so the table can't be filled.
+  perform pg_advisory_xact_lock(hashtextextended('tnotetaker friend requests ' || me::text, 0));
+  if (select count(*) from public.friend_requests r where r.from_user = me) >= 100 then
+    raise exception 'TNT_TOO_MANY_REQUESTS' using errcode = 'P0001';
+  end if;
+  insert into public.friend_requests (from_user, to_email) values (me, wanted) on conflict do nothing;
+end;
+$$;
+
+-- Accepts or declines a request sent to your (confirmed) email.
+create or replace function public.answer_friend(request uuid, accept boolean)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  mine text;
+  asker uuid;
+begin
+  select lower(u.email) into mine from auth.users u where u.id = me and u.email_confirmed_at is not null;
+  if mine is null then
+    raise exception 'TNT_EMAIL_NOT_CONFIRMED' using errcode = 'P0001';
+  end if;
+  delete from public.friend_requests r where r.id = request and r.to_email = mine returning r.from_user into asker;
+  if accept and asker is not null and asker <> me then
+    insert into public.friendships (user_a, user_b) values (least(me, asker), greatest(me, asker)) on conflict do nothing;
+  end if;
+end;
+$$;
+
+-- Takes back a request you sent.
+create or replace function public.cancel_friend_request(request uuid)
+returns void
+language sql
+security definer
+set search_path = ''
+as $$
+  delete from public.friend_requests r where r.id = request and r.from_user = (select auth.uid());
+$$;
+
+create or replace function public.remove_friend(friend uuid)
+returns void
+language sql
+security definer
+set search_path = ''
+as $$
+  delete from public.friendships f
+  where f.user_a = least((select auth.uid()), friend) and f.user_b = greatest((select auth.uid()), friend);
+$$;
+
+-- Your friends, the requests waiting for you, and the ones you sent. A request
+-- waiting for you shows who sent it (their email and name), not their account id.
+create or replace function public.my_friends()
+returns table (
+  kind text,
+  request_id uuid,
+  user_id uuid,
+  email text,
+  display_name text,
+  device_keys text[],
+  server_url text,
+  server_pin text,
+  since timestamptz
+)
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  with me as (
+    select u.id, lower(u.email) as email, u.email_confirmed_at is not null as confirmed
+    from auth.users u
+    where u.id = (select auth.uid())
+  )
+  select 'friend', null::uuid, o.id, o.email::text, coalesce(p.display_name, ''), coalesce(p.device_keys, '{}'),
+    coalesce(p.server_url, ''), coalesce(p.server_pin, ''), f.created_at
+  from public.friendships f
+  join me on me.id in (f.user_a, f.user_b)
+  join auth.users o on o.id = case when f.user_a = me.id then f.user_b else f.user_a end
+  left join public.profiles p on p.user_id = o.id
+  union all
+  select 'incoming', r.id, null::uuid, o.email::text, coalesce(p.display_name, ''), '{}'::text[], '', '', r.created_at
+  from public.friend_requests r
+  join me on me.confirmed and r.to_email = me.email
+  join auth.users o on o.id = r.from_user
+  left join public.profiles p on p.user_id = o.id
+  union all
+  select 'outgoing', r.id, null::uuid, r.to_email, '', '{}'::text[], '', '', r.created_at
+  from public.friend_requests r
+  join me on r.from_user = me.id;
+$$;
+
+-- Your name, and the storage server your friends' computers reach you on.
+create or replace function public.set_profile(new_name text, new_url text, new_pin text)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  url text := left(trim(coalesce(new_url, '')), 300);
+  pin text := upper(trim(coalesce(new_pin, '')));
+begin
+  if me is null then
+    raise exception 'TNT_NOT_SIGNED_IN' using errcode = 'P0001';
+  end if;
+  if url <> '' and url !~* '^https?://' then
+    raise exception 'TNT_BAD_URL' using errcode = 'P0001';
+  end if;
+  if pin <> '' and pin !~ '^[0-9A-F]{64}$' then
+    raise exception 'TNT_BAD_PIN' using errcode = 'P0001';
+  end if;
+  insert into public.profiles (user_id, display_name, server_url, server_pin)
+  values (me, left(trim(coalesce(new_name, '')), 60), url, pin)
+  on conflict (user_id) do update
+  set display_name = excluded.display_name,
+      server_url = excluded.server_url,
+      server_pin = excluded.server_pin,
+      updated_at = now();
+end;
+$$;
+
+-- Lists one of your computers' public keys (the newest 10 are kept).
+create or replace function public.add_device_key(new_key text)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+begin
+  if me is null then
+    raise exception 'TNT_NOT_SIGNED_IN' using errcode = 'P0001';
+  end if;
+  if new_key is null or char_length(new_key) not between 40 and 100 or new_key !~ '^[A-Za-z0-9_-]+$' then
+    raise exception 'TNT_BAD_KEY' using errcode = 'P0001';
+  end if;
+  insert into public.profiles as p (user_id, device_keys) values (me, array[new_key])
+  on conflict (user_id) do update
+  set device_keys = case
+      when new_key = any (p.device_keys) then p.device_keys
+      else (array_append(p.device_keys, new_key))[greatest(1, cardinality(p.device_keys) - 8):]
+    end,
+    updated_at = now();
+end;
+$$;
+
+revoke all on public.profiles, public.friend_requests, public.friendships from anon, authenticated;
+grant select on public.profiles to authenticated;
+revoke execute on function public.request_friend(text), public.answer_friend(uuid, boolean), public.cancel_friend_request(uuid),
+  public.remove_friend(uuid), public.my_friends(), public.set_profile(text, text, text), public.add_device_key(text)
+  from public, anon;
+grant execute on function public.request_friend(text), public.answer_friend(uuid, boolean), public.cancel_friend_request(uuid),
+  public.remove_friend(uuid), public.my_friends(), public.set_profile(text, text, text), public.add_device_key(text)
+  to authenticated;
+
 -- The API picks up the new table and function now rather than in a minute.
 notify pgrst, 'reload schema';

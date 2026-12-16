@@ -209,8 +209,18 @@ The accounts live in the Supabase project `xufczihkbomoddxueizz` (free plan, org
     - **New columns:** add them with `alter table … add column if not exists` further down `setup.sql`. A column typed into `create table if not exists` never reaches a table that already exists.
   - **Allowance:** 50 MB per account. For more, add a row to `lecture_quotas` in the Table Editor: the account's `user_id` (Authentication → Users) and `bytes` (104857600 for 100 MB).
   - **The 500 MB:** the free plan's database holds 500 MB in all, so ten full accounts fill it. Most accounts never fill up; Reports → Database shows the total.
+  - **Friends** are in `friend_requests` (by email) and `friendships`, and each account's `profiles` row holds its name, its storage server's address and certificate fingerprint, and its computers' public keys. Nobody reads those tables directly: the functions in `setup.sql` (`request_friend`, `answer_friend`, `my_friends`…) check what goes in and show each account only its own requests and friends. A request is kept by email, so sending one never says whether that email has an account.
 - **A new project** needs the same settings, plus `supabase/setup.sql` run in its SQL editor.
 - **Free plan:** Supabase pauses a free project after a week without use, and lectures can't sync until it's restored from the dashboard. They keep saving on each computer meanwhile.
+
+## Storage servers
+
+A storage server keeps lectures off your laptop and shares classes with friends. It's `src/server.js`, which needs only Node 18 or later, or the switch in Settings → Shared classes & long-term storage that runs the same server on a desktop that stays on.
+
+- **Install (Ubuntu):** `deploy/install-ubuntu-server.sh` copies it to `/opt/tnote-server` and starts the `tnote-server` service (data in `/var/lib/tnote-server`). `sudo journalctl -u tnote-server` shows what it printed.
+- **HTTPS:** it answers https only. The first time it starts, it makes its own certificate (`tls-cert.pem` in its data folder). The app then trusts that one certificate by its fingerprint, and refuses any other from that address, so nobody in between can pose as the server. To use a certificate you already have (say from `tailscale cert`), pass `--cert` and `--key`. `--allow-http` also takes plain http, for running it behind something that adds TLS or only on Tailscale. The app warns anyone using it over plain http where others could read it, and shows a red warning on an open Wi-Fi, with a **Make it secure** button that moves to https.
+- **Claiming:** a new server prints a `tnt-claim:` link (its address, one-time claim code and fingerprint). Paste it in Settings → Storage → Claim server. The server is then this account's: its owner key goes into the account, so your other computers connect to it by themselves. `node src/server.js --reset-claim` (with the service stopped) hands it to a new owner and makes new invites necessary.
+- **Friends:** you add a friend by the email they signed up with, in Friends. Once they accept, your server lets them in. Each computer has its own key, and the server checks a sign-in against the keys in the friend's account, so a server never sees anyone's sign-in token and can't pass a sign-in on to another server.
 
 ## Updates
 

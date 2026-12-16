@@ -864,6 +864,7 @@ html.to-home::view-transition-new(root) { animation-name: screen-in-back; }
   font: 600 13px var(--mono);
   letter-spacing: 0.02em;
 }
+.friend-email { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; color: var(--text); }
 .friends-card-actions { display: flex; gap: 6px; flex: none; }
 .friends-card-actions .btn { height: 32px; padding: 0 11px; font-size: 12.5px; color: var(--text); }
 .friends-host-card { cursor: pointer; }
@@ -906,6 +907,8 @@ html.to-home::view-transition-new(root) { animation-name: screen-in-back; }
 .friend-main { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .friend-name { font-weight: 600; font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .friend-sub { color: var(--muted); font-size: 12px; font-family: var(--mono); }
+.friend-main.stacked { flex-direction: column; align-items: flex-start; gap: 1px; }
+.friend-main.stacked > span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .friend-actions { display: flex; gap: 6px; flex: none; }
 
 .storage-label-group { display: inline-flex; align-items: baseline; gap: 8px; }
@@ -1086,3 +1089,4 @@ html.to-home::view-transition-new(root) { animation-name: screen-in-back; }
 
 @keyframes menu-in { from { opacity: 0; transform: translateY(-4px) scale(0.98); } }
 @keyframes dialog-in { from { opacity: 0; transform: translateY(8px) scale(0.98); } }
+#friends-identity-card { flex-direction: column; align-items: stretch; gap: 6px; }

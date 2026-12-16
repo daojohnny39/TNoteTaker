@@ -2411,6 +2411,7 @@ function openSettings(section) {
     renderLoginSettings();
     renderEngine();
     loadRemoteOwnerRules();
+    renderStorageSecurity();
   }
   if (section) $(section).scrollIntoView({ block: 'start', behavior: scrollBehavior() });
 }
@@ -2740,6 +2741,7 @@ function renderStoragePrefs() {
   const policy = prefs.storageSharePolicy || 'shared-classes';
   for (const input of document.querySelectorAll('input[name="storage-policy"]')) input.checked = input.value === policy;
   renderStorageHostStatus(storageHostStatus);
+  if (settingsOpen()) renderStorageSecurity();
 }
 
 function renderStorageHostStatus(next) {
@@ -2859,6 +2861,31 @@ $('storage-browse-btn').addEventListener('click', async () => {
   const res = await window.tnt.pickStorageFolder();
   if (res?.ok && res.path) setPrefs({ storageMode: 'folder', storageFolder: res.path });
 });
+// A certificate a server made itself: shown for the user to compare with the
+// fingerprint the server shows, before the app trusts it. Resolves true if they match.
+let trustAnswer = null;
+function askTrust({ fingerprint, mismatch = false, url = '' }) {
+  trustAnswer?.(false);
+  const box = $('server-trust-box');
+  $('server-trust-title').textContent = mismatch ? 'This server’s certificate changed' : 'Check this server’s certificate';
+  $('server-trust-help').textContent = mismatch
+    ? 'It isn’t the one this app trusted for this server before. That happens if the server got a new certificate, or if someone is in between. Trust it only if it matches what your server shows now.'
+    : `${url ? `${url} uses a certificate it made itself. ` : ''}Your server shows its fingerprint when it starts. Trust it only if every group matches.`;
+  $('server-trust-fp').textContent = (String(fingerprint).match(/.{1,4}/g) || []).join(' ');
+  box.hidden = false;
+  $('server-trust-yes').focus({ preventScroll: true });
+  box.scrollIntoView({ block: 'nearest', behavior: scrollBehavior() });
+  return new Promise((resolve) => {
+    trustAnswer = (yes) => {
+      trustAnswer = null;
+      box.hidden = true;
+      resolve(yes);
+    };
+  });
+}
+$('server-trust-yes').addEventListener('click', () => trustAnswer?.(true));
+$('server-trust-no').addEventListener('click', () => trustAnswer?.(false));
+
 async function testStorageConnection() {
   const note = $('storage-test-note');
   note.textContent = 'Testing connection…';
@@ -2870,7 +2897,16 @@ async function testStorageConnection() {
     storageKey: $('storage-key-input').value.trim(),
   };
   await setPrefs(draft);
-  const res = await window.tnt.testStorage(draft);
+  let res = await window.tnt.testStorage(draft);
+  if (!res.ok && (res.needsTrust || res.mismatch) && res.fingerprint) {
+    note.textContent = '';
+    if (await askTrust(res)) {
+      await window.tnt.trustServer(res.url || draft.storageUrl, res.fingerprint);
+      res = await window.tnt.testStorage(draft);
+    } else {
+      res = { ok: false, message: 'Not connected: the certificate wasn’t trusted.' };
+    }
+  }
   if (res.ok) {
     note.textContent = res.note || (res.mode === 'remote' ? `Connected to ${res.origin}${res.role ? ` (${res.role})` : ''}.` : `Connected to ${res.root || 'archive folder'}.`);
     note.dataset.kind = 'ok';
@@ -2878,6 +2914,7 @@ async function testStorageConnection() {
     note.textContent = res.message || 'Connection failed.';
     note.dataset.kind = 'warn';
   }
+  renderStorageSecurity();
 }
 $('storage-test-folder-btn').addEventListener('click', testStorageConnection);
 $('storage-test-remote-btn').addEventListener('click', testStorageConnection);
@@ -2892,55 +2929,114 @@ $('remote-claim-submit-btn').addEventListener('click', async () => {
   const claimCode = $('remote-claim-code-input').value.trim();
   const serverName = $('remote-claim-name-input').value.trim();
   const note = $('remote-claim-note');
-  if (!url || !claimCode) {
-    note.textContent = 'Enter both the server URL and one-time Claim Code.';
+  // A claim link has the address, code and fingerprint in it; a code needs the address.
+  const link = claimCode.startsWith('tnt-claim:') ? claimCode : '';
+  if (!link && (!url || !claimCode)) {
+    note.textContent = 'Paste the claim link your server printed, or enter its address above and its claim code.';
     note.dataset.kind = 'warn';
     return;
   }
   note.textContent = 'Claiming server…';
   note.dataset.kind = '';
-  const res = await window.tnt.claimRemoteServer({ url, claimCode, serverName }).catch((err) => ({ ok: false, message: err.message }));
+  const claim = (trust = '') => window.tnt.claimRemoteServer({ url, claimCode, serverName, link, trust }).catch((err) => ({ ok: false, message: err.message }));
+  let res = await claim();
+  if (!res?.ok && res?.needsTrust && res.fingerprint) {
+    note.textContent = '';
+    res = (await askTrust(res)) ? await claim(res.fingerprint) : { ok: false, message: 'Not claimed: the certificate wasn’t trusted.' };
+  }
   if (!res?.ok) {
     note.textContent = res?.message || 'Claim failed.';
     note.dataset.kind = 'warn';
     return;
   }
   prefs.storageMode = 'remote';
-  prefs.storageUrl = url.replace(/\/+$/, '');
+  prefs.storageUrl = String(res.url || url).replace(/\/+$/, '');
   prefs.storageKey = res.ownerKey || '';
   prefs.storageKeyUrl = prefs.storageUrl;
   renderStoragePrefs();
   $('remote-claim-box').hidden = true;
   $('remote-claim-code-input').value = '';
-  $('storage-test-note').textContent = `Claimed server as owner (${res.user?.friendCode || 'ready'}).`;
+  $('storage-test-note').textContent = 'Claimed. This server is yours, on a secure connection.';
   $('storage-test-note').dataset.kind = 'ok';
   loadRemoteOwnerRules();
+  renderStorageSecurity();
 });
-$('remote-register-friend-btn').addEventListener('click', async () => {
-  const url = $('storage-url-input').value.trim();
+
+// Plain http to the storage server where others can read it (not Tailscale, not this
+// computer): a warning, stronger on an open Wi-Fi, and a button to switch to https.
+let securityCheck = 0;
+async function renderStorageSecurity() {
+  const box = $('storage-security');
+  const url = prefs.storageMode === 'remote' ? prefs.storageUrl : '';
+  const ask = ++securityCheck;
+  if (!url || !/^http:/i.test(url)) {
+    box.hidden = true;
+    return null;
+  }
+  const res = await window.tnt.storageSecurity(url).catch(() => null);
+  if (ask !== securityCheck) return null;
+  if (!res?.ok || res.encrypted) {
+    box.hidden = true;
+    return res;
+  }
+  box.hidden = false;
+  box.dataset.kind = res.openWifi ? 'danger' : 'warn';
+  $('storage-security-title').textContent = res.openWifi
+    ? 'Open Wi-Fi, and this server connection isn’t encrypted'
+    : 'This server connection isn’t encrypted';
+  $('storage-security-text').textContent = res.openWifi
+    ? `Anyone near you on ${res.wifiName ? `“${res.wifiName}”` : 'this network'} can read your lectures and your server key as they go by. Make it secure before you sync.`
+    : 'Others on this network could read your lectures and your server key. Switch to a secure (https) connection.';
+  return res;
+}
+
+$('storage-make-secure-btn').addEventListener('click', async () => {
+  const button = $('storage-make-secure-btn');
   const note = $('storage-test-note');
-  if (!url) {
-    note.textContent = 'Enter the remote storage server URL first.';
-    note.dataset.kind = 'warn';
-    return;
-  }
-  note.textContent = 'Connecting as friend…';
+  button.disabled = true;
+  note.textContent = 'Switching to a secure connection…';
   note.dataset.kind = '';
-  const res = await window.tnt.registerFriendAccount(url).catch((err) => ({ ok: false, message: err.message }));
-  if (!res?.ok) {
-    note.textContent = res?.message || 'Could not register on server.';
-    note.dataset.kind = 'warn';
-    return;
+  try {
+    let res = await window.tnt.makeStorageSecure('').catch((err) => ({ ok: false, message: err.message }));
+    if (!res?.ok && res?.needsTrust && res.fingerprint) {
+      note.textContent = '';
+      res = (await askTrust(res)) ? await window.tnt.makeStorageSecure(res.fingerprint) : { ok: false, message: 'Still on the unencrypted connection: the certificate wasn’t trusted.' };
+    }
+    if (!res?.ok) {
+      note.textContent = res?.message || 'Couldn’t switch to a secure connection.';
+      note.dataset.kind = 'warn';
+      return;
+    }
+    prefs.storageUrl = res.url;
+    prefs.storageKeyUrl = res.url;
+    renderStoragePrefs();
+    note.textContent = `Secure now: ${res.url}`;
+    note.dataset.kind = 'ok';
+    loadRemoteOwnerRules();
+  } finally {
+    button.disabled = false;
+    renderStorageSecurity();
   }
-  prefs.storageMode = 'remote';
-  prefs.storageUrl = url.replace(/\/+$/, '');
-  prefs.storageKey = res.token || '';
-  prefs.storageKeyUrl = prefs.storageUrl;
-  renderStoragePrefs();
-  note.textContent = `Connected to server · Friend code: ${res.user?.friendCode || ''}`;
-  note.dataset.kind = 'ok';
-  loadRemoteOwnerRules();
 });
+
+// Once per session and network, a toast when the server connection is readable on
+// an open Wi-Fi, even with Settings closed.
+let warnedOpenWifi = '';
+async function warnOpenWifi() {
+  if (!signedIn() || prefs.storageMode !== 'remote' || !/^http:/i.test(prefs.storageUrl || '')) return;
+  const res = await window.tnt.storageSecurity(prefs.storageUrl).catch(() => null);
+  if (!res?.ok || res.encrypted || !res.openWifi) return;
+  const key = `${res.wifiName}|${prefs.storageUrl}`;
+  if (warnedOpenWifi === key) return;
+  warnedOpenWifi = key;
+  toast('You’re on open Wi-Fi, and your server connection isn’t encrypted. Anyone nearby can read your lectures.', {
+    action: 'Make it secure',
+    onAction: () => openSettings('storage-group'),
+    duration: 15000,
+  });
+}
+window.addEventListener('focus', () => warnOpenWifi());
+setInterval(() => warnOpenWifi(), 2 * 60_000);
 
 async function connectWithAccount(urlOverride = '') {
   const url = (urlOverride || $('storage-url-input').value).trim();
@@ -3038,11 +3134,9 @@ function populateServerDialog(res) {
   for (const input of document.querySelectorAll('input[name="remote-cfg-policy"]')) {
     input.checked = input.value === cfg.sharePolicy;
   }
-  $('remote-cfg-reg').checked = cfg.allowFriendRegistration !== false;
   $('remote-cfg-shared').checked = cfg.allowFriendSharedClasses !== false;
   $('remote-cfg-personal').checked = Boolean(cfg.allowFriendPersonalBackups);
   $('remote-cfg-join-approval').checked = cfg.requireJoinApproval !== false;
-  $('remote-cfg-friend-approval').checked = cfg.requireFriendApproval !== false;
   $('remote-cfg-quota-mb').value = String(cfg.maxStoragePerFriendBytes ? Math.round(cfg.maxStoragePerFriendBytes / (1024 * 1024)) : 0);
   const limitGb = cfg.maxServerStorageBytes ? +(cfg.maxServerStorageBytes / (1024 ** 3)).toFixed(2) : 0;
   $('srv-limit-gb').value = String(limitGb);
@@ -3178,11 +3272,9 @@ $('remote-cfg-save-btn').addEventListener('click', async () => {
   const res = await window.tnt.updateRemoteServerConfig({
     serverName: $('remote-cfg-name').value.trim(),
     sharePolicy: policy,
-    allowFriendRegistration: $('remote-cfg-reg').checked,
     allowFriendSharedClasses: $('remote-cfg-shared').checked,
     allowFriendPersonalBackups: $('remote-cfg-personal').checked,
     requireJoinApproval: $('remote-cfg-join-approval').checked,
-    requireFriendApproval: $('remote-cfg-friend-approval').checked,
     maxStoragePerFriendBytes: Math.round(mb * 1024 * 1024),
     maxServerStorageBytes: limitGb > 0 ? Math.round(limitGb * (1024 ** 3)) : 0,
   }).catch((err) => ({ ok: false, message: err.message }));
@@ -6412,7 +6504,6 @@ $('share-mode-join').addEventListener('submit', async (event) => {
 });
 
 let friendsDialogReturn = null;
-let lastFriendCard = '';
 let selectedFriend = null;
 const friendsDialogOpen = () => !$('friends-dialog').hidden;
 
@@ -6443,111 +6534,106 @@ function closeFriendsDialog() {
   if (back?.isConnected && back.checkVisibility()) back.focus({ preventScroll: true });
 }
 
+function friendButton(label, kind, onClick) {
+  const button = el('button', `btn ${kind}`.trim(), label);
+  button.type = 'button';
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    try {
+      await onClick();
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return button;
+}
+
+function friendRow(name, sub, actions) {
+  const li = el('li', 'friend-row');
+  const main = el('div', 'friend-main');
+  main.append(el('span', 'friend-name', name));
+  if (sub && sub !== name) {
+    // An email under the name, so a long one doesn't squeeze the name out.
+    main.classList.add('stacked');
+    main.append(el('span', 'friend-sub', sub));
+  }
+  const box = el('div', 'friend-actions');
+  box.append(...actions);
+  li.append(main, box);
+  return li;
+}
+
+async function friendAction(call, failure) {
+  const res = await call().catch((err) => ({ ok: false, message: err.message }));
+  if (!res?.ok) $('friends-problem').textContent = res?.message || failure;
+  else $('friends-problem').textContent = '';
+  await refreshFriendsDialog();
+  return res;
+}
+
 async function refreshFriendsDialog() {
   const statusMsg = $('friends-status-msg');
   const content = $('friends-content');
-  statusMsg.textContent = 'Connecting to remote server…';
+  statusMsg.textContent = 'Loading your friends…';
   const res = await window.tnt.friendsStatus().catch((err) => ({ ok: false, message: err.message }));
   if (!res?.ok) {
-    statusMsg.textContent = res?.message || 'Could not reach friends servers.';
+    statusMsg.textContent = res?.message || 'Couldn’t load your friends.';
     content.hidden = true;
     return;
   }
-  lastFriendCard = res.friendCard || '';
-  const myCode = res.me?.friendCode || '';
-  const hasRemoteDriveServer = Boolean(res.hasOwnServer && !res.friendHostEnabled);
-  $('friend-host-card').hidden = hasRemoteDriveServer;
-  $('friend-host-toggle').checked = Boolean(res.friendHostEnabled);
-  if (myCode) {
-    statusMsg.textContent = res.friendHostEnabled
-      ? 'Direct friend link is on (shared classes only — your drive stays private).'
-      : hasRemoteDriveServer
-        ? 'Share your friend code on this server, or copy your invite card to connect across servers.'
-        : 'Connected for friends & shared classes — your own lectures stay private.';
-  } else {
-    statusMsg.textContent = res.friendHostError
-      ? `Couldn’t start direct friend link: ${res.friendHostError}`
-      : 'Turn on Direct friend link for a shareable key, or paste a friend’s invite card below.';
-  }
   content.hidden = false;
-  $('friends-identity-card').hidden = !myCode;
-  $('my-friend-code').textContent = myCode || '—';
-  $('copy-friend-code-btn').disabled = !myCode;
-  $('copy-friend-card-btn').disabled = !lastFriendCard;
+  $('my-friend-email').textContent = res.me?.email || '—';
+  // Without a server of your own, this computer can share your classes with friends.
+  $('friend-host-card').hidden = Boolean(res.hasOwnServer && !res.friendHostEnabled);
+  $('friend-host-toggle').checked = Boolean(res.friendHostEnabled);
+  statusMsg.textContent = res.friendHostError
+    ? `Couldn’t start sharing from this computer: ${res.friendHostError}`
+    : res.hasOwnServer
+      ? 'Friends can see the classes you share and ask to join.'
+      : 'Add friends by email. To share your own classes with them, turn on sharing from this computer, or claim a server in Settings.';
 
   const incoming = res.incoming || [];
   $('friends-incoming-wrap').hidden = !incoming.length;
   $('friends-incoming-list').replaceChildren(
-    ...incoming.map((req) => {
-      const li = el('li', 'friend-row');
-      const main = el('div', 'friend-main');
-      main.append(el('span', 'friend-name', req.displayName || 'Student'), el('span', 'friend-sub', req.friendCode || ''));
-      const actions = el('div', 'friend-actions');
-      const approve = el('button', 'btn primary', 'Approve');
-      approve.type = 'button';
-      approve.addEventListener('click', async () => {
-        await window.tnt.respondFriend(req.id, 'approve', req.serverUrl).catch(() => {});
-        await refreshFriendsDialog();
-      });
-      const decline = el('button', 'btn', 'Decline');
-      decline.type = 'button';
-      decline.addEventListener('click', async () => {
-        await window.tnt.respondFriend(req.id, 'decline', req.serverUrl).catch(() => {});
-        await refreshFriendsDialog();
-      });
-      actions.append(approve, decline);
-      li.append(main, actions);
-      return li;
-    }),
+    ...incoming.map((req) => friendRow(req.displayName || req.email, req.email, [
+      friendButton('Accept', 'primary', () => friendAction(() => window.tnt.respondFriend(req.id, true), 'Couldn’t accept.')),
+      friendButton('Decline', '', () => friendAction(() => window.tnt.respondFriend(req.id, false), 'Couldn’t decline.')),
+    ])),
+  );
+
+  const outgoing = res.outgoing || [];
+  $('friends-outgoing-wrap').hidden = !outgoing.length;
+  $('friends-outgoing-list').replaceChildren(
+    ...outgoing.map((req) => friendRow(req.email, 'Waiting for them to accept', [
+      friendButton('Cancel', 'ghost', () => friendAction(() => window.tnt.cancelFriendRequest(req.id), 'Couldn’t cancel.')),
+    ])),
   );
 
   const joinIncoming = res.joinIncoming || [];
   $('join-incoming-wrap').hidden = !joinIncoming.length;
   $('join-incoming-list').replaceChildren(
-    ...joinIncoming.map((req) => {
-      const li = el('li', 'friend-row');
-      const main = el('div', 'friend-main');
-      main.append(el('span', 'friend-name', `${req.fromName} → ${req.className}`));
-      const actions = el('div', 'friend-actions');
-      const approve = el('button', 'btn primary', 'Approve');
-      approve.type = 'button';
-      approve.addEventListener('click', async () => {
-        await window.tnt.respondJoinFriendClass(req.id, 'approve', req.serverUrl).catch(() => {});
-        await refreshFriendsDialog();
-      });
-      const decline = el('button', 'btn', 'Decline');
-      decline.type = 'button';
-      decline.addEventListener('click', async () => {
-        await window.tnt.respondJoinFriendClass(req.id, 'decline', req.serverUrl).catch(() => {});
-        await refreshFriendsDialog();
-      });
-      actions.append(approve, decline);
-      li.append(main, actions);
-      return li;
-    }),
+    ...joinIncoming.map((req) => friendRow(`${req.fromName} → ${req.className}`, '', [
+      friendButton('Approve', 'primary', () => friendAction(() => window.tnt.respondJoinFriendClass(req.id, 'approve', req.serverUrl), 'Couldn’t approve.')),
+      friendButton('Decline', '', () => friendAction(() => window.tnt.respondJoinFriendClass(req.id, 'decline', req.serverUrl), 'Couldn’t decline.')),
+    ])),
   );
 
   const friends = res.friends || [];
   $('friends-empty-help').hidden = friends.length > 0;
   $('friends-list').replaceChildren(
     ...friends.map((f) => {
-      const li = el('li', 'friend-row');
-      const main = el('div', 'friend-main');
-      main.append(el('span', 'friend-name', f.displayName || 'Friend'), el('span', 'friend-sub', f.friendCode || ''));
-      const actions = el('div', 'friend-actions');
-      const viewBtn = el('button', 'btn', 'View classes');
-      viewBtn.type = 'button';
-      viewBtn.addEventListener('click', () => loadFriendClasses(f));
-      const removeBtn = el('button', 'btn ghost', 'Remove');
-      removeBtn.type = 'button';
-      removeBtn.addEventListener('click', async () => {
-        await window.tnt.removeFriend(f.userId, f.serverUrl).catch(() => {});
-        if (selectedFriend?.userId === f.userId) $('friend-classes-wrap').hidden = true;
-        await refreshFriendsDialog();
-      });
-      actions.append(viewBtn, removeBtn);
-      li.append(main, actions);
-      return li;
+      const view = friendButton('View classes', '', () => loadFriendClasses(f));
+      if (!f.hasServer) {
+        view.disabled = true;
+        view.title = `${f.displayName || f.email} isn’t sharing classes yet.`;
+      }
+      return friendRow(f.displayName || f.email, f.email, [
+        view,
+        friendButton('Remove', 'ghost', async () => {
+          if (selectedFriend?.userId === f.userId) $('friend-classes-wrap').hidden = true;
+          await friendAction(() => window.tnt.removeFriend(f.userId), 'Couldn’t remove.');
+        }),
+      ]);
     }),
   );
   if (selectedFriend && friends.some((f) => f.userId === selectedFriend.userId)) {
@@ -6557,21 +6643,21 @@ async function refreshFriendsDialog() {
 
 async function loadFriendClasses(friend) {
   selectedFriend = friend;
+  $('friends-problem').textContent = '';
   const wrap = $('friend-classes-wrap');
   wrap.hidden = false;
-  $('friend-classes-heading').textContent = `${friend.displayName}’s classes`;
+  $('friend-classes-heading').textContent = `${friend.displayName || friend.email}’s classes`;
   const list = $('friend-classes-list');
   list.replaceChildren();
-  const res = await window.tnt.friendClasses(friend.userId, friend.serverUrl).catch((err) => ({ ok: false, classes: [], message: err.message }));
+  const res = await window.tnt.friendClasses(friend.userId).catch((err) => ({ ok: false, classes: [], message: err.message }));
   if (!res?.ok) {
-    $('friends-problem').textContent = res?.message || 'Couldn’t load friend classes.';
+    $('friends-problem').textContent = res?.message || 'Couldn’t load their classes.';
     return;
   }
-  const serverUrl = res.serverUrl || friend.serverUrl || '';
   const classes = res.classes || [];
   if (!classes.length) {
     const empty = el('li', 'friend-row');
-    empty.append(el('span', 'friend-sub', 'No visible classes yet.'));
+    empty.append(el('span', 'friend-sub', 'No shared classes yet.'));
     list.replaceChildren(empty);
     return;
   }
@@ -6592,17 +6678,18 @@ async function loadFriendClasses(friend) {
         btn.textContent = 'Requested';
         btn.disabled = true;
       } else {
-        btn.textContent = 'Request to join';
+        btn.textContent = 'Ask to join';
         btn.addEventListener('click', async () => {
           btn.disabled = true;
-          const r = await window.tnt.requestJoinFriendClass(c.shareId, serverUrl).catch((err) => ({ ok: false, message: err.message }));
+          const r = await window.tnt.requestJoinFriendClass(friend.userId, c.shareId).catch((err) => ({ ok: false, message: err.message }));
           if (!r?.ok) {
             $('friends-problem').textContent = r?.message || 'Request failed.';
             btn.disabled = false;
             return;
           }
+          $('friends-problem').textContent = '';
           btn.textContent = r.status === 'approved' ? 'Joined' : 'Requested';
-          toast(r.status === 'approved' ? `Joined ${c.name}` : `Requested to join ${c.name}`);
+          toast(r.status === 'approved' ? `Joined ${c.name}` : `Asked to join ${c.name}`);
         });
       }
       actions.append(btn);
@@ -6629,37 +6716,19 @@ $('friend-classes-close').addEventListener('click', () => {
   selectedFriend = null;
   $('friend-classes-wrap').hidden = true;
 });
-$('copy-friend-code-btn').addEventListener('click', async () => {
-  const code = $('my-friend-code').textContent;
-  if (!code || code === '—' || code === 'Local user') return;
-  try {
-    await writeClipboard(code);
-    toast('Copied your friend code');
-  } catch (err) {
-    toast(`Couldn’t copy friend code: ${err.message}`, { duration: 6000 });
-  }
-});
-$('copy-friend-card-btn').addEventListener('click', async () => {
-  if (!lastFriendCard) return;
-  try {
-    await writeClipboard(lastFriendCard);
-    toast('Copied shareable friend card');
-  } catch (err) {
-    toast(`Couldn’t copy friend card: ${err.message}`, { duration: 6000 });
-  }
-});
 $('friend-add-form').addEventListener('submit', async (event) => {
   event.preventDefault();
-  const input = $('friend-add-input').value.trim();
-  if (!input) return;
+  const email = $('friend-add-input').value.trim();
+  if (!email) return;
   $('friends-problem').textContent = '';
-  const res = await window.tnt.requestFriend(input).catch((err) => ({ ok: false, message: err.message }));
+  const res = await window.tnt.requestFriend(email).catch((err) => ({ ok: false, message: err.message }));
   if (!res?.ok) {
-    $('friends-problem').textContent = res?.message || 'Could not add friend.';
+    $('friends-problem').textContent = res?.message || 'Couldn’t send the request.';
     return;
   }
   $('friend-add-input').value = '';
-  toast('Friend request sent');
+  // The same answer whether or not that email has an account.
+  toast(`Request sent to ${email}. They’ll see it when they sign in with that email.`, { duration: 6000 });
   await refreshFriendsDialog();
 });
 

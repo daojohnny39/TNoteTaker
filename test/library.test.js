@@ -1088,22 +1088,27 @@ test('a table or column that setup.sql makes but the account lacks reads as not 
   assert.equal(classify({ code: 'PGRST205', message: "Could not find the table 'public.classes' in the schema cache" }), 'unavailable');
 });
 
-test('friends link a shared class via remote storage server, see attribution, and open classmate transcripts', async () => {
+test('friends link a shared class via remote storage server (https), see attribution, and open classmate transcripts', async () => {
   const { createStorageServer, createRemoteStore } = require('../src/storage.js');
+  const { makeCertificate, fingerprintOf } = require('../src/tls.js');
   const storageDir = tempDir();
   const ownerKey = 'owner-secret-key';
   const hmacSecret = 'hmac-secret-key';
+  const tls = makeCertificate();
+  const pin = fingerprintOf(tls.cert);
   const server = createStorageServer({
     rootDir: storageDir,
     ownerKey,
     secret: hmacSecret,
     sharePolicy: 'shared-classes',
+    tls,
+    httpsOnly: true,
   });
   const addr = await server.listen(0, '127.0.0.1');
-  const url = `http://127.0.0.1:${addr.port}`;
+  const url = `https://127.0.0.1:${addr.port}`;
 
   try {
-    const ownerStore = createRemoteStore(url, { token: ownerKey });
+    const ownerStore = createRemoteStore(url, { token: ownerKey, pin });
     const accountA = fakeAccount();
     const accountB = fakeAccount();
     const timersA = fakeTimers();
@@ -1117,7 +1122,7 @@ test('friends link a shared class via remote storage server, see attribution, an
       getClient: () => accountA.client,
       getStorage: () => ownerStore,
       getAuthor: () => ({ name: 'Alice' }),
-      getHostInfo: () => ({ enabled: true, url, secret: hmacSecret, sharePolicy: 'shared-classes' }),
+      getHostInfo: () => ({ enabled: true, url, secret: hmacSecret, sharePolicy: 'shared-classes', pin }),
       timers: timersA,
     });
     libA.start(USER);
@@ -1130,6 +1135,8 @@ test('friends link a shared class via remote storage server, see attribution, an
     const shared = await libA.shareClass(sharedBio);
     assert.equal(shared.ok, true);
     assert.ok(shared.invite.startsWith('tnt-class:'));
+    // The invite carries the server's certificate, so Bob connects over https without asking.
+    assert.equal(require('../src/storage.js').decodeClassInvite(shared.invite).pin, pin);
 
     // Friend B joins using only the invite (their personal account doesn't use the remote host).
     const libB = createLibrary({

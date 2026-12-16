@@ -1624,6 +1624,44 @@ p.help:empty { display: none; }
   background: var(--sunken);
 }
 .host-meta-grid { display: grid; grid-template-columns: 92px 1fr; gap: 10px; }
+/* Plain http where others can read it: a warning, red on an open Wi-Fi. */
+.storage-security {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 10px;
+  align-items: center;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in oklab, var(--warn) 55%, transparent);
+  border-radius: 10px;
+  background: color-mix(in oklab, var(--warn) 12%, transparent);
+}
+.storage-security[hidden] { display: none; }
+.storage-security > .i { color: var(--warn-text); width: 18px; height: 18px; }
+.storage-security[data-kind="danger"] {
+  border-color: color-mix(in oklab, var(--rec) 55%, transparent);
+  background: color-mix(in oklab, var(--rec) 10%, transparent);
+}
+.storage-security[data-kind="danger"] > .i,
+.storage-security[data-kind="danger"] .label { color: var(--rec-text); }
+.storage-security-copy { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+@media (max-width: 560px) {
+  .storage-security { grid-template-columns: auto 1fr; }
+  .storage-security > .btn { grid-column: 1 / -1; }
+}
+.server-trust-box[hidden] { display: none; }
+.server-fingerprint {
+  display: block;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  font: 600 12.5px/1.6 var(--mono);
+  letter-spacing: 0.03em;
+  word-spacing: 0.25em;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
 .host-meta-grid > div { display: flex; flex-direction: column; gap: 6px; }
 .storage-test-note[data-kind="ok"],
 #storage-host-status[data-kind="ok"] { color: var(--ok); }
