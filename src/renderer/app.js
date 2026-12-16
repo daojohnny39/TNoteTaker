@@ -5524,10 +5524,11 @@ function remoteHomeStorageSummary() {
   if (!activeRemote || !st) return null;
   const serverName = cfg?.serverName || 'remote server';
   const isOwner = serverConfigCache.role === 'owner';
+  const used = Math.max(0, Number(st.tntUsedBytes) || 0);
+  const free = Math.max(0, Number(st.tntFreeBytes) || 0);
   if (!isOwner && !cfg?.allowFriendPersonalBackups) {
-    const used = Math.max(0, Number(st.tntUsedBytes) || 0);
-    const free = Math.max(0, Number(st.tntFreeBytes) || 0);
     const cap = used + free;
+    const est = LibraryCore.storage({ used, quota: cap || 1, lectures: library.lectures });
     const fraction = cap > 0 ? Math.min(1, used / cap) : 0;
     const percent = Math.round(fraction * 100);
     return {
@@ -5536,14 +5537,13 @@ function remoteHomeStorageSummary() {
       percent,
       level: percent >= 95 ? 'full' : percent >= 80 ? 'warn' : 'ok',
       text: `${formatDriveBytes(used)} stored on ${serverName}`,
-      left: cap > 0 ? `${formatDriveBytes(free)} server space free` : `Connected to ${serverName} (shared classes)`,
+      left: cap > 0 ? `${formatDriveBytes(free)} free · ${est.left}` : `Connected to ${serverName} (shared classes)`,
     };
   }
-  const used = Math.max(0, Number(st.tntUsedBytes) || 0);
-  const free = Math.max(0, Number(st.tntFreeBytes) || 0);
   const cap = st.maxServerStorageBytes > 0
     ? Math.min(st.maxServerStorageBytes, used + Math.max(0, Number(st.diskFreeBytes) || free))
     : (st.diskTotalBytes > 0 ? used + free : 0);
+  const est = LibraryCore.storage({ used, quota: cap || 1, lectures: library.lectures });
   const fraction = cap > 0 ? Math.min(1, used / cap) : 0;
   const percent = Math.round(fraction * 100);
   return {
@@ -5552,7 +5552,7 @@ function remoteHomeStorageSummary() {
     percent,
     level: percent >= 95 ? 'full' : percent >= 80 ? 'warn' : 'ok',
     text: cap > 0 ? `${formatDriveBytes(used)} of ${formatDriveBytes(cap)} used` : `${formatDriveBytes(used)} used`,
-    left: cap > 0 ? `${formatDriveBytes(free)} free on ${serverName}` : `Connected to ${serverName}`,
+    left: cap > 0 ? `${formatDriveBytes(free)} free on ${serverName} · ${est.left}` : `Connected to ${serverName}`,
   };
 }
 
