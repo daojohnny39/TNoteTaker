@@ -2958,12 +2958,16 @@ $('remote-auth-account-btn').addEventListener('click', () => connectWithAccount(
 
 async function loadRemoteOwnerRules() {
   const discBox = $('remote-account-discovery');
+  const acctClaimUrl = login?.user?.claimedServerUrl || '';
+  const acctClaimName = login?.user?.claimedServerName || '';
   const peerServer = devices?.devices?.find((d) => d.claimedServerUrl && d.claimedServerUrl !== prefs.storageUrl);
+  const discoveredUrl = (acctClaimUrl && acctClaimUrl !== prefs.storageUrl ? acctClaimUrl : '') || peerServer?.claimedServerUrl || '';
+  const discoveredLabel = (acctClaimUrl && acctClaimUrl === discoveredUrl ? (acctClaimName || 'TNoteTaker Account') : peerServer?.name) || 'Account';
   if (discBox) {
-    if (peerServer?.claimedServerUrl) {
+    if (discoveredUrl) {
       discBox.hidden = false;
-      discBox.dataset.url = peerServer.claimedServerUrl;
-      $('remote-discovered-url').textContent = `${peerServer.name}: ${peerServer.claimedServerUrl}`;
+      discBox.dataset.url = discoveredUrl;
+      $('remote-discovered-url').textContent = `${discoveredLabel}: ${discoveredUrl}`;
     } else {
       discBox.hidden = true;
     }
@@ -6658,6 +6662,13 @@ window.tnt.onDevices(applyDevices);
 window.tnt.onSignal(applySignal);
 window.tnt.onLibrary(applyLibrary);
 window.tnt.onStorageHostStatus(renderStorageHostStatus);
+window.tnt.onPrefs?.((next) => {
+  if (!next || typeof next !== 'object') return;
+  prefs = { ...prefs, ...next };
+  renderPrefs();
+  loadRemoteOwnerRules();
+  if (friendsDialogOpen()) refreshFriendsDialog();
+});
 voices = newVoiceFilter();
 (async () => {
   try {

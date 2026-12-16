@@ -229,7 +229,10 @@ function checkPassword(password) {
 function describeUser(user) {
   if (!user?.id) return null;
   const provider = user.app_metadata?.provider === 'google' ? 'google' : 'email';
-  return { id: user.id, email: user.email || '', provider };
+  const meta = user.user_metadata && typeof user.user_metadata === 'object' ? user.user_metadata : {};
+  const claimedServerUrl = typeof meta.claimedServerUrl === 'string' ? meta.claimedServerUrl.trim().replace(/\/+$/, '') : '';
+  const claimedServerName = typeof meta.claimedServerName === 'string' ? meta.claimedServerName.trim().slice(0, 80) : '';
+  return { id: user.id, email: user.email || '', provider, claimedServerUrl, claimedServerName };
 }
 
 // `onChange(status)` hears about every change. `openExternal(url)` opens the
@@ -520,11 +523,42 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
         session = JSON.parse((await store.getItem(STORAGE_KEY)) || 'null');
       }
       setUser(session?.user);
+      if (session?.user) {
+        // Refresh fresh user_metadata (e.g. claimedServerUrl added on another device).
+        client.auth.getUser().then(({ data: uData }) => {
+          if (uData?.user) {
+            setUser(uData.user);
+            emit();
+          }
+        }).catch(() => {});
+      }
     } catch {
       setUser(null);
     }
     loading = false;
     emit();
+  }
+
+  async function setClaimedServer({ url = '', name = '' } = {}) {
+    if (!client || !user) return { ok: false, message: 'Not signed in' };
+    const cleanUrl = String(url || '').trim().replace(/\/+$/, '');
+    const cleanName = String(name || '').trim().slice(0, 80);
+    if (user.claimedServerUrl === cleanUrl && (!cleanName || user.claimedServerName === cleanName)) {
+      return { ok: true, claimedServerUrl: cleanUrl, claimedServerName: user.claimedServerName };
+    }
+    try {
+      const { data, error } = await client.auth.updateUser({
+        data: { claimedServerUrl: cleanUrl, claimedServerName: cleanName },
+      });
+      if (error) return { ok: false, message: error.message };
+      if (data?.user) {
+        setUser(data.user);
+        emit();
+      }
+      return { ok: true, claimedServerUrl: cleanUrl, claimedServerName: cleanName };
+    } catch (err) {
+      return { ok: false, message: err.message };
+    }
   }
 
   async function accessToken() {
@@ -541,6 +575,7 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
     client,
     config,
     accessToken,
+    setClaimedServer,
     status,
     init,
     signInWithGoogle,

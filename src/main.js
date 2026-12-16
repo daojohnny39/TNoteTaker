@@ -1166,20 +1166,48 @@ app.whenReady().then(() => {
     return '';
   }
 
-  async function tryAccountOwnerUnlock(targetUrl) {
+  async function tryAccountOwnerUnlock(targetUrl, { silent = false } = {}) {
     const clean = String(targetUrl || '').trim().replace(/\/+$/, '');
     const accessToken = await account?.accessToken?.();
     if (!clean || !accessToken) return null;
     try {
       const res = await createRemoteStore(clean).accountAuth(accessToken);
       if (res?.ok && res.ownerKey) {
-        setPrefs({ storageMode: 'remote', storageUrl: clean, storageKey: res.ownerKey });
+        await setPrefs({ storageMode: 'remote', storageUrl: clean, storageKey: res.ownerKey });
+        send('prefs:updated', prefs);
+        const serverName = res.config?.serverName || '';
+        const acctUser = account?.status()?.user;
+        if (acctUser && (acctUser.claimedServerUrl !== clean || (serverName && acctUser.claimedServerName !== serverName))) {
+          account?.setClaimedServer?.({ url: clean, name: serverName }).catch(() => {});
+        }
         return res;
       }
     } catch {
-      // Account does not own this server or offline.
+      if (!silent) {
+        // Account does not own this server or offline.
+      }
     }
     return null;
+  }
+
+  let autoUnlockBusy = new Set();
+  async function maybeAutoConnectClaimedServer(candidateUrl = '') {
+    if (!prefs) return;
+    const acctUser = account?.status()?.user;
+    if (!acctUser?.id) return;
+    const url = String(candidateUrl || acctUser.claimedServerUrl || '').trim().replace(/\/+$/, '');
+    if (!url) return;
+    // Never overwrite a user's explicit NAS folder or a different already-configured server.
+    const canAutoAttach = prefs.storageMode === 'none'
+      || (prefs.storageMode === 'remote' && (!prefs.storageUrl || (prefs.storageUrl === url && !prefs.storageKey)));
+    if (!canAutoAttach) return;
+    if (autoUnlockBusy.has(url)) return;
+    autoUnlockBusy.add(url);
+    try {
+      await tryAccountOwnerUnlock(url, { silent: true });
+    } finally {
+      autoUnlockBusy.delete(url);
+    }
   }
 
   ipcMain.handle('storage:server-status', async (_event, url) => {
@@ -1205,7 +1233,12 @@ app.whenReady().then(() => {
         supabaseUrl: account?.config?.url || '',
         supabaseAnonKey: account?.config?.key || '',
       });
-      setPrefs({ storageMode: 'remote', storageUrl: targetUrl, storageKey: res.ownerKey });
+      await setPrefs({ storageMode: 'remote', storageUrl: targetUrl, storageKey: res.ownerKey });
+      send('prefs:updated', prefs);
+      await account?.setClaimedServer?.({
+        url: targetUrl,
+        name: res.config?.serverName || serverName || '',
+      });
       return { ok: true, ...res };
     } catch (err) {
       return { ok: false, message: err.message || 'Could not claim server.' };
@@ -1489,7 +1522,11 @@ app.whenReady().then(() => {
   devices = createDevices({
     dataDir: userData,
     getClient: () => account?.client,
-    onChange: (list) => send('devices:status', list),
+    onChange: (list) => {
+      send('devices:status', list);
+      const peerServerUrl = list?.devices?.find((d) => d.claimedServerUrl)?.claimedServerUrl;
+      if (peerServerUrl) maybeAutoConnectClaimedServer(peerServerUrl);
+    },
     onSignal: (message) => send('devices:signal', message),
   });
   devices.update({
@@ -1533,6 +1570,12 @@ app.whenReady().then(() => {
       if (next.state === 'signed-in' || next.state === 'new-password') {
         library.start(next.user.id);
         devices.start(next.user.id);
+        if (next.user?.claimedServerUrl) {
+          maybeAutoConnectClaimedServer(next.user.claimedServerUrl);
+        } else if (prefs.storageMode === 'remote' && prefs.storageUrl && prefs.storageKey) {
+          // If this copy already owns the server, persist it to account metadata for all devices.
+          tryAccountOwnerUnlock(prefs.storageUrl, { silent: true });
+        }
       } else if (next.state !== 'loading') {
         library.stop();
         devices.stop();
