@@ -6643,21 +6643,25 @@ async function refreshFriendsDialog() {
     }),
   );
   if (selectedFriend && friends.some((f) => f.userId === selectedFriend.userId)) {
-    await loadFriendClasses(selectedFriend);
+    await loadFriendClasses(selectedFriend, { quiet: true });
   }
 }
 
-async function loadFriendClasses(friend) {
+// `quiet`: the list is being refreshed, so their classes stay up while they reload,
+// and the dialog doesn't scroll.
+async function loadFriendClasses(friend, { quiet = false } = {}) {
   selectedFriend = friend;
   $('friends-problem').textContent = '';
   const wrap = $('friend-classes-wrap');
   wrap.hidden = false;
   $('friend-classes-heading').textContent = `${friend.displayName || friend.email}’s classes`;
   const list = $('friend-classes-list');
-  const loadingRow = el('li', 'friend-row');
-  loadingRow.append(el('span', 'friend-sub', 'Loading classes…'));
-  list.replaceChildren(loadingRow);
-  wrap.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+  if (!quiet) {
+    const loadingRow = el('li', 'friend-row');
+    loadingRow.append(el('span', 'friend-sub', 'Loading classes…'));
+    list.replaceChildren(loadingRow);
+    wrap.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+  }
   const res = await window.tnt.friendClasses(friend.userId).catch((err) => ({ ok: false, classes: [], message: err.message }));
   if (selectedFriend?.userId !== friend.userId) return;
   if (!res?.ok) {

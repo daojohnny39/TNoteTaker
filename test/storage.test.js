@@ -708,6 +708,33 @@ test('sign-in challenges: 20 waiting per address', async () => {
   }
 });
 
+test('sign-in challenges behind a proxy on this computer: 20 waiting per address it names', async () => {
+  const dir = tempDir();
+  const server = createStorageServer({ rootDir: dir, tls: TLS, ownerKey: 'k-owner', claimedBy: 'owner' });
+  try {
+    const { port } = await server.listen(0, '127.0.0.1');
+    const https = require('node:https');
+    // The proxy adds the address it saw last; what the client wrote comes before it.
+    const ask = (forwardedFor) => new Promise((resolve, reject) => {
+      const req = https.request({
+        host: '127.0.0.1', port, path: '/v1/auth/challenge', method: 'POST', rejectUnauthorized: false,
+        headers: { 'X-Forwarded-For': forwardedFor },
+      }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      });
+      req.on('error', reject);
+      req.end();
+    });
+    for (let i = 0; i < 20; i++) assert.equal(await ask(`10.9.9.${i}, 203.0.113.7`), 200);
+    assert.equal(await ask('10.9.9.99, 203.0.113.7'), 429, 'one asker, whatever it wrote first');
+    assert.equal(await ask('203.0.113.8'), 200, 'everyone else still signs in');
+  } finally {
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('after a server says https only, nothing more goes to its http address', async () => {
   const dir = tempDir();
   const server = createStorageServer({ rootDir: dir, tls: TLS, httpsOnly: true, ownerKey: 'k-owner', claimedBy: 'owner' });
@@ -763,13 +790,75 @@ test('no sign-in over plain http: a server’s name there is whatever the reques
   }
 });
 
-test('sign-in works behind a CA-trusted TLS reverse proxy via publicUrl, while rejecting spoofed origins and pinned relays', async () => {
+// What a device signs to sign in (storage.js loginMessage), for an app that does it by hand.
+const loginText = (server, nonce, userId) => `tnt-login\n${server}\n${nonce}\n${userId}`;
+
+// One https call to 127.0.0.1:`port` with any Host, as an older app or a relay would make it.
+function rawPost(port, pathname, body, host) {
+  const https = require('node:https');
+  return new Promise((resolve, reject) => {
+    const data = JSON.stringify(body);
+    const req = https.request({
+      host: '127.0.0.1', port, path: pathname, method: 'POST', rejectUnauthorized: false, agent: false,
+      headers: { Host: host, 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(data) },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, json: JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') }));
+    });
+    req.on('error', reject);
+    req.end(data);
+  });
+}
+
+// The computer trusting `cert` (as if from an authority), for the length of `fn`.
+async function trusting(cert, fn, { keepAlive = false } = {}) {
+  const https = require('node:https');
+  const before = https.globalAgent;
+  https.globalAgent = new https.Agent({ ca: cert, checkServerIdentity: () => undefined, keepAlive });
+  try {
+    return await fn(https.globalAgent);
+  } finally {
+    https.globalAgent.destroy();
+    https.globalAgent = before;
+  }
+}
+
+test('a server with its own certificate and a public address still takes pinned sign-ins, from this app and older ones', async () => {
+  const dir = tempDir();
+  const server = createStorageServer({ rootDir: dir, tls: TLS, httpsOnly: true, ownerKey: 'k-owner', claimedBy: 'owner' });
+  try {
+    const { port } = await server.listen(0, '127.0.0.1');
+    const url = `https://127.0.0.1:${port}`;
+    // As with `node src/server.js --public-url https://<the address friends use>`.
+    server.updateConfig({ publicUrl: url });
+    const sam = friendDevice('u-sam');
+    await createRemoteStore(url, { token: 'k-owner', pin: PIN }).syncFriends([sam.entry]);
+    assert.ok(await sam.signIn(createRemoteStore(url, { pin: PIN })));
+    // An app from before public addresses signs `server` and doesn't say which it signed.
+    const { json: challenge } = await rawPost(port, '/v1/auth/challenge', {}, `127.0.0.1:${port}`);
+    assert.equal(challenge.server, `sha256:${PIN}`);
+    assert.equal(challenge.publicUrl, url);
+    const login = await rawPost(port, '/v1/auth/login', {
+      userId: 'u-sam',
+      publicKey: sam.key.publicKey,
+      nonce: challenge.nonce,
+      signature: signWithDevice(sam.key.privateKey, loginText(challenge.server, challenge.nonce, 'u-sam')),
+    }, `127.0.0.1:${port}`);
+    assert.equal(login.status, 200);
+    assert.ok(login.json.token);
+  } finally {
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('sign-in behind a proxy that adds TLS (its own certificate, from an authority) goes by the public address', async () => {
   const https = require('node:https');
   const dir = tempDir();
   const proxyCert = makeCertificate();
   const proxyPin = fingerprintOf(proxyCert.cert);
   const backend = createStorageServer({ rootDir: dir, tls: TLS, httpsOnly: true, ownerKey: 'k-owner', claimedBy: 'owner' });
-  const prevAgent = https.globalAgent;
   const upstreamAgent = new https.Agent({ ca: TLS.cert, checkServerIdentity: () => undefined });
   let proxy;
   try {
@@ -778,17 +867,14 @@ test('sign-in works behind a CA-trusted TLS reverse proxy via publicUrl, while r
     const sam = friendDevice('u-sam');
     await createRemoteStore(backendUrl, { token: 'k-owner', pin: PIN }).syncFriends([sam.entry]);
 
-    // Front proxy terminates TLS with a different certificate (simulating Cloudflare/Apache),
-    // forwarding Host to the backend over HTTPS.
+    // The proxy (Cloudflare, Apache, nginx) answers with its own certificate. Like
+    // nginx by default, it names the server's own address as Host, not the public one.
     proxy = https.createServer({ cert: proxyCert.cert, key: proxyCert.key }, (req, res) => {
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
       req.on('end', () => {
-        const up = https.request(`${backendUrl}${req.url}`, {
-          method: req.method,
-          headers: { ...req.headers, host: req.headers.host },
-          agent: upstreamAgent,
-        }, (upRes) => {
+        const headers = { ...req.headers, host: `127.0.0.1:${backendPort}` };
+        const up = https.request(`${backendUrl}${req.url}`, { method: req.method, headers, agent: upstreamAgent }, (upRes) => {
           res.writeHead(upRes.statusCode || 502, upRes.headers);
           upRes.pipe(res);
         });
@@ -800,32 +886,111 @@ test('sign-in works behind a CA-trusted TLS reverse proxy via publicUrl, while r
       });
     });
     await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
-    const proxyOrigin = `https://127.0.0.1:${proxy.address().port}`;
-    backend.updateConfig({ publicUrl: proxyOrigin });
+    const proxyUrl = `https://127.0.0.1:${proxy.address().port}`;
+    backend.updateConfig({ publicUrl: proxyUrl });
 
-    // Trust proxy's cert via globalAgent (simulating system CA trust with no pin).
-    https.globalAgent = new https.Agent({ ca: proxyCert.cert, checkServerIdentity: () => undefined });
-    const proxiedStore = createRemoteStore(proxyOrigin);
-    const token = await sam.signIn(proxiedStore);
-    assert.ok(token);
-    assert.equal((await createRemoteStore(proxyOrigin, { token }).classDirectory()).classes.length, 0);
+    await trusting(proxyCert.cert, async () => {
+      const token = await sam.signIn(createRemoteStore(proxyUrl));
+      assert.ok(token);
+      assert.equal((await createRemoteStore(proxyUrl, { token }).classDirectory()).classes.length, 0);
+      // Pinned, only the certificate counts: the proxy's isn't the server's.
+      await assert.rejects(() => sam.signIn(createRemoteStore(proxyUrl, { pin: proxyPin })), (err) => err.code === 'TNT_WRONG_SERVER');
+    });
 
-    // Pinned connections MUST still reject a challenge returning an origin instead of sha256:peerFingerprint.
-    await assert.rejects(
-      () => sam.signIn(createRemoteStore(proxyOrigin, { pin: proxyPin })),
-      (err) => err.code === 'TNT_WRONG_SERVER',
-    );
-
-    // Unpinned connections still reject when the server answers with a different origin (evil claiming another host).
-    backend.updateConfig({ publicUrl: 'https://someone-else.example' });
-    await assert.rejects(
-      () => sam.signIn(proxiedStore),
-      (err) => err.code === 'TNT_WRONG_SERVER',
-    );
+    // The server takes a signed address only when the challenge offered it: its own
+    // public address, not one the device names.
+    const here = `127.0.0.1:${backendPort}`;
+    const signed = (c, address) => ({
+      userId: 'u-sam',
+      publicKey: sam.key.publicKey,
+      nonce: c.nonce,
+      signature: signWithDevice(sam.key.privateKey, loginText(address, c.nonce, 'u-sam')),
+      server: address,
+    });
+    const offered = (await rawPost(backendPort, '/v1/auth/challenge', {}, here)).json;
+    assert.equal(offered.publicUrl, proxyUrl);
+    assert.equal((await rawPost(backendPort, '/v1/auth/login', signed(offered, 'https://someone-else.example'), here)).status, 403);
+    const again = (await rawPost(backendPort, '/v1/auth/challenge', {}, here)).json;
+    assert.equal((await rawPost(backendPort, '/v1/auth/login', signed(again, proxyUrl), here)).status, 200);
+    backend.updateConfig({ publicUrl: '' });
+    const none = (await rawPost(backendPort, '/v1/auth/challenge', {}, here)).json;
+    assert.equal(none.publicUrl, undefined);
+    assert.equal((await rawPost(backendPort, '/v1/auth/login', signed(none, proxyUrl), here)).status, 403);
   } finally {
-    https.globalAgent = prevAgent;
+    upstreamAgent.destroy();
     if (proxy) await new Promise((r) => proxy.close(r));
     await backend.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the app signs no other address: another host, another path on the same host, or any address when pinned', async () => {
+  const https = require('node:https');
+  const cert = makeCertificate();
+  let answer = {};
+  const logins = [];
+  const fake = https.createServer({ cert: cert.cert, key: cert.key }, (req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      if (req.url.endsWith('/v1/auth/login')) logins.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(req.url.endsWith('/v1/auth/challenge') ? answer : { token: 't-ok' }));
+    });
+  });
+  try {
+    await new Promise((r) => fake.listen(0, '127.0.0.1', r));
+    const origin = `https://127.0.0.1:${fake.address().port}`;
+    const signed = [];
+    const tryAs = (base, pin = '') => createRemoteStore(base, { pin }).signIn({
+      userId: 'u-sam',
+      publicKey: 'pk',
+      sign: (m) => {
+        signed.push(m);
+        return 'sig';
+      },
+    });
+    await trusting(cert.cert, async () => {
+      for (const [publicUrl, base, pin] of [
+        ['https://victim.example', `${origin}/bob`, ''],
+        [`${origin}/alice`, `${origin}/bob`, ''],
+        [origin, `${origin}/bob`, ''],
+        [`${origin}/bob`, `${origin}/bob`, fingerprintOf(cert.cert)],
+      ]) {
+        answer = { nonce: 'n1', server: 'sha256:someone-else', publicUrl };
+        await assert.rejects(() => tryAs(base, pin), (err) => err.code === 'TNT_WRONG_SERVER', `${publicUrl} for ${base}`);
+      }
+      assert.deepEqual(signed, [], 'nothing was signed');
+      // Its own address (however it was typed) is signed, and the login says so.
+      answer = { nonce: 'n2', server: 'sha256:someone-else', publicUrl: `${origin}/bob` };
+      assert.equal(await tryAs(`${origin.replace('https', 'HTTPS')}/bob/`), 't-ok');
+      assert.deepEqual(signed, [loginText(`${origin}/bob`, 'n2', 'u-sam')]);
+      assert.equal(logins.at(-1).server, `${origin}/bob`);
+    });
+  } finally {
+    await new Promise((r) => fake.close(r));
+  }
+});
+
+test('a sign-in sees the server’s certificate even after a resumed connection is left open', async () => {
+  const dir = tempDir();
+  const server = createStorageServer({ rootDir: dir, tls: TLS, tlsTrusted: true, httpsOnly: true, ownerKey: 'k-owner', claimedBy: 'owner' });
+  try {
+    const { port } = await server.listen(0, '127.0.0.1');
+    const url = `https://127.0.0.1:${port}`;
+    const sam = friendDevice('u-sam');
+    // An authority's certificate needs no pin; the computer's own agent keeps sockets open.
+    await trusting(TLS.cert, async (agent) => {
+      const owner = createRemoteStore(url, { token: 'k-owner' });
+      await owner.syncFriends([sam.entry]); // a full handshake; the agent keeps the session
+      for (const list of Object.values(agent.freeSockets)) for (const s of list) s.destroy();
+      await new Promise((r) => setTimeout(r, 50));
+      await owner.classDirectory(); // a new socket on the kept session, left open
+      assert.deepEqual(Object.values(agent.freeSockets).flat().map((s) => s.isSessionReused()), [true]);
+      assert.ok(await sam.signIn(createRemoteStore(url)));
+    }, { keepAlive: true });
+  } finally {
+    await server.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

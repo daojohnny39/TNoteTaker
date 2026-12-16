@@ -1452,6 +1452,97 @@ test('syncExternalStorage publishes non-hidden class directory headers to a pinn
   }
 });
 
+test('class names go out again to a new host (another address), not only the first one', async () => {
+  const { createStorageServer, createRemoteStore, makeDeviceKey, signWithDevice } = require('../src/storage.js');
+  const { makeCertificate, fingerprintOf } = require('../src/tls.js');
+  const friendKey = makeDeviceKey();
+  const hosts = [];
+  const dirs = [];
+  async function startHost(ownerKey) {
+    const tls = makeCertificate();
+    const dir = tempDir();
+    dirs.push(dir);
+    const server = createStorageServer({
+      rootDir: dir, tls, httpsOnly: true, claimedBy: USER, ownerKey, secret: `s-${ownerKey}`,
+      allowFriendSharedClasses: true, requireJoinApproval: true,
+    });
+    hosts.push(server);
+    const { port } = await server.listen(0, '127.0.0.1');
+    const info = { enabled: true, url: `https://127.0.0.1:${port}`, ownerKey, pin: fingerprintOf(tls.cert), sharePolicy: 'shared-classes' };
+    await createRemoteStore(info.url, { token: ownerKey, pin: info.pin }).syncFriends([
+      { userId: OTHER, displayName: 'Friend', keys: [friendKey.publicKey] },
+    ]);
+    return info;
+  }
+  const namesOn = async (info) => {
+    const token = await createRemoteStore(info.url, { pin: info.pin }).signIn({
+      userId: OTHER,
+      publicKey: friendKey.publicKey,
+      sign: (m) => signWithDevice(friendKey.privateKey, m),
+    });
+    return (await createRemoteStore(info.url, { token, pin: info.pin }).classDirectory()).classes.map((c) => c.name);
+  };
+  const libDir = tempDir();
+  try {
+    const first = await startHost('k-first');
+    const second = await startHost('k-second');
+    let host = first;
+    const account = fakeAccount();
+    const timers = fakeTimers();
+    const lib = createLibrary({
+      dataDir: libDir,
+      getClient: () => account.client,
+      getAuthor: () => ({ name: 'Owner' }),
+      getHostInfo: () => host,
+      timers,
+    });
+    const settle = async () => {
+      for (let i = 0; i < 40; i++) {
+        await timers.flush();
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+    lib.start(USER);
+    lib.addClass({ id: id(1), name: 'Physics', color: 'sage' });
+    lib.refresh();
+    await settle();
+    assert.deepEqual(await namesOn(first), ['Physics']);
+    host = second; // the host came back on another address, or you moved to another one
+    lib.refresh();
+    await settle();
+    assert.deepEqual(await namesOn(second), ['Physics']);
+    lib.stop();
+  } finally {
+    await Promise.all(hosts.map((h) => h.close()));
+    for (const d of [...dirs, libDir]) fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('a class published to a directory by an older version keeps its id when shared', async () => {
+  const dir = tempDir();
+  try {
+    const account = fakeAccount();
+    const make = () => createLibrary({ dataDir: dir, getClient: () => account.client, getAuthor: () => ({ name: 'Owner' }), timers: fakeTimers() });
+    let lib = make();
+    lib.start(USER);
+    lib.addClass({ id: id(1), name: 'Physics', color: 'sage' });
+    lib.stop();
+    // Before directories were kept per server, a published class said `publishedDir: true`.
+    const file = path.join(dir, USER.toLowerCase(), 'index.json');
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    saved.classes[id(1)].publishedDir = true;
+    fs.writeFileSync(file, JSON.stringify(saved));
+    lib = make();
+    lib.start(USER);
+    await lib.shareClass(id(1));
+    // Friends who saw it in the directory asked to join by that id.
+    assert.equal(lib.status().classes.find((c) => c.id === id(1)).shareId, id(1));
+    lib.stop();
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Last, so it sees every query the tests above made.
 test('every query names only tables and columns that supabase/setup.sql makes', () => {
   assert.deepEqual([...strays], []);
