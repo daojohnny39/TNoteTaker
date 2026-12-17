@@ -1,5 +1,5 @@
-// Downloads whisper-server (whisper.cpp) into bin/, and the Whisper model and the
-// voice model (which tells speakers apart) into models/.
+// Downloads whisper-server (whisper.cpp) and Google's Antigravity CLI into bin/, and the
+// Whisper model and the voice model (which tells speakers apart) into models/.
 //
 //   npm run setup              picks the NVIDIA GPU build if an NVIDIA card is found, else CPU
 //   npm run setup -- --cpu     force the CPU build (~9 MB, runs on any x64 Windows PC)
@@ -17,6 +17,9 @@ import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+
+const agy = createRequire(import.meta.url)('../src/agy.js');
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const BIN_DIR = path.join(ROOT, 'bin');
@@ -63,6 +66,7 @@ async function main() {
   await setupServer();
   await setupModel(MODEL);
   await setupModel(VOICE_MODEL);
+  await setupAgy();
   console.log('\nDone. Start the app with: npm start');
   if (process.platform === 'darwin') console.log('Or install it as a Mac app with: npm run mac-app');
   if (process.platform === 'linux') console.log('Or add a desktop launcher with: npm run linux-app');
@@ -184,6 +188,37 @@ async function setupModel({ file, url, sha256 }) {
   await mkdir(MODELS_DIR, { recursive: true });
   await download(url, dest, sha256);
   console.log(`Model: models/${file}`);
+}
+
+// npm install (its postinstall script) usually got it already. Only the Antigravity
+// account needs it, so setup goes on without it; the app tries again at sign-in.
+async function setupAgy() {
+  const own = agy.findInstalled();
+  if (own) {
+    console.log(`Antigravity CLI: the app uses yours, ${own}`);
+    return;
+  }
+  if (!agy.buildFor()) {
+    console.log(`Antigravity CLI: Google has no build for this computer (${agy.platformKey()}), so the Antigravity account needs agy installed from https://antigravity.google.`);
+    return;
+  }
+  let lastPrint = 0;
+  let printed = false;
+  try {
+    const bin = await agy.ensure({
+      onProgress: ({ received, total }) => {
+        if (Date.now() - lastPrint < 500) return;
+        lastPrint = Date.now();
+        printed = true;
+        printProgress('Antigravity CLI', received, total);
+      },
+    });
+    if (printed) process.stdout.write('\n');
+    console.log(`Antigravity CLI: ${path.relative(ROOT, bin)}`);
+  } catch (err) {
+    if (printed) process.stdout.write('\n');
+    console.log(`Warning: the Antigravity CLI didn't download (${err.message}). Everything else works; run npm run setup again later, or sign in to Antigravity in the app, which tries again.`);
+  }
 }
 
 async function download(url, dest, sha256) {

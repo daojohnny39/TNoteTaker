@@ -371,10 +371,12 @@ test('Antigravity falls back to agy usage when an older CLI rejects login --stat
   assert.equal(aiSignedIn.status().antigravity.state, 'signed-in');
   assert.equal(aiSignedIn.status().antigravity.account, 'alice@example.com');
 
+  // The student's own agy, which `agy update` couldn't update.
   const oldAgySignedOut = {
     ...oldAgySignedIn,
     statusFallback: ['-e', 'console.error("Error: Please sign in to view account usage."); process.exit(1);'],
     signIn: () => oldAgySignedIn.status,
+    update: ['-e', 'process.exit(1)'],
   };
   const aiSignedOut = createAi({ dataDir: dir, openExternal: async () => {}, programs: { antigravity: oldAgySignedOut } });
   await aiSignedOut.refresh('antigravity');
@@ -387,6 +389,14 @@ test('Antigravity falls back to agy usage when an older CLI rejects login --stat
   await new Promise((r) => setTimeout(r, 10));
   assert.match(aiSignedOut.status().antigravity.message, /agy update/i);
 
+  // The copy TNoteTaker downloaded doesn't update itself: the app has to be updated.
+  const bundledSignedOut = createAi({ dataDir: dir, openExternal: async () => {}, programs: { antigravity: { ...oldAgySignedOut, update: null } } });
+  await bundledSignedOut.refresh('antigravity');
+  bundledSignedOut.signIn('antigravity');
+  for (let i = 0; i < 40 && !bundledSignedOut.status().antigravity.message; i++) await new Promise((r) => setTimeout(r, 25));
+  assert.match(bundledSignedOut.status().antigravity.message, /came with TNoteTaker.*Update TNoteTaker/);
+
   aiSignedIn.stopAll();
   aiSignedOut.stopAll();
+  bundledSignedOut.stopAll();
 });

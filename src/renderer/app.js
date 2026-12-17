@@ -3672,8 +3672,8 @@ function accountCard({ id, otherSignIns }) {
 
   card.main.addEventListener('click', () => {
     const { state } = card.account || {};
-    if (state === 'signed-out') accountAction(() => window.tnt.signIn(id));
-    else if (state === 'signing-in') accountAction(() => window.tnt.cancelSignIn(id));
+    if (state === 'signed-out' || downloadsAtSignIn(card.account)) accountAction(() => window.tnt.signIn(id));
+    else if (state === 'signing-in' || state === 'downloading') accountAction(() => window.tnt.cancelSignIn(id));
     else if (state === 'signed-in') accountAction(() => window.tnt.signOut(id));
     else if (state === 'error') accountAction(() => window.tnt.refreshAi());
   });
@@ -3702,10 +3702,18 @@ async function accountAction(request) {
   }
 }
 
+// Antigravity's program isn't on this computer yet: Sign in downloads it first (ai.js).
+const downloadsAtSignIn = (account) => account?.state === 'missing' && account.downloadSize > 0;
+
 function accountLine(account) {
   const { state, modelName } = account;
   if (state === 'checking') return 'Checking…';
-  if (state === 'signed-out') return `Not signed in. Notes would use ${modelName}.`;
+  if (state === 'signed-out' || downloadsAtSignIn(account)) return `Not signed in. Notes would use ${modelName}.`;
+  if (state === 'downloading') {
+    const { received, total } = account.download || {};
+    const size = total ? ` ${LibraryCore.formatBytes(received)} of ${LibraryCore.formatBytes(total)}` : '';
+    return `Downloading the ${account.name} CLI…${size}`;
+  }
   if (state === 'signing-in') return 'Finish signing in on the page that opened in your browser.';
   if (state === 'signing-out') return 'Signing out…';
   if (state === 'signed-in') {
@@ -3720,6 +3728,9 @@ function accountLine(account) {
 function accountNote(account) {
   const { message, test, modelName } = account;
   if (message) return { text: message, kind: 'warn' };
+  if (downloadsAtSignIn(account)) {
+    return { text: `Signing in downloads Google’s ${account.name} CLI first (about ${LibraryCore.formatBytes(account.downloadSize)}).`, kind: '' };
+  }
   if (test.state === 'running') return { text: `Asking ${modelName}…`, kind: '' };
   if (test.state === 'ok') return { text: `${modelName} answered in ${(test.ms / 1000).toFixed(1)} s: “${test.text}”`, kind: 'ok' };
   if (test.state === 'error') return { text: `Test failed: ${test.message}`, kind: 'warn' };
@@ -3728,6 +3739,7 @@ function accountNote(account) {
 
 const MAIN_BUTTON = {
   'signed-out': { label: 'Sign in', primary: true },
+  downloading: { label: 'Cancel' },
   'signing-in': { label: 'Cancel' },
   'signed-in': { label: 'Sign out' },
   error: { label: 'Try again' },
@@ -3742,7 +3754,7 @@ function renderAccount(account) {
   card.name.textContent = account.name;
   card.line.textContent = accountLine(account);
 
-  const main = MAIN_BUTTON[account.state];
+  const main = MAIN_BUTTON[downloadsAtSignIn(account) ? 'signed-out' : account.state];
   card.main.hidden = !main;
   if (main) {
     card.main.textContent = main.label;

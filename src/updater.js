@@ -3,15 +3,17 @@
 // Self-update from GitHub. The app runs from a git clone and follows the branch
 // that clone is on: main, or a test branch picked in Settings. An update is a
 // fast-forward of that branch to its copy on GitHub, plus `npm install` when the
-// packages changed. main.js restarts the app afterwards.
+// packages changed (or the Antigravity CLI it downloads). main.js restarts the app afterwards.
 
 const { execFile } = require('node:child_process');
 
 const REMOTE = 'origin';
 const DEFAULT_BRANCH = 'main';
 const LISTED_COMMITS = 10;
-const PACKAGE_FILES = ['package.json', 'package-lock.json'];
+// src/agy.js pins the Antigravity CLI that npm install downloads (scripts/get-agy.js).
+const PACKAGE_FILES = ['package.json', 'package-lock.json', 'src/agy.js'];
 const IS_WINDOWS = process.platform === 'win32';
+const NPM_TIMEOUT = 10 * 60_000;
 
 const remoteRef = (branch) => `refs/remotes/${REMOTE}/${branch}`;
 // `+` lets the local copy follow a branch that was force-pushed on GitHub.
@@ -83,8 +85,15 @@ function createUpdater({ root, updatedFrom, switched, onChange }) {
   const git = (args, timeout = 30_000) =>
     run('git', args, { cwd: root, timeout, env: { GIT_TERMINAL_PROMPT: '0', GCM_INTERACTIVE: 'never' } });
 
-  // `npm` is a .cmd script on Windows, which Node only runs through a shell.
-  const npm = (args) => run(IS_WINDOWS ? 'npm.cmd' : 'npm', args, { cwd: root, timeout: 10 * 60_000, shell: IS_WINDOWS });
+  // `npm` is a .cmd script on Windows, which Node only runs through a shell. TNT_NPM_DEADLINE
+  // tells the postinstall script (scripts/get-agy.js) when this gives up on npm.
+  const npm = (args) =>
+    run(IS_WINDOWS ? 'npm.cmd' : 'npm', args, {
+      cwd: root,
+      timeout: NPM_TIMEOUT,
+      shell: IS_WINDOWS,
+      env: { TNT_NPM_DEADLINE: String(Date.now() + NPM_TIMEOUT) },
+    });
 
   function set(patch) {
     status = { ...status, ...patch };
