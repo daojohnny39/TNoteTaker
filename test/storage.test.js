@@ -1078,6 +1078,7 @@ test('a built-in server follows the signed-in account, and only a stand-in id ha
     assert.equal(server.state().claimedBy, 'u-alice');
     server.updateConfig({ claimedBy: 'u-bob', adoptFrom: ['stand-in-0001'] });
     assert.equal(server.state().claimedBy, 'u-bob');
+    assert.equal(server.state().users['u-bob'].displayName, 'Owner', "not Alice's name");
     assert.equal(server.state().classes['alice-class'].ownerId, 'u-alice');
   } finally {
     await server.close();

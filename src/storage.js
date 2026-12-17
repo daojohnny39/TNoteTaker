@@ -1733,8 +1733,10 @@ function createStorageServer(options = {}) {
           .filter((v) => v && v !== owner));
         const before = state.claimedBy;
         state.claimedBy = owner;
-        if (typeof next.ownerName === 'string' && next.ownerName.trim()) state.ownerName = next.ownerName.trim().slice(0, 60);
+        const named = typeof next.ownerName === 'string' && next.ownerName.trim();
+        if (named) state.ownerName = named.slice(0, 60);
         if (before && before !== owner && !standIns.has(before)) {
+          if (!named) state.ownerName = 'Owner'; // (not the last account's name)
           // Another account owned it: its friends aren't this one's. They're out, sessions
           // and all, until this account's app sends its own friends.
           for (const [id, u] of Object.entries(state.users)) if (u?.role === 'member') delete state.users[id];
