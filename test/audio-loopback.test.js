@@ -155,7 +155,8 @@ test('createAudioLoopback streams aligned PCM, stops cleanly, and uses display m
   assert.deepEqual(listed.outputs, [{ id: 'headphones', label: 'Headphones' }]);
 
   const started = await linuxCtl.start('headphones');
-  assert.deepEqual(started, { ok: true, mode: 'pipewire' });
+  assert.equal(Number.isInteger(started.session), true);
+  assert.deepEqual(started, { ok: true, mode: 'pipewire', session: started.session });
   assert.equal(spawnedSpec.command, 'pw-record');
   assert.ok(spawnedSpec.args.includes('headphones'));
 
@@ -172,5 +173,101 @@ test('createAudioLoopback streams aligned PCM, stops cleanly, and uses display m
 
   const winCtl = createAudioLoopback({ platform: 'win32' });
   assert.equal((await winCtl.listOutputs()).perDevice, false);
-  assert.deepEqual(await winCtl.start(''), { ok: true, mode: 'display' });
+  const display = await winCtl.start('');
+  assert.deepEqual(display, { ok: true, mode: 'display', session: display.session });
+});
+
+test('createAudioLoopback: a late stop for a replaced capture leaves the newer one running', async () => {
+  const children = [];
+  const ctl = createAudioLoopback({
+    platform: 'linux',
+    hasCommand: (c) => c === 'pw-record' || c === 'pw-dump',
+    spawn: () => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.killedWith = null;
+      child.kill = (sig) => {
+        if (!child.killedWith) child.killedWith = sig;
+      };
+      children.push(child);
+      return child;
+    },
+  });
+  const first = await ctl.start('');
+  const second = await ctl.start('');
+  assert.equal(children[0].killedWith, 'SIGTERM', 'starting again stops the first capture');
+  assert.equal(ctl.stop(first.session), false, 'the first one was already replaced');
+  assert.equal(children[1].killedWith, null, 'so the second keeps running');
+  assert.equal(ctl.stop(second.session), true);
+  assert.equal(children[1].killedWith, 'SIGTERM');
+  assert.equal(ctl.stop(second.session), false, 'stopping twice does nothing the second time');
+  // A stop with no session (the window reloading, the app quitting) stops whatever runs.
+  await ctl.start('');
+  assert.equal(ctl.stop(), true);
+  assert.equal(children[2].killedWith, 'SIGTERM');
+});
+
+test('createAudioLoopback: nothing from a stopped capture reaches the page', async () => {
+  const data = [];
+  const errors = [];
+  let child;
+  const ctl = createAudioLoopback({
+    platform: 'linux',
+    hasCommand: (c) => c === 'pw-record' || c === 'pw-dump',
+    spawn: () => {
+      child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => {};
+      return child;
+    },
+    onData: (pcm) => data.push(pcm),
+    onError: (msg) => errors.push(msg),
+  });
+  const { session } = await ctl.start('');
+  ctl.stop(session);
+  child.stdout.emit('data', Buffer.from([1, 2, 3, 4]));
+  child.emit('close', 1);
+  child.emit('error', new Error('gone'));
+  assert.deepEqual(data, []);
+  assert.deepEqual(errors, []);
+});
+
+test('createAudioLoopback: a start replaced while it looks up the default output starts nothing', async () => {
+  const pending = [];
+  const spawned = [];
+  const ctl = createAudioLoopback({
+    platform: 'linux',
+    hasCommand: (c) => c === 'parec' || c === 'pactl',
+    execFile: (_cmd, _args, _opts, cb) => {
+      const n = pending.length;
+      pending.push(() => cb(null, `sink-${n}\n`));
+    },
+    spawn: (command, args) => {
+      const child = new EventEmitter();
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      child.kill = () => {};
+      spawned.push(args);
+      return child;
+    },
+  });
+  const first = ctl.start('');
+  const second = ctl.start('');
+  pending[0]();
+  assert.deepEqual(await first, { ok: false, cancelled: true });
+  pending[1]();
+  const res = await second;
+  assert.equal(res.ok, true);
+  assert.equal(spawned.length, 1, 'only the newer start runs parec');
+  assert.ok(spawned[0].includes('sink-1.monitor'), 'on the default output it looked up');
+});
+
+test('createAudioLoopback: macOS says audio out is unavailable (not tried there yet)', async () => {
+  const ctl = createAudioLoopback({ platform: 'darwin' });
+  assert.deepEqual(await ctl.listOutputs(), { ok: true, supported: false, perDevice: false, mode: 'unsupported', outputs: [] });
+  const res = await ctl.start('');
+  assert.equal(res.ok, false);
+  assert.equal(res.mode, 'unsupported');
 });

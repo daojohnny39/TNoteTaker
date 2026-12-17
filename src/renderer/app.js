@@ -167,6 +167,7 @@ class AudioInput {
     this.loopbackSource = null;
     this.loopbackStream = null;
     this.loopbackActive = false;
+    this.loopbackSession = null; // the main process's capture, so only this one is stopped
     this.micRequest = 0; // bumped by stop() and each open, so a late microphone is let go
   }
 
@@ -222,7 +223,8 @@ class AudioInput {
     }
 
     // Mix microphone and audio output through a peak limiter so overlapping speech
-    // doesn't clip while normal single-speaker volume stays untouched.
+    // doesn't clip. (Chromium's compressor adds a little makeup gain, so the mic
+    // goes straight to the collector again whenever audio out isn't there.)
     const limiter = this.ctx.createDynamicsCompressor();
     limiter.threshold.value = -3;
     limiter.knee.value = 3;
@@ -232,29 +234,56 @@ class AudioInput {
     limiter.connect(this.collector);
     this.limiter = limiter;
     this.source.connect(limiter);
+    const micOnly = (message) => {
+      if (request !== this.micRequest || this.limiter !== limiter) return;
+      this.dropLoopback();
+      this.source.disconnect();
+      this.source.connect(this.collector);
+      limiter.disconnect();
+      this.limiter = null;
+      onLoopbackWarning?.(message);
+    };
 
+    let started = null;
     try {
-      const started = await window.tnt.startAudioLoopback(audioOutId || '');
+      started = await window.tnt.startAudioLoopback(audioOutId || '');
       if (request !== this.micRequest) {
-        if (started?.ok) window.tnt.stopAudioLoopback().catch(() => {});
+        // A newer capture may be running by now: stop only the one this call started.
+        if (started?.ok) window.tnt.stopAudioLoopback(started.session).catch(() => {});
         return false;
       }
-      if (started?.mode === 'display') {
-        const displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+      if (started?.ok) this.loopbackSession = started.session ?? null;
+      if (started?.ok && started.mode === 'display') {
+        let displayStream;
+        try {
+          displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+        } finally {
+          // The main process lets one screen-and-audio request through, and only while
+          // this one asks: closed again whatever happened.
+          window.tnt.stopAudioLoopback(started.session).catch(() => {});
+          if (this.loopbackSession === started.session) this.loopbackSession = null;
+        }
         for (const track of displayStream.getVideoTracks()) track.stop();
         if (request !== this.micRequest) {
           for (const track of displayStream.getTracks()) track.stop();
           return false;
         }
-        const audioTracks = displayStream.getAudioTracks();
+        // macOS hands over an audio track that has already ended when it wasn't allowed
+        // to record the computer's audio, and says nothing else.
+        const audioTracks = displayStream.getAudioTracks().filter((track) => track.readyState === 'live');
         if (!audioTracks.length) {
           for (const track of displayStream.getTracks()) track.stop();
-          onLoopbackWarning?.('Audio output wasn’t shared; recording microphone only.');
+          micOnly('Audio out wasn’t shared, so this records the microphone only.');
           return true;
         }
         this.loopbackStream = displayStream;
         this.loopbackSource = this.ctx.createMediaStreamSource(new MediaStream(audioTracks));
         this.loopbackSource.connect(limiter);
+        for (const track of audioTracks) {
+          track.addEventListener('ended', () => {
+            if (this.loopbackStream === displayStream) micOnly('Audio out stopped, so this records the microphone only.');
+          });
+        }
         return true;
       }
       if (started?.ok) {
@@ -268,12 +297,34 @@ class AudioInput {
         this.loopbackActive = true;
         return true;
       }
-      onLoopbackWarning?.(started?.error || 'Couldn’t capture audio output; recording microphone only.');
+      micOnly(started?.error || 'Couldn’t capture audio out, so this records the microphone only.');
     } catch (err) {
       if (request !== this.micRequest) return false;
-      onLoopbackWarning?.(`Couldn’t capture audio output (${err.message}); recording microphone only.`);
+      micOnly(`Couldn’t capture audio out (${err.message}), so this records the microphone only.`);
     }
     return true;
+  }
+
+  // Lets go of audio out (its stream, its worklet, the main process's capture).
+  dropLoopback() {
+    if (this.loopbackNode) {
+      this.loopbackNode.port.postMessage('clear');
+      this.loopbackNode.disconnect();
+      this.loopbackNode = null;
+    }
+    if (this.loopbackSource) {
+      this.loopbackSource.disconnect();
+      this.loopbackSource = null;
+    }
+    if (this.loopbackStream) {
+      for (const track of this.loopbackStream.getTracks()) track.stop();
+      this.loopbackStream = null;
+    }
+    this.loopbackActive = false;
+    if (this.loopbackSession !== null) {
+      window.tnt.stopAudioLoopback(this.loopbackSession).catch(() => {});
+      this.loopbackSession = null;
+    }
   }
 
   startMic(deviceId) {
@@ -333,26 +384,10 @@ class AudioInput {
       for (const track of this.stream.getTracks()) track.stop();
       this.stream = null;
     }
-    if (this.loopbackNode) {
-      this.loopbackNode.port.postMessage('clear');
-      this.loopbackNode.disconnect();
-      this.loopbackNode = null;
-    }
-    if (this.loopbackSource) {
-      this.loopbackSource.disconnect();
-      this.loopbackSource = null;
-    }
-    if (this.loopbackStream) {
-      for (const track of this.loopbackStream.getTracks()) track.stop();
-      this.loopbackStream = null;
-    }
+    this.dropLoopback();
     if (this.limiter) {
       this.limiter.disconnect();
       this.limiter = null;
-    }
-    if (this.loopbackActive) {
-      this.loopbackActive = false;
-      window.tnt.stopAudioLoopback().catch(() => {});
     }
   }
 }
@@ -1858,14 +1893,17 @@ function fileEnded() {
   });
 }
 
-const effectiveAudioOut = () => advanced() && Boolean(prefs.captureAudioOut);
-let audioOutputsState = { perDevice: false, mode: 'display', outputs: [] };
+// (Not on macOS yet: see src/audio-loopback.js.)
+let audioOutputsState = { supported: !/Mac/.test(navigator.platform), perDevice: false, mode: 'display', outputs: [] };
+const audioOutSupported = () => audioOutputsState.supported !== false;
+const effectiveAudioOut = () => advanced() && Boolean(prefs.captureAudioOut) && audioOutSupported();
 
 function currentAudioConfig() {
   return {
-    micId: micSelect.value || prefs.micId || '',
+    // What the select shows: a saved device that isn't plugged in shows (and opens) the default.
+    micId: micSelect.value,
     includeAudioOut: effectiveAudioOut(),
-    audioOutId: audioOutSelect.value || prefs.audioOutId || '',
+    audioOutId: audioOutSelect.value,
     onLoopbackWarning: (msg) => showNotice(msg, 'info'),
   };
 }
@@ -1879,14 +1917,15 @@ function renderAudioPrefs() {
   syncSelectValue(micSelect, prefs.micId || '');
   syncSelectValue(dockMicSelect, prefs.micId || '');
   audioOutToggle.checked = Boolean(prefs.captureAudioOut);
-  audioOutWrap.hidden = !prefs.captureAudioOut;
+  audioOutToggle.closest('.audio-out-row').hidden = !audioOutSupported();
+  audioOutWrap.hidden = !prefs.captureAudioOut || !audioOutSupported();
   syncSelectValue(audioOutSelect, prefs.audioOutId || '');
   syncSelectValue(dockAudioOutSelect, prefs.audioOutId || '');
 
   const showDock = mode !== 'file';
   dockInputs.hidden = !showDock;
   const adv = advanced();
-  dockAudioOutWrap.hidden = !adv || !showDock;
+  dockAudioOutWrap.hidden = !adv || !showDock || !audioOutSupported();
   const on = effectiveAudioOut();
   dockAudioOutBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
   dockAudioOutBtn.title = on
@@ -1912,8 +1951,8 @@ async function refreshMics() {
 }
 
 async function refreshAudioOutputs() {
-  const info = await window.tnt.listAudioOutputs().catch(() => ({ perDevice: false, mode: 'display', outputs: [] }));
-  audioOutputsState = info || { perDevice: false, mode: 'display', outputs: [] };
+  const info = await window.tnt.listAudioOutputs().catch(() => null);
+  audioOutputsState = { ...audioOutputsState, ...(info || {}) };
   const outputs = Array.isArray(audioOutputsState.outputs) ? audioOutputsState.outputs : [];
   if (audioOutputsState.perDevice) {
     const buildOptions = () => [

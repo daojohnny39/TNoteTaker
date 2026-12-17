@@ -1,8 +1,13 @@
 'use strict';
 
 // System/output audio loopback capture helpers (Linux PipeWire/PulseAudio +
-// desktop loopback fallback on Windows/macOS). Kept pure/injectable so all
-// parsing and stream alignment logic is covered under Node tests.
+// desktop loopback on Windows). Kept pure/injectable so all parsing and stream
+// alignment logic is covered under Node tests.
+//
+// Not on macOS yet: there Chromium records the computer's audio only with Screen
+// Recording allowed, an NSAudioCaptureUsageDescription in the app's Info.plist
+// (scripts/mac-app.mjs adds it), and the System Audio Recording permission, and it
+// hands over a dead track when one is missing. Turn it on once it's been tried there.
 
 const { execFile: cpExecFile, spawn: cpSpawn } = require('node:child_process');
 const fs = require('node:fs');
@@ -152,11 +157,14 @@ function createAudioLoopback({
   let proc = null;
   let runId = 0;
 
-  function stop() {
+  // Stops the capture `session` (from start()), or whatever runs when none is given.
+  // Returns false, doing nothing, when that capture was already replaced.
+  function stop(session) {
+    if (session !== undefined && session !== runId) return false;
     runId++;
     const current = proc;
     proc = null;
-    if (!current) return;
+    if (!current) return true;
     try {
       current.kill('SIGTERM');
     } catch {
@@ -170,15 +178,18 @@ function createAudioLoopback({
       }
     }, 500);
     timer.unref?.();
+    return true;
   }
 
   function backendMode() {
     if (platform === 'linux') return detectLinuxAudioBackend(hasCommand);
+    if (platform === 'darwin') return 'unsupported';
     return 'display';
   }
 
   async function listOutputs() {
     const mode = backendMode();
+    if (mode === 'unsupported') return { ok: true, supported: false, perDevice: false, mode, outputs: [] };
     if (mode === 'pipewire') {
       try {
         const raw = await execText(execFile, 'pw-dump', []);
@@ -202,7 +213,8 @@ function createAudioLoopback({
     stop();
     const myRun = ++runId;
     const mode = backendMode();
-    if (mode === 'display') return { ok: true, mode: 'display' };
+    if (mode === 'unsupported') return { ok: false, mode, error: 'This computer can’t record audio out yet, so this records the microphone only.' };
+    if (mode === 'display') return { ok: true, mode: 'display', session: myRun };
 
     let defaultSink = '';
     if (mode === 'pulseaudio' && !deviceId) {
@@ -211,7 +223,7 @@ function createAudioLoopback({
     if (myRun !== runId) return { ok: false, cancelled: true };
 
     const spec = buildLoopbackSpawnSpec(mode, { deviceId: String(deviceId || '').trim(), defaultSink });
-    if (!spec) return { ok: true, mode: 'display' };
+    if (!spec) return { ok: true, mode: 'display', session: myRun };
 
     const child = spawn(spec.command, spec.args, { stdio: ['ignore', 'pipe', 'pipe'] });
     proc = child;
@@ -245,7 +257,7 @@ function createAudioLoopback({
       }
     });
 
-    return { ok: true, mode };
+    return { ok: true, mode, session: myRun };
   }
 
   return { listOutputs, start, stop };

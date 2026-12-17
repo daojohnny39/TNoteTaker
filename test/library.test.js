@@ -1771,6 +1771,54 @@ test('friends connect end-to-end across server-to-peer, peer-to-server, and peer
   }
 });
 
+test('letting a friend into a class gives a never-shared class the server it was asked on, and moves no other class', async () => {
+  const dir = tempDir();
+  try {
+    const account = fakeAccount();
+    // Nothing listens here: these syncs fail at once, which is all this test needs.
+    const host = { enabled: true, url: 'https://127.0.0.1:9', secret: 's-host', pin: 'sha256:host', sharePolicy: 'shared-classes' };
+    const remote = { kind: 'remote', origin: 'https://127.0.0.1:7' };
+    const make = () => createLibrary({
+      dataDir: dir,
+      getClient: () => account.client,
+      getStorage: () => remote,
+      getAuthor: () => ({ name: 'Owner' }),
+      getHostInfo: () => host,
+      timers: fakeTimers(),
+    });
+    let lib = make();
+    lib.start(USER);
+    for (const n of [1, 2, 3]) lib.addClass({ id: id(n), name: `Class ${n}`, color: 'sage' });
+    lib.stop();
+    // Class 3 was shared on the account's server before this computer ran a host.
+    const file = path.join(dir, USER.toLowerCase(), 'index.json');
+    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+    Object.assign(saved.classes[id(3)], { shareId: 'share-3', shareOwnerId: USER, shareUrl: remote.origin, shareToken: '' });
+    fs.writeFileSync(file, JSON.stringify(saved));
+    lib = make();
+    lib.start(USER);
+
+    assert.equal(await lib.ensureClassSharedByShareId(id(1), { serverUrl: `${host.url}/` }), true);
+    assert.equal(await lib.ensureClassSharedByShareId(id(2), { serverUrl: remote.origin }), true);
+    assert.equal(await lib.ensureClassSharedByShareId('share-3', { serverUrl: host.url }), true);
+    lib.stop();
+    const after = JSON.parse(fs.readFileSync(file, 'utf8')).classes;
+    // Asked on this computer's host: the class lives there now, with a token for it.
+    assert.equal(after[id(1)].shareId, id(1));
+    assert.equal(after[id(1)].shareUrl, host.url);
+    assert.ok(after[id(1)].shareToken);
+    // Asked on the account's server: it lives there, as before (no host address).
+    assert.equal(after[id(2)].shareId, id(2));
+    assert.equal(after[id(2)].shareUrl || '', '');
+    assert.equal(after[id(2)].shareToken || '', '');
+    // Already shared elsewhere: it stays where it is.
+    assert.equal(after[id(3)].shareUrl, remote.origin);
+    assert.equal(after[id(3)].shareToken || '', '');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Last, so it sees every query the tests above made.
 test('every query names only tables and columns that supabase/setup.sql makes', () => {
   assert.deepEqual([...strays], []);

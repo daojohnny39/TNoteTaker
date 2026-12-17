@@ -104,7 +104,7 @@ contextBridge.exposeInMainWorld('tnt', {
   // Audio output capture (loopback for system / app / headphones audio).
   listAudioOutputs: () => ipcRenderer.invoke('audio:outputs'),
   startAudioLoopback: (deviceId) => ipcRenderer.invoke('audio:start-loopback', { deviceId }),
-  stopAudioLoopback: () => ipcRenderer.invoke('audio:stop-loopback'),
+  stopAudioLoopback: (session) => ipcRenderer.invoke('audio:stop-loopback', { session }),
   onAudioLoopbackData: (callback) => ipcRenderer.on('audio:loopback-data', (_event, chunk) => callback(chunk)),
   onAudioLoopbackError: (callback) => ipcRenderer.on('audio:loopback-error', (_event, message) => callback(message)),
   // The window is closing: saved before it goes, so this one waits for the answer.

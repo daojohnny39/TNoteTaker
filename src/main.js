@@ -409,6 +409,13 @@ function activeHostRoot() {
   return prefs.storageHostDir || prefs.storageFolder || path.join(app.getPath('userData'), 'storage-host');
 }
 
+// The signed-in account a built-in server belongs to, and the stand-in id a server
+// started before sign-in was given, whose classes that account takes over.
+function hostOwner() {
+  const uid = account?.status()?.user?.id;
+  return { claimedBy: uid || '', adoptFrom: [prefs?.serverClientId].filter(Boolean) };
+}
+
 function currentOwnerId() {
   const uid = account?.status()?.user?.id || prefs?.serverClientId;
   if (uid) return uid;
@@ -535,7 +542,7 @@ async function syncStorageHost() {
     } else {
       storageServer.updateConfig({
         rootDir,
-        claimedBy: currentOwnerId(),
+        ...hostOwner(),
         ownerKey: prefs.storageHostKey,
         secret: prefs.storageHostSecret,
         sharePolicy: prefs.storageSharePolicy,
@@ -618,7 +625,7 @@ async function syncFriendHost() {
       const currentPort = friendServer.address()?.port || prefs.friendHostPort;
       friendServer.updateConfig({
         rootDir,
-        claimedBy: currentOwnerId(),
+        ...hostOwner(),
         ownerKey: prefs.friendHostKey,
         secret: prefs.friendHostSecret,
         sharePolicy: 'shared-classes',
@@ -1157,7 +1164,8 @@ app.whenReady().then(() => {
     if (!allowDisplayLoopback) return callback(null);
     armDisplayLoopback(false);
     try {
-      const sources = await desktopCapturer.getSources({ types: ['screen'] });
+      // (No thumbnails: only the screen's audio is kept.)
+      const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
       if (!sources.length) return callback(null);
       callback({ video: sources[0], audio: 'loopback' });
     } catch {
@@ -1171,13 +1179,14 @@ app.whenReady().then(() => {
   });
   ipcMain.handle('audio:outputs', () => audioLoopback.listOutputs());
   ipcMain.handle('audio:start-loopback', async (_event, { deviceId = '' } = {}) => {
-    const res = await audioLoopback.start(deviceId);
-    armDisplayLoopback(res?.ok && res.mode === 'display');
+    const res = await audioLoopback.start(String(deviceId || ''));
+    // (A start that a newer one replaced leaves that one's state alone.)
+    if (!res?.cancelled) armDisplayLoopback(res?.ok && res.mode === 'display');
     return res;
   });
-  ipcMain.handle('audio:stop-loopback', () => {
-    armDisplayLoopback(false);
-    audioLoopback.stop();
+  ipcMain.handle('audio:stop-loopback', (_event, { session } = {}) => {
+    // Only the capture the page means: a late stop for an older one leaves a newer one running.
+    if (audioLoopback.stop(Number.isInteger(session) ? session : undefined)) armDisplayLoopback(false);
     return { ok: true };
   });
 
@@ -1895,7 +1904,7 @@ app.whenReady().then(() => {
     try {
       const res = await createRemoteStore(srv.url, { token: srv.token, pin: srv.pin }).respondJoinRequest(reqId, action);
       if (action === 'approve' && res?.request?.shareId) {
-        await library.ensureClassSharedByShareId(res.request.shareId).catch(() => {});
+        await library.ensureClassSharedByShareId(res.request.shareId, { serverUrl: srv.url }).catch(() => {});
       }
       return { ok: true, ...res };
     } catch (err) {
@@ -1993,8 +2002,8 @@ app.whenReady().then(() => {
       forgetFriendsIfAccountChanged(next.state === 'signed-in' || next.state === 'new-password' ? next.user?.id : '');
       // Signed in (even offline): find the account's other computers, and its lectures.
       if (next.state === 'signed-in' || next.state === 'new-password') {
-        storageServer?.updateConfig({ claimedBy: next.user.id });
-        friendServer?.updateConfig({ claimedBy: next.user.id });
+        storageServer?.updateConfig({ ...hostOwner(), claimedBy: next.user.id });
+        friendServer?.updateConfig({ ...hostOwner(), claimedBy: next.user.id });
         library.start(next.user.id);
         devices.start(next.user.id);
         maybeAutoConnectClaimedServer();

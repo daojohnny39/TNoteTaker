@@ -1300,10 +1300,11 @@ function createStorageServer(options = {}) {
             createdAt: before?.createdAt || new Date().toISOString(),
           };
         }
-        // Everyone else (unfriended, or from before) is out, sessions and all.
-        for (const [id, u] of Object.entries(state.users)) {
-          if (u.role === 'owner') next[id] = u;
-        }
+        // Everyone else (unfriended, or from before) is out, sessions and all. So is
+        // the record of an account that owned this server before the one signed in now:
+        // it's a friend like any other here.
+        const ownerRecord = state.users[state.claimedBy];
+        if (ownerRecord?.role === 'owner') next[state.claimedBy] = ownerRecord;
         state.users = next;
         for (const [hash, sess] of Object.entries(state.sessions)) {
           if (!isFriend(sess.userId)) delete state.sessions[hash];
@@ -1721,13 +1722,35 @@ function createStorageServer(options = {}) {
         folder = createFolderStore(rootDir);
         state = loadInitialState();
       }
-      if (typeof next.claimedBy === 'string' && next.claimedBy && next.claimedBy !== state.claimedBy) {
-        const prevClaimed = state.claimedBy;
-        state.claimedBy = next.claimedBy;
-        if (prevClaimed) {
-          for (const cls of Object.values(state.classes || {})) {
-            if (cls && cls.ownerId === prevClaimed) cls.ownerId = next.claimedBy;
-          }
+      // The signed-in account owns the server now. Its classes are the ones a friend
+      // sees; another account's classes stay that account's (hidden until it signs in
+      // here again). Only a stand-in id from before anyone signed in (`adoptFrom`)
+      // hands its classes over.
+      if (typeof next.claimedBy === 'string' && next.claimedBy) {
+        const owner = next.claimedBy.toLowerCase();
+        const standIns = new Set((Array.isArray(next.adoptFrom) ? next.adoptFrom : [])
+          .map((v) => String(v || '').toLowerCase())
+          .filter((v) => v && v !== owner));
+        state.claimedBy = owner;
+        // (As when a server is claimed after a reset.)
+        for (const [shareId, cls] of Object.entries(state.classes || {})) {
+          const was = String(cls?.ownerId || '').toLowerCase();
+          if (!standIns.has(was)) continue;
+          cls.ownerId = owner;
+          cls.members = [...new Set([...(cls.members || []).filter((m) => m !== was), owner])];
+          for (const r of state.joinRequests) if (r.shareId === shareId) r.classOwnerId = owner;
+          folder.putClassInfo(shareId, cls).catch(() => {});
+        }
+        for (const id of standIns) {
+          if (state.users[id]?.role === 'owner') delete state.users[id];
+        }
+        if (!state.users[owner]) {
+          state.users[owner] = {
+            userId: owner,
+            displayName: state.ownerName || 'Owner',
+            role: 'owner',
+            createdAt: new Date().toISOString(),
+          };
         }
       }
       if (typeof next.ownerKey === 'string' && next.ownerKey) state.ownerKey = next.ownerKey;
