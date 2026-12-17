@@ -25,6 +25,13 @@
 // "Not in a class" (see supabase/setup.sql for why). On an account whose
 // database doesn't have the classes yet (setup.sql not run since), lectures
 // still sync; classes and moves wait on this computer until it does.
+//
+// A class is shared through the account (supabase/setup.sql, "Shared classes"):
+// everyone in it keeps the class in their own account, their lectures in it
+// stay theirs, and the account lets the others read them. Nothing goes to
+// anyone's computer or server. Which classes are shared, and the classmates'
+// lectures, are read with the list. A class shared on a storage server before
+// that (shareUrl, storageForClass()) keeps syncing there, in syncExternalStorage().
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -33,6 +40,7 @@ const crypto = require('node:crypto');
 const {
   createRemoteStore,
   createClassToken,
+  verifyClassToken,
   encodeClassInvite,
   decodeClassInvite,
   probeCertificate,
@@ -54,7 +62,7 @@ const MAX_CLASSES = 100; // per account; the table allows more, for computers ra
 const LIST_COLUMNS = 'id,title,started_at,duration,preview,note_count,size,updated_at,class_id';
 // The same, on an account whose database has no class_id yet.
 const OLD_LIST_COLUMNS = LIST_COLUMNS.replace(',class_id', '');
-const CLASS_COLUMNS = 'id,name,color,created_at,updated_at';
+const CLASS_COLUMNS = 'id,name,color,created_at,updated_at,hidden,shared_on_server';
 // A swatch's name (renderer/library-core.js has the list). Any short word is
 // kept, so a color added later survives a computer that doesn't know it yet.
 const COLOR = /^[a-z]{1,20}$/;
@@ -139,9 +147,14 @@ function classFromRow(row) {
     name: text(row.name, MAX_CLASS_NAME) || 'Untitled class',
     color: colorOf(row.color),
     createdAt: isoDate(row.created_at) || new Date(0).toISOString(),
+    hidden: row.hidden === true,
+    sharedOnServer: row.shared_on_server === true,
     serverUpdatedAt: String(row.updated_at || ''),
   };
 }
+
+// Shared on a storage server from this computer (not through the account).
+const sharedOnServerHere = (cls) => Boolean(cls?.shareId && cls.shareVia !== 'account');
 
 // What went wrong talking to the account, in a word the home screen can act on.
 function classify(error) {
@@ -167,6 +180,9 @@ function createLibrary({
   getHostInfo = null,
   getWriterKeys = null,
   getPinFor = null,
+  // Secrets of servers this app ran and doesn't any more: classes shared on
+  // them stop being shared (start()).
+  getRetiredSecrets = null,
   onChange,
   timers = globalThis,
 }) {
@@ -192,7 +208,14 @@ function createLibrary({
 
   const bodyFile = (id) => path.join(folder, `${id}.br`);
   const sharedBodyFile = (id) => path.join(folder, `shared-${id}.br`);
-  const directoryDenied = new Set(); // servers that won't take this account's class list
+  // Classes shared or joined through the account on this computer, and when: a
+  // list asked for before then doesn't say they aren't.
+  const sharedHere = new Map();
+
+  const isMe = (id) => Boolean(user) && String(id || '').toLowerCase() === String(user).toLowerCase();
+  // This account's lectures were last opened by a version from before classes
+  // went through the account (loadIndex), until start() is done with it.
+  let upgrading = false;
 
   function authorInfo() {
     const info = typeof getAuthor === 'function' ? getAuthor() : null;
@@ -203,7 +226,8 @@ function createLibrary({
   }
 
   function storageForClass(cls) {
-    if (!cls?.shareId) return null;
+    // (A class shared through the account has no storage: see syncAccountShares().)
+    if (!cls?.shareId || cls.shareVia === 'account') return null;
     const configured = typeof getStorage === 'function' ? getStorage() : null;
     if (cls.shareUrl && cls.shareToken) {
       const origin = String(cls.shareUrl).replace(/\/+$/, '');
@@ -226,6 +250,12 @@ function createLibrary({
   // so a delete made offline (or before a restart) still happens on a later sync.
   function unshare(meta, cls) {
     if (!meta || !cls?.shareId) return;
+    // Through the account, there's no copy: its class alone says who sees it.
+    if (cls.shareVia === 'account') {
+      delete meta.sharedRev;
+      delete meta.sharedClassId;
+      return;
+    }
     const queue = (index.sharedDeletes || []).filter((d) => !(d.id === meta.id && d.shareId === cls.shareId));
     queue.push({
       id: meta.id,
@@ -242,6 +272,37 @@ function createLibrary({
 
   // This account's lectures that went to a class's shared storage.
   const sharedFrom = (key) => Object.values(index.lectures).filter((m) => m.classId === key || m.sharedClassId === key);
+
+  // Classmates' lectures in a class, off this computer.
+  function forgetClassmates(classId) {
+    for (const [sid, entry] of Object.entries(index.shared || {})) {
+      if (entry.classId !== classId) continue;
+      delete index.shared[sid];
+      try { fs.unlinkSync(sharedBodyFile(sid)); } catch {}
+    }
+  }
+
+  // The class isn't shared (here) any more. It stays, with this account's lectures.
+  function dropShare(cls) {
+    forgetClassmates(cls.id);
+    for (const meta of sharedFrom(cls.id)) {
+      delete meta.sharedRev;
+      delete meta.sharedClassId;
+    }
+    Object.assign(cls, {
+      shareId: '',
+      shareVia: '',
+      shareCode: '',
+      shareName: '',
+      shareUrl: '',
+      shareToken: '',
+      sharePin: '',
+      shareNeedsInvite: false,
+      shareOwnerId: '',
+      shareOwnerName: '',
+    });
+    sharedHere.delete(cls.id);
+  }
 
   function cleanSharedEntry(id, entry) {
     const clean = cleanMeta(entry);
@@ -303,14 +364,41 @@ function createLibrary({
           shareToken: String(info.shareToken || ''),
           // The class server's certificate fingerprint (see tls.js), from the invite.
           sharePin: /^[0-9A-F]{64}$/.test(String(info.sharePin || '')) ? info.sharePin : '',
+          // 'account': shared through the account, with no server (shareUrl).
+          shareVia: info.shareVia === 'account' ? 'account' : '',
+          // Its invite code there (the owner's computers only).
+          shareCode: /^[0-9a-f]{32,100}$/.test(String(info.shareCode || '')) ? info.shareCode : '',
+          // The owner's name for it, as last seen (see applyShares()).
+          shareName: text(info.shareName || '', MAX_CLASS_NAME),
           shareNeedsInvite: info.shareNeedsInvite === true,
           shareOwnerId: String(info.shareOwnerId || ''),
           shareOwnerName: text(info.shareOwnerName || '', 80),
           hidden: Boolean(info.hidden),
           // A name, color or visibility change not yet sent to shared storage.
           classMetaDirty: info.classMetaDirty === true,
-          publishedDir: typeof info.publishedDir === 'string' ? info.publishedDir : (info.publishedDir === true ? 'true' : ''),
+          // Shared on a storage server from one of the account's computers (the
+          // account's classes.shared_on_server), maybe not this one. Only a computer
+          // holding the server link sets it, and only that one clears it
+          // (`flagPending`: unlinked here, and the account hasn't heard yet).
+          sharedOnServer: info.sharedOnServer === true,
+          flagPending: info.flagPending === true,
+          // Hidden here from before the account had it (see mergeClasses).
+          legacyHidden: info.legacyHidden === true,
+          // Hidden or shown here, and the account hasn't heard yet. Only then does
+          // `hidden` go up (uploadClass), so a rename never resets it.
+          hiddenDirty: info.hiddenDirty === true,
         };
+        const cls = classes[id];
+        // From before classes went through the account, where whether a class was
+        // hidden or on a server stayed on each computer, and the account's first
+        // copy says neither: hidden here stays hidden, whatever the account says,
+        // so friends never see it (the account's copy is only made hidden, never
+        // shown); on a server here goes up with the next upload (uploadClass).
+        if (saved.flagsSent !== true) {
+          upgrading = true;
+          if (cls.hidden) cls.legacyHidden = true;
+          cls.sharedOnServer ||= sharedOnServerHere(cls);
+        }
       }
       const shared = {};
       for (const [id, entry] of Object.entries(saved.shared || {})) {
@@ -337,6 +425,12 @@ function createLibrary({
             shareOwnerId: String(d.shareOwnerId || ''),
           })),
         hiddenShared: ids(saved.hiddenShared),
+        // Shared classes this computer left, or stopped sharing, that the account
+        // hasn't heard of yet ({ shareId, owner }).
+        accountLeaves: (Array.isArray(saved.accountLeaves) ? saved.accountLeaves : [])
+          .filter((l) => l && ID.test(String(l.shareId)))
+          .map((l) => ({ shareId: String(l.shareId).toLowerCase(), owner: l.owner === true })),
+        flagsSent: true,
       };
     } catch {
       return {
@@ -349,6 +443,8 @@ function createLibrary({
         preferredPrimary: [],
         sharedDeletes: [],
         hiddenShared: [],
+        accountLeaves: [],
+        flagsSent: true,
       };
     }
   }
@@ -426,6 +522,10 @@ function createLibrary({
       createdAt: c.createdAt,
       local: c.dirty || !c.onServer,
       shareId: c.shareId || '',
+      // 'account': shared through the account; else on a server (shareUrl) or a folder.
+      shareVia: c.shareVia || '',
+      // Shared on a storage server, from this computer or another of the account's.
+      sharedOnServer: Boolean(c.sharedOnServer || sharedOnServerHere(c)),
       shareUrl: c.shareUrl || '',
       shareOwnerId: c.shareOwnerId || '',
       shareOwnerName: c.shareOwnerName || '',
@@ -636,6 +736,11 @@ function createLibrary({
     const hidden = changes.hidden === undefined ? Boolean(info.hidden) : Boolean(changes.hidden);
     if (!name) return { ok: false };
     if (name === info.name && color === info.color && hidden === Boolean(info.hidden)) return { ok: true };
+    if (hidden !== Boolean(info.hidden)) {
+      info.hiddenDirty = true;
+      // Your choice now, over one from before the upgrade.
+      delete info.legacyHidden;
+    }
     Object.assign(info, { name, color, hidden, dirty: true, classMetaDirty: true });
     info.rev++;
     writeIndex();
@@ -644,16 +749,15 @@ function createLibrary({
     return { ok: true };
   }
 
-  // Deletes a class. Its lectures stay as they are, in no class now.
+  // Deletes a class. Its lectures stay as they are, in no class now. A class
+  // shared through the account goes from its share with it: deleting yours ends
+  // the share, and deleting one you joined leaves it (supabase/setup.sql).
   function removeClass(id) {
     const key = String(id).toLowerCase();
     if (!index || !ID.test(key)) return { ok: false };
     if (!index.deletedClasses.includes(key)) index.deletedClasses.push(key);
-    for (const [sid, entry] of Object.entries(index.shared || {})) {
-      if (entry.classId !== key) continue;
-      delete index.shared[sid];
-      try { fs.unlinkSync(sharedBodyFile(sid)); } catch {}
-    }
+    forgetClassmates(key);
+    sharedHere.delete(key);
     // Its lectures stay, in no class, so they stop being shared too.
     const removed = index.classes[key];
     if (removed?.shareId) for (const meta of sharedFrom(key)) unshare(meta, removed);
@@ -710,8 +814,32 @@ function createLibrary({
       } catch {
         packed = null;
       }
+      const cls = index.classes[shared.classId];
+      if (!packed && cls?.shareVia === 'account') {
+        const client = getClient();
+        if (!client) return { ok: false, message: 'This shared lecture isn’t on this computer, and your account can’t be reached right now.' };
+        const { data, error } = await client.rpc('class_lecture_body', { lecture: id });
+        if (user !== forUser || !index) return { ok: false, message: '' };
+        if (error) {
+          return {
+            ok: false,
+            message: classify(error) === 'offline'
+              ? 'This shared lecture isn’t on this computer yet. Check your internet connection and try again.'
+              : `Couldn’t download this shared lecture: ${error.message}`,
+          };
+        }
+        const row = Array.isArray(data) ? data[0] : data;
+        if (!row?.body) return { ok: false, message: 'This lecture isn’t shared with you any more.' };
+        packed = Buffer.from(String(row.body), 'base64');
+        try { writeAtomic(sharedBodyFile(id), packed); } catch {}
+        // The version kept is the one downloaded, so the next list doesn't fetch it again.
+        const entry = index.shared[id];
+        if (entry && row.updated_at) {
+          entry.sharedUpdatedAt = String(row.updated_at);
+          writeIndex();
+        }
+      }
       if (!packed) {
-        const cls = index.classes[shared.classId];
         const store = storageForClass(cls);
         if (!store) return { ok: false, message: 'This shared lecture isn’t cached here and its storage drive isn’t connected.' };
         try {
@@ -904,6 +1032,20 @@ function createLibrary({
         local.onServer = true;
       } else {
         Object.assign(local, remote, { onServer: true });
+        // Hidden on this computer before the account had it: hidden in the account too.
+        if (local.legacyHidden && !local.hidden) {
+          local.hidden = true;
+          local.hiddenDirty = true;
+          local.rev = (local.rev || 0) + 1;
+          local.dirty = true;
+        } else if (local.legacyHidden) {
+          delete local.legacyHidden;
+        }
+        // This computer has it on a server: the account hears so again.
+        if (sharedOnServerHere(local) && !local.sharedOnServer) {
+          local.sharedOnServer = true;
+          local.dirty = true;
+        }
       }
     }
     for (const [id, local] of Object.entries(index.classes)) {
@@ -917,16 +1059,38 @@ function createLibrary({
   async function uploadClass(client, id) {
     const info = index.classes[id];
     const rev = info.rev;
-    const { data, error } = await client
-      .from('classes')
-      .upsert({ id, name: info.name, color: info.color, created_at: info.createdAt }, { onConflict: 'id' })
-      .select('updated_at');
+    // Whether it's on a server goes up only from the computer holding the link (or
+    // that just let go of it), so another's stale copy never changes it.
+    const flag = sharedOnServerHere(info) || info.flagPending ? { shared_on_server: sharedOnServerHere(info) } : {};
+    // Hidden goes up only when it was changed here (or the class is new), so
+    // another computer's hiding isn't undone by an older copy's rename.
+    let hiding = info.hiddenDirty || !info.onServer ? { hidden: Boolean(info.hidden) } : {};
+    const fields = { name: info.name, color: info.color, created_at: info.createdAt, ...flag };
+    const upsert = () => client.from('classes').upsert({ id, ...fields, ...hiding }, { onConflict: 'id' }).select('updated_at');
+    // Without `hidden`, only a change to the row that's there: if another computer
+    // deleted it meanwhile, it goes back up whole, hidden as it is here (an insert
+    // would make it not hidden).
+    let { data, error } = 'hidden' in hiding ? await upsert() : await client.from('classes').update(fields).eq('id', id).select('updated_at');
+    if (!error && !('hidden' in hiding) && !data?.length) {
+      hiding = { hidden: Boolean(info.hidden) };
+      ({ data, error } = await upsert());
+    }
     if (error) throw error;
     const current = index?.classes[id];
     if (!current) return; // deleted meanwhile; its delete follows
     current.onServer = true;
     current.serverUpdatedAt = String(data?.[0]?.updated_at || current.serverUpdatedAt);
-    if (current.rev === rev) current.dirty = false;
+    if (current.rev === rev) {
+      current.dirty = false;
+      if ('hidden' in hiding) {
+        current.hiddenDirty = false;
+        if (hiding.hidden) delete current.legacyHidden;
+      }
+      if ('shared_on_server' in flag) {
+        current.sharedOnServer = flag.shared_on_server;
+        current.flagPending = false;
+      }
+    }
     writeIndex();
     emit();
   }
@@ -1182,7 +1346,7 @@ function createLibrary({
   const retriedMove = new Set(); // classes whose new-invite mark was retried this session
 
   async function syncOneSharedClass(cls, forUser, { moved = false } = {}) {
-    if (!cls?.shareId || !index || user !== forUser) return { added: 0 };
+    if (!cls?.shareId || cls.shareVia === 'account' || !index || user !== forUser) return { added: 0 };
     if (cls.shareNeedsInvite) {
       // Tried again once per start, and whenever its certificate becomes known (the
       // owner's profile can arrive after the first sync). Never over http meanwhile.
@@ -1378,46 +1542,11 @@ function createLibrary({
       }
     }
     let changed = false;
-    const me = authorInfo();
-    const hostInfo = typeof getHostInfo === 'function' ? getHostInfo() : null;
-    let directoryStore = personal?.kind === 'remote'
-      ? personal
-      : (hostInfo?.enabled && hostInfo.url && hostInfo.ownerKey
-        ? createRemoteStore(hostInfo.url, { token: hostInfo.ownerKey, pin: hostInfo.pin || '' })
-        : null);
-    // Only a server's owner may list classes on it; a friend's server says no once.
-    if (directoryStore && directoryDenied.has(directoryStore.origin)) directoryStore = null;
     for (const cls of Object.values(index.classes)) {
       if (user !== forUser || !index) return;
-      // On a remote server or built-in friend host, publish non-shared class headers too
-      // (with `hidden` respected) so approved friends can see your classes and request to join.
-      if (!cls.shareId && directoryStore) {
-        const keyId = cls.id;
-        if (cls.publishedDir !== directoryStore.origin || cls.classMetaDirty) {
-          try {
-            await directoryStore.putClassInfo(keyId, {
-              shareId: keyId,
-              name: cls.name,
-              color: cls.color,
-              hidden: Boolean(cls.hidden),
-              ownerId: me.id,
-              ownerName: me.name,
-              updatedAt: new Date().toISOString(),
-            });
-            cls.publishedDir = directoryStore.origin;
-            cls.classMetaDirty = false;
-            writeIndex();
-          } catch (err) {
-            // Best-effort directory header publish.
-            if (err?.status === 403) {
-              directoryDenied.add(directoryStore.origin);
-              directoryStore = null;
-            }
-          }
-        }
-        continue;
-      }
-      if (!cls.shareId) continue;
+      // (Friends see your classes through the account now: my_friends() and
+      // friend_classes() in supabase/setup.sql.)
+      if (!cls.shareId || cls.shareVia === 'account') continue;
       try {
         await syncOneSharedClass(cls, forUser);
         changed = true;
@@ -1428,7 +1557,337 @@ function createLibrary({
     if (changed && user === forUser && index) emit();
   }
 
-  function attachShareDestination(cls, me, hostInfo, storage) {
+  // --- classes shared through the account (supabase/setup.sql) ----------------------
+
+  // What went wrong sharing or joining a class through the account, in words.
+  const SHARE_ERRORS = {
+    TNT_BAD_INVITE: 'That invite code doesn’t work any more. Ask for a new one.',
+    TNT_CLASS_JOINED: 'Only the class’s owner can share it.',
+    TNT_CLASS_NOT_SAVED: 'This class hasn’t reached your account yet. Try again in a moment.',
+    TNT_CLASS_ON_SERVER: 'This class is shared on a storage server from another of your computers. Share its invite code from there.',
+    TNT_TOO_MANY_CLASSES: 'You have too many classes. Delete one you don’t need first.',
+    TNT_NOT_SIGNED_IN: 'Sign in first.',
+  };
+  function shareProblem(error) {
+    const words = `${error?.message || error || ''}`;
+    const code = Object.keys(SHARE_ERRORS).find((c) => words.includes(c));
+    if (code) return SHARE_ERRORS[code];
+    const kind = classify(error);
+    if (kind === 'offline') return 'You’re offline. Sharing classes goes through your account; try again once you’re back.';
+    if (kind === 'unavailable') return 'Sharing classes isn’t set up on your account yet.';
+    return words || 'Something went wrong.';
+  }
+
+  const accountInvite = (cls) => encodeClassInvite({
+    shareId: cls.shareId,
+    name: cls.name,
+    color: cls.color,
+    ownerId: cls.shareOwnerId,
+    ownerName: cls.shareOwnerName,
+    shareToken: cls.shareCode,
+    via: 'account',
+  });
+
+  // Leaving or stopping a share, queued here so it happens even offline, and
+  // kept until the account has it (it does nothing with one that's gone or not
+  // yours). Returns whether none are left.
+  async function sendLeaves(client, forUser) {
+    let all = true;
+    for (const leave of [...(index?.accountLeaves || [])]) {
+      let error;
+      try {
+        ({ error } = await client.rpc(leave.owner ? 'unshare_class' : 'leave_class', { share: leave.shareId }));
+      } catch (err) {
+        error = err;
+      }
+      if (user !== forUser || !index) return false;
+      if (error) {
+        all = false;
+        continue;
+      }
+      index.accountLeaves = index.accountLeaves.filter((l) => l !== leave);
+      writeIndex();
+    }
+    return all;
+  }
+  const LEAVES_WAITING = 'A class you left or stopped sharing hasn’t reached your account yet. Try again in a moment.';
+
+  // Which of this account's classes are shared, from the account (my_class_shares()).
+  // `asked`: when the list was asked for. A class shared here since stays shared.
+  function applyShares(rows, asked) {
+    const leaving = new Set((index.accountLeaves || []).map((l) => l.shareId));
+    const inShare = new Set();
+    for (const row of rows) {
+      const classId = classIdOf(row.class_id);
+      const shareId = classIdOf(row.share_id);
+      const cls = classId && index.classes[classId];
+      if (!cls || !shareId || leaving.has(shareId)) continue;
+      // Shared on a storage server (from here, or another of the account's
+      // computers): it stays there, with its classmates, and the share a computer
+      // made through the account before it heard is stopped. Every computer does
+      // the same, so none of them undoes it.
+      if (cls.sharedOnServer || sharedOnServerHere(cls)) {
+        index.accountLeaves = [...(index.accountLeaves || []).filter((l) => l.shareId !== shareId), { shareId, owner: isMe(row.owner_id) }];
+        later(0);
+        continue;
+      }
+      inShare.add(classId);
+      const ownerId = String(row.owner_id || '').toLowerCase();
+      const mine = isMe(ownerId);
+      const ownName = text(row.name, MAX_CLASS_NAME);
+      // Moved to another share (or here from a server): the old one's lectures go.
+      if (cls.shareId !== shareId || cls.shareVia !== 'account') {
+        forgetClassmates(cls.id);
+        cls.shareName = '';
+      }
+      Object.assign(cls, {
+        shareVia: 'account',
+        shareId,
+        shareCode: mine ? String(row.invite_code || '') : '',
+        shareOwnerId: ownerId,
+        shareOwnerName: text(row.owner_name || '', 80),
+        shareUrl: '',
+        shareToken: '',
+        sharePin: '',
+        shareNeedsInvite: false,
+      });
+      // A class you joined takes its owner's new name when they rename theirs (not
+      // when you rename yours, and not to a name another of your classes has).
+      // (A change of yours still going up waits: the rename is looked at again after.)
+      if (!mine && ownName && ownName !== cls.shareName && !cls.dirty) {
+        const clash = Object.values(index.classes).some((c) => c !== cls && c.name.toLowerCase() === ownName.toLowerCase());
+        if (cls.shareName && !clash && cls.name !== ownName) {
+          cls.name = ownName;
+          cls.rev = (cls.rev || 0) + 1;
+          cls.dirty = true;
+        }
+        cls.shareName = ownName;
+      }
+    }
+    for (const cls of Object.values(index.classes)) {
+      if (cls.shareVia !== 'account' || inShare.has(cls.id)) continue;
+      if ((sharedHere.get(cls.id) || 0) >= asked) continue;
+      dropShare(cls);
+    }
+  }
+
+  // Classmates' lectures in this account's shared classes, as cards (not what's
+  // in them: open() downloads that).
+  function applyClassmates(rows) {
+    const byShare = new Map();
+    for (const cls of Object.values(index.classes)) if (cls.shareVia === 'account' && cls.shareId) byShare.set(cls.shareId, cls);
+    const seen = new Set();
+    let added = 0;
+    for (const row of rows) {
+      const cls = byShare.get(String(row.share_id || '').toLowerCase());
+      const lid = classIdOf(row.id);
+      if (!cls || !lid) continue;
+      // Never shadow one of the user's own local lectures with a shared duplicate.
+      if (index.lectures[lid] || gone.has(lid) || (index.hiddenShared || []).includes(lid)) continue;
+      const clean = cleanSharedEntry(lid, {
+        id: lid,
+        title: row.title,
+        startedAt: row.started_at,
+        duration: row.duration,
+        preview: row.preview,
+        noteCount: row.note_count,
+        size: row.size,
+        authorId: String(row.author_id || '').toLowerCase(),
+        authorName: row.author_name,
+        classId: cls.id,
+        shareId: cls.shareId,
+        sharedUpdatedAt: String(row.updated_at || ''),
+      });
+      if (!clean) continue;
+      seen.add(lid);
+      const prev = index.shared[lid];
+      if (!prev) added++;
+      else if (prev.sharedUpdatedAt !== clean.sharedUpdatedAt) {
+        try { fs.unlinkSync(sharedBodyFile(lid)); } catch {}
+      }
+      index.shared[lid] = clean;
+    }
+    for (const [sid, entry] of Object.entries(index.shared)) {
+      if (seen.has(sid) || index.classes[entry.classId]?.shareVia !== 'account') continue;
+      delete index.shared[sid];
+      try { fs.unlinkSync(sharedBodyFile(sid)); } catch {}
+    }
+    return added;
+  }
+
+  async function listClassmates(client) {
+    const rows = [];
+    for (let from = 0; ; from += PAGE) {
+      const { data, error } = await client.rpc('classmates_lectures').order('id').range(from, from + PAGE - 1);
+      if (error) throw error;
+      const page = Array.isArray(data) ? data : [];
+      rows.push(...page);
+      if (page.length < PAGE) return rows;
+    }
+  }
+
+  // Leaves and stops first, then (`list`) which classes are shared and the
+  // classmates' lectures in them. Returns how many of those are new here.
+  async function syncAccountShares(client, forUser, { list = true } = {}) {
+    // (One that didn't go is tried again next time; applyShares() skips it meanwhile.)
+    await sendLeaves(client, forUser);
+    if (!list || user !== forUser || !index) return 0;
+    const asked = Date.now();
+    const { data, error } = await client.rpc('my_class_shares');
+    if (error) throw error;
+    if (user !== forUser || !index) return 0;
+    applyShares(Array.isArray(data) ? data : [], asked);
+    let added = 0;
+    if (Object.values(index.classes).some((c) => c.shareVia === 'account')) {
+      const rows = await listClassmates(client);
+      if (user !== forUser || !index) return 0;
+      added = applyClassmates(rows);
+    } else {
+      applyClassmates([]);
+    }
+    writeIndex();
+    emit();
+    // A joined class renamed after its owner's goes up.
+    if (Object.values(index.classes).some((c) => c.dirty)) later(0);
+    return added;
+  }
+
+  // Shares a class through the account, or gives its code again (the owner's).
+  async function shareThroughAccount(cls) {
+    const client = getClient();
+    const forUser = user;
+    if (!client) return { ok: false, message: 'Sharing a class goes through your account, which can’t be reached right now.' };
+    if (cls.shareVia === 'account' && cls.shareOwnerId && !isMe(cls.shareOwnerId)) {
+      return { ok: false, message: `Only ${cls.shareOwnerName || 'its owner'} can share this class’s invite code.` };
+    }
+    if (cls.sharedOnServer && cls.shareVia !== 'account') return { ok: false, message: SHARE_ERRORS.TNT_CLASS_ON_SERVER };
+    if (!classesOk) return { ok: false, message: 'Classes aren’t set up on your account yet, so they can’t be shared.' };
+    let row;
+    try {
+      // A stop still on its way goes first, so it can't undo this.
+      if (!(await sendLeaves(client, forUser))) return { ok: false, message: LEAVES_WAITING };
+      if (cls.dirty || !cls.onServer) await uploadClass(client, cls.id);
+      const { data, error } = await client.rpc('share_class', { target: cls.id });
+      if (error) throw error;
+      row = Array.isArray(data) ? data[0] : data;
+    } catch (err) {
+      return { ok: false, message: shareProblem(err) };
+    }
+    if (user !== forUser || !index || index.classes[cls.id] !== cls) return { ok: false, message: 'Signed out.' };
+    const shareId = classIdOf(row?.share_id);
+    if (!shareId || !row?.invite_code) return { ok: false, message: 'Your account didn’t share it. Try again.' };
+    const me = authorInfo();
+    if (cls.shareId !== shareId) forgetClassmates(cls.id);
+    Object.assign(cls, {
+      shareVia: 'account',
+      shareId,
+      shareCode: String(row.invite_code),
+      shareName: cls.name,
+      shareOwnerId: me.id,
+      shareOwnerName: me.name,
+      shareUrl: '',
+      shareToken: '',
+      sharePin: '',
+      shareNeedsInvite: false,
+    });
+    sharedHere.set(cls.id, Date.now());
+    writeIndex();
+    emit();
+    return { ok: true, id: cls.id, shareId, invite: accountInvite(cls) };
+  }
+
+  // Joins a class with its invite code, in a class of this account's that the
+  // account makes for it.
+  async function joinThroughAccount(parsed) {
+    const client = getClient();
+    const forUser = user;
+    if (!client) return { ok: false, message: 'Joining a class goes through your account, which can’t be reached right now.' };
+    const shareId = classIdOf(parsed.shareId);
+    if (!shareId || !parsed.shareToken) return { ok: false, message: 'That invite code doesn’t look valid.' };
+    const already = Object.values(index.classes).find((c) => c.shareVia === 'account' && c.shareId === shareId);
+    if (!already && Object.keys(index.classes).length >= MAX_CLASSES) {
+      return { ok: false, message: `You can have up to ${MAX_CLASSES} classes. Delete one you don’t need first.` };
+    }
+    let row;
+    try {
+      if (!(await sendLeaves(client, forUser))) return { ok: false, message: LEAVES_WAITING };
+      const { data, error } = await client.rpc('join_class_with_code', { share: shareId, code: parsed.shareToken });
+      if (error) throw error;
+      row = Array.isArray(data) ? data[0] : data;
+    } catch (err) {
+      return { ok: false, message: shareProblem(err) };
+    }
+    if (user !== forUser || !index) return { ok: false, message: 'Signed out.' };
+    const classId = classIdOf(row?.class_id);
+    if (!classId) return { ok: false, message: 'Your account didn’t add the class. Try again.' };
+    let cls = index.classes[classId];
+    if (!cls) {
+      // The account made it. It's sent once more (the same), so the list knows
+      // it's here even if one asked before now doesn't have it.
+      cls = {
+        id: classId,
+        name: text(row.name, MAX_CLASS_NAME) || 'Shared class',
+        color: colorOf(row.color),
+        createdAt: isoDate(row.created_at) || new Date().toISOString(),
+        hidden: false,
+        rev: 0,
+        dirty: false,
+        onServer: false,
+        serverUpdatedAt: '',
+      };
+      index.classes[classId] = cls;
+      index.deletedClasses = index.deletedClasses.filter((x) => x !== classId);
+    }
+    const ownerId = String(row.owner_id || '').toLowerCase();
+    if (cls.shareId !== shareId) forgetClassmates(cls.id);
+    Object.assign(cls, {
+      shareVia: 'account',
+      shareId,
+      shareCode: isMe(ownerId) ? parsed.shareToken : '',
+      shareName: isMe(ownerId) ? cls.name : text(parsed.name, MAX_CLASS_NAME),
+      shareOwnerId: ownerId,
+      shareOwnerName: text(row.owner_name || '', 80),
+      shareUrl: '',
+      shareToken: '',
+      sharePin: '',
+      shareNeedsInvite: false,
+    });
+    sharedHere.set(classId, Date.now());
+    writeIndex();
+    emit();
+    let added = 0;
+    try {
+      added = await syncAccountShares(client, forUser);
+    } catch {
+      // Its lectures come with the next list.
+    }
+    later(0);
+    if (user !== forUser || !index?.classes[classId]) return { ok: false, message: 'Signed out.' };
+    return { ok: true, id: classId, name: index.classes[classId].name, added };
+  }
+
+  // Shares a class with classmates and gives its invite. A class not shared yet
+  // is shared through the account. One shared on a storage server before that
+  // stays there (shareOnServer()).
+  async function shareClass(id, options = {}) {
+    const key = String(id || '').toLowerCase();
+    const cls = index?.classes[key];
+    if (!cls || !user) return { ok: false, message: 'Sign in and choose a class first.' };
+    if (!cls.shareId || cls.shareVia === 'account') return shareThroughAccount(cls);
+    return shareOnServer(cls, options);
+  }
+
+  async function shareOnServer(cls, options = {}) {
+    // Someone else's class: its invite as it is. Never moved to a server of yours.
+    if (cls.shareOwnerId && !isMe(cls.shareOwnerId)) return getClassInvite(cls.id);
+    if (!cls.shareUrl && !storageForClass(cls)) {
+      return { ok: false, message: 'This class’s shared storage isn’t set up on this computer. Unlink it from the class menu, then share it again.' };
+    }
+    const me = authorInfo();
+    const hostInfo = typeof getHostInfo === 'function' ? getHostInfo() : null;
+    const storage = typeof getStorage === 'function' ? getStorage() : null;
+    if (options.hidden !== undefined) cls.hidden = Boolean(options.hidden);
+    cls.classMetaDirty = true;
     if (!cls.shareOwnerId) {
       cls.shareOwnerId = me.id;
       cls.shareOwnerName = me.name;
@@ -1445,19 +1904,6 @@ function createLibrary({
       cls.shareToken = '';
       cls.sharePin = '';
     }
-  }
-
-  async function shareClass(id, options = {}) {
-    const key = String(id || '').toLowerCase();
-    const cls = index?.classes[key];
-    if (!cls || !user) return { ok: false, message: 'Sign in and choose a class first.' };
-    const me = authorInfo();
-    const hostInfo = typeof getHostInfo === 'function' ? getHostInfo() : null;
-    const storage = typeof getStorage === 'function' ? getStorage() : null;
-    if (options.hidden !== undefined) cls.hidden = Boolean(options.hidden);
-    if (!cls.shareId) cls.shareId = cls.publishedDir ? cls.id : crypto.randomUUID();
-    cls.classMetaDirty = true;
-    attachShareDestination(cls, me, hostInfo, storage);
     writeIndex();
     emit();
     await syncOneSharedClass(cls, user).catch(() => {});
@@ -1495,11 +1941,17 @@ function createLibrary({
   function getClassInvite(id) {
     const cls = index?.classes[String(id || '').toLowerCase()];
     if (!cls?.shareId) return { ok: false, message: 'This class is not shared yet.' };
+    if (cls.shareVia === 'account') {
+      // Only its owner has the code (from the account).
+      if (!cls.shareCode) return { ok: false, message: `Only ${cls.shareOwnerName || 'its owner'} can share this class’s invite code.` };
+      return { ok: true, shareId: cls.shareId, invite: accountInvite(cls) };
+    }
     const hostInfo = typeof getHostInfo === 'function' ? getHostInfo() : null;
     let storageUrl = cls.shareUrl || '';
     let shareToken = cls.shareToken || '';
     let pin = cls.sharePin || '';
-    if (hostInfo?.enabled && hostInfo.sharePolicy !== 'owner-only' && hostInfo.secret) {
+    const mine = !cls.shareOwnerId || isMe(cls.shareOwnerId);
+    if (mine && hostInfo?.enabled && hostInfo.sharePolicy !== 'owner-only' && hostInfo.secret) {
       storageUrl = String(hostInfo.url || '').replace(/\/+$/, '');
       shareToken = createClassToken(hostInfo.secret, { shareId: cls.shareId, ownerId: cls.shareOwnerId || user });
       pin = hostInfo.pin || '';
@@ -1507,7 +1959,7 @@ function createLibrary({
       cls.shareToken = shareToken;
       cls.sharePin = pin;
       writeIndex();
-    } else if (hostInfo?.sharePolicy === 'owner-only') {
+    } else if (mine && hostInfo?.sharePolicy === 'owner-only') {
       storageUrl = '';
       shareToken = '';
       pin = '';
@@ -1532,6 +1984,7 @@ function createLibrary({
     if (!index || !user) return { ok: false, message: 'Sign in first to join a shared class.' };
     const parsed = typeof inviteInput === 'string' ? decodeClassInvite(inviteInput) : decodeClassInvite(encodeClassInvite(inviteInput || {}));
     if (!parsed) return { ok: false, message: 'That invite code doesn’t look valid.' };
+    if (parsed.via === 'account') return joinThroughAccount(parsed);
     const storage = typeof getStorage === 'function' ? getStorage() : null;
     if (!parsed.storageUrl && !storage) {
       return {
@@ -1589,6 +2042,12 @@ function createLibrary({
       shareOwnerId: parsed.ownerId || '',
       shareOwnerName: parsed.ownerName || '',
     });
+    // The account hears it's on a server, so it isn't shared through it as well.
+    if (!existing.sharedOnServer) {
+      existing.sharedOnServer = true;
+      existing.rev = (existing.rev || 0) + 1;
+      existing.dirty = true;
+    }
     writeIndex();
     emit();
     later(0);
@@ -1602,23 +2061,41 @@ function createLibrary({
     }
   }
 
-  function unlinkSharedClass(id) {
+  // Leaves a shared class, or stops sharing your own. The class and your lectures
+  // in it stay. Through the account, everyone else is out of your own (setup.sql).
+  // `force`: a class on a server from another computer, which only that one
+  // unlinks; forgotten here anyway (that computer is gone, say). If it still has
+  // it, it says so again at its next sync.
+  function unlinkSharedClass(id, { force = false } = {}) {
     const key = String(id || '').toLowerCase();
     const cls = index?.classes[key];
     if (!cls) return { ok: false };
-    for (const [sid, entry] of Object.entries(index.shared || {})) {
-      if (entry.classId !== key) continue;
-      delete index.shared[sid];
-      try { fs.unlinkSync(sharedBodyFile(sid)); } catch {}
+    if (cls.sharedOnServer && !sharedOnServerHere(cls) && cls.shareVia !== 'account') {
+      if (!force) return { ok: false, message: 'This class is shared on a storage server from another of your computers. Unlink it there.' };
+      cls.sharedOnServer = false;
+      cls.flagPending = true;
+      cls.rev = (cls.rev || 0) + 1;
+      cls.dirty = true;
+      writeIndex();
+      emit();
+      later(0);
+      return { ok: true };
     }
-    // Stops sharing your lectures too: their copies come off the class's storage.
-    if (cls.shareId) for (const meta of sharedFrom(key)) unshare(meta, cls);
-    cls.shareId = '';
-    cls.shareUrl = '';
-    cls.shareToken = '';
-    cls.sharePin = '';
-    cls.shareOwnerId = '';
-    cls.shareOwnerName = '';
+    if (cls.shareVia === 'account' && cls.shareId) {
+      const owner = isMe(cls.shareOwnerId);
+      index.accountLeaves = [...(index.accountLeaves || []).filter((l) => l.shareId !== cls.shareId), { shareId: cls.shareId, owner }];
+    } else if (cls.shareId) {
+      // Stops sharing your lectures too: their copies come off the class's storage.
+      for (const meta of sharedFrom(key)) unshare(meta, cls);
+    }
+    // Not on a server any more: the account hears so with the next upload.
+    if (sharedOnServerHere(cls)) {
+      cls.sharedOnServer = false;
+      cls.flagPending = true;
+      cls.rev = (cls.rev || 0) + 1;
+      cls.dirty = true;
+    }
+    dropShare(cls);
     writeIndex();
     emit();
     later(0);
@@ -1719,6 +2196,16 @@ function createLibrary({
         }
         if (user !== forUser) return;
       }
+      // Classes shared through the account, now that this account's own are up.
+      // A problem there doesn't hold up the rest; the next list tries again.
+      if (classesOk) {
+        try {
+          await syncAccountShares(client, forUser, { list });
+        } catch {
+          // (Offline, or the account hasn't got them yet.)
+        }
+        if (user !== forUser || !index) return;
+      }
       if (problem) throw problem;
       kickExternal(forUser);
       failures = 0;
@@ -1742,11 +2229,45 @@ function createLibrary({
     user = userId;
     folder = path.join(dataDir, String(userId).toLowerCase());
     fs.mkdirSync(folder, { recursive: true });
+    upgrading = false;
     index = loadIndex();
+    retireShares();
+    upgrading = false;
     classesOk = true;
     sync = { state: 'idle', message: '' };
     emit();
     later(0, { list: true });
+  }
+
+  // Your classes shared on a server this app ran and doesn't any more (the
+  // friend host "Share classes from this computer" was one) aren't shared now:
+  // nobody can reach it. Shared again, they go through the account.
+  function retireShares() {
+    const secrets = (typeof getRetiredSecrets === 'function' ? getRetiredSecrets() || [] : []).filter(Boolean);
+    if (!secrets.length) return;
+    const retired = (token) => Boolean(token) && secrets.some((secret) => verifyClassToken(secret, token));
+    // A friend let into one of yours there (through its class list, so under the
+    // class's own id) left it with neither address nor token: with no storage
+    // either, it's nowhere. Looked at once, on the first start after the upgrade,
+    // so a folder share whose storage is only switched off now and then stays.
+    const nowhere = (cls) => upgrading && cls.shareId === cls.id && !cls.shareUrl && !cls.shareToken && !storageForClass(cls);
+    let changed = false;
+    for (const cls of Object.values(index.classes)) {
+      if (!cls.shareId || cls.shareVia === 'account' || !(retired(cls.shareToken) || nowhere(cls))) continue;
+      if (cls.shareOwnerId && !isMe(cls.shareOwnerId)) continue;
+      dropShare(cls);
+      cls.sharedOnServer = false;
+      cls.flagPending = true;
+      cls.rev = (cls.rev || 0) + 1;
+      cls.dirty = true;
+      changed = true;
+    }
+    const deletes = index.sharedDeletes.filter((d) => !retired(d.shareToken));
+    if (deletes.length !== index.sharedDeletes.length) {
+      index.sharedDeletes = deletes;
+      changed = true;
+    }
+    if (changed) writeIndex();
   }
 
   function stop() {
@@ -1758,6 +2279,7 @@ function createLibrary({
     index = null;
     failures = 0;
     gone.clear();
+    sharedHere.clear();
     sync = { state: 'idle', message: '' };
     emit();
   }
@@ -1765,37 +2287,6 @@ function createLibrary({
   // The home screen opened, or the window came back: check the account for changes.
   function refresh() {
     later(0, { list: true });
-  }
-
-  // A friend was let into a class on `serverUrl`. A class that was only listed there
-  // (never shared) starts living on that server now, so its lectures go there. One
-  // that already lives somewhere keeps its place.
-  async function ensureClassSharedByShareId(shareId, { serverUrl = '' } = {}) {
-    if (!index || !user) return false;
-    const cls = Object.values(index.classes).find((c) => c.shareId === shareId || c.id === shareId);
-    if (!cls) return false;
-    if (!cls.shareUrl) {
-      const me = authorInfo();
-      const hostInfo = typeof getHostInfo === 'function' ? getHostInfo() : null;
-      const storage = typeof getStorage === 'function' ? getStorage() : null;
-      const there = { ...cls, shareId: cls.shareId || shareId };
-      attachShareDestination(there, me, hostInfo, storage);
-      const origin = (u) => String(u || '').replace(/\/+$/, '').toLowerCase();
-      if (there.shareUrl && (!serverUrl || origin(there.shareUrl) === origin(serverUrl))) {
-        Object.assign(cls, there, { classMetaDirty: true });
-      } else if (!cls.shareId) {
-        // Listed on the account's own server: it lives there, as before.
-        cls.shareId = shareId;
-        cls.shareOwnerId = cls.shareOwnerId || me.id;
-        cls.shareOwnerName = cls.shareOwnerName || me.name;
-        cls.classMetaDirty = true;
-      }
-      writeIndex();
-      emit();
-    }
-    await syncOneSharedClass(cls, user).catch(() => {});
-    emit();
-    return true;
   }
 
   return {
@@ -1817,7 +2308,6 @@ function createLibrary({
     getClassInvite,
     joinSharedClass,
     unlinkSharedClass,
-    ensureClassSharedByShareId,
     setPreferredPrimary,
   };
 }

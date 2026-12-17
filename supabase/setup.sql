@@ -167,6 +167,14 @@ create table if not exists public.classes (
   updated_at timestamptz not null default now()
 );
 create index if not exists classes_user on public.classes (user_id);
+-- Kept off friends' class lists (the class menu's "Hide from friends").
+alter table public.classes add column if not exists hidden boolean not null default false;
+-- Shared on a storage server from one of the account's computers, the way classes
+-- were shared before they went through the account (further down). Such a class
+-- stays off friends' class lists and isn't shared through the account as well:
+-- its classmates are on the server, and only that computer has its invite. Only
+-- that computer sets or clears it (src/library.js uploadClass).
+alter table public.classes add column if not exists shared_on_server boolean not null default false;
 alter table public.classes enable row level security;
 
 drop policy if exists "tnotetaker: own classes" on public.classes;
@@ -233,6 +241,8 @@ create table if not exists public.profiles (
   server_pin text not null default '' check (server_pin = '' or server_pin ~ '^[0-9A-F]{64}$'),
   updated_at timestamptz not null default now()
 );
+-- Whether friends see your classes and can ask to join (the Friends dialog's switch).
+alter table public.profiles add column if not exists show_classes boolean not null default false;
 alter table public.profiles enable row level security;
 
 drop policy if exists "tnotetaker: own profile, read" on public.profiles;
@@ -339,19 +349,38 @@ as $$
   delete from public.friend_requests r where r.id = request and r.from_user = (select auth.uid());
 $$;
 
+-- Each also leaves the other's shared classes, and their requests to join them go
+-- (the class tables are further down).
 create or replace function public.remove_friend(friend uuid)
 returns void
-language sql
+language plpgsql
 security definer
 set search_path = ''
 as $$
+declare
+  me uuid := auth.uid();
+begin
+  if friend = me then
+    return;
+  end if;
   delete from public.friendships f
-  where f.user_a = least((select auth.uid()), friend) and f.user_b = greatest((select auth.uid()), friend);
+  where f.user_a = least(me, friend) and f.user_b = greatest(me, friend);
+  delete from public.class_members m
+  using public.class_shares s
+  where m.share_id = s.share_id
+    and ((s.owner_id = me and m.user_id = friend) or (s.owner_id = friend and m.user_id = me));
+  delete from public.class_join_requests r
+  using public.classes c
+  where r.class_id = c.id
+    and ((c.user_id = me and r.from_user = friend) or (c.user_id = friend and r.from_user = me));
+end;
 $$;
 
 -- Your friends, the requests waiting for you, and the ones you sent. A request
 -- waiting for you shows who sent it (their email and name), not their account id.
-create or replace function public.my_friends()
+-- (Dropped first: a function's columns can't change in place.)
+drop function if exists public.my_friends();
+create function public.my_friends()
 returns table (
   kind text,
   request_id uuid,
@@ -361,7 +390,8 @@ returns table (
   device_keys text[],
   server_url text,
   server_pin text,
-  since timestamptz
+  since timestamptz,
+  show_classes boolean
 )
 language sql
 stable
@@ -374,19 +404,19 @@ as $$
     where u.id = (select auth.uid())
   )
   select 'friend', null::uuid, o.id, o.email::text, coalesce(p.display_name, ''), coalesce(p.device_keys, '{}'),
-    coalesce(p.server_url, ''), coalesce(p.server_pin, ''), f.created_at
+    coalesce(p.server_url, ''), coalesce(p.server_pin, ''), f.created_at, coalesce(p.show_classes, false)
   from public.friendships f
   join me on me.id in (f.user_a, f.user_b)
   join auth.users o on o.id = case when f.user_a = me.id then f.user_b else f.user_a end
   left join public.profiles p on p.user_id = o.id
   union all
-  select 'incoming', r.id, null::uuid, o.email::text, coalesce(p.display_name, ''), '{}'::text[], '', '', r.created_at
+  select 'incoming', r.id, null::uuid, o.email::text, coalesce(p.display_name, ''), '{}'::text[], '', '', r.created_at, false
   from public.friend_requests r
   join me on me.confirmed and r.to_email = me.email
   join auth.users o on o.id = r.from_user
   left join public.profiles p on p.user_id = o.id
   union all
-  select 'outgoing', r.id, null::uuid, r.to_email, '', '{}'::text[], '', '', r.created_at
+  select 'outgoing', r.id, null::uuid, r.to_email, '', '{}'::text[], '', '', r.created_at, false
   from public.friend_requests r
   join me on r.from_user = me.id;
 $$;
@@ -490,5 +520,476 @@ grant execute on function public.request_friend(text), public.answer_friend(uuid
   public.clear_profile_server(text), public.add_device_key(text)
   to authenticated;
 
--- The API picks up the new table and function now rather than in a minute.
+-- ---------------------------------------------------------------------------
+-- Shared classes (src/library.js), through the account, so nobody's computer or
+-- server has to be reachable from anyone else's. A shared class is one of its
+-- owner's classes. Everyone in it, the owner too, has a row in class_members
+-- naming the class of their own that holds it, and each of them sees the
+-- lectures the others keep in theirs. Those lectures stay in their authors' own
+-- rows (no copies, nothing taken from anyone else's allowance); only the
+-- functions below read them for classmates, so the lectures table's own rule
+-- (each account reads its own) stays as it is.
+--
+-- Friends see each other's classes (names, never what's in them) once they turn
+-- on showing them (profiles.show_classes), except hidden ones, and ask to join.
+-- The owner lets them in or not. Anyone else joins with the class's invite code,
+-- which only its owner gets. A class shared on a storage server before this
+-- (src/storage.js, classes.shared_on_server) stays there, joined by its invite.
+-- Deleting a class takes its share with it (the owner's) or leaves it (anyone
+-- else's), and unfriending takes each out of the other's classes.
+
+-- Helpers for the functions below; the API can't reach them.
+create schema if not exists tnt_private;
+revoke all on schema tnt_private from public, anon, authenticated;
+
+create table if not exists public.class_shares (
+  share_id uuid primary key default gen_random_uuid(),
+  class_id uuid not null unique references public.classes (id) on delete cascade,
+  owner_id uuid not null references auth.users (id) on delete cascade,
+  invite_code text not null check (char_length(invite_code) between 32 and 100),
+  created_at timestamptz not null default now()
+);
+create index if not exists class_shares_owner on public.class_shares (owner_id);
+alter table public.class_shares enable row level security;
+
+create table if not exists public.class_members (
+  share_id uuid not null references public.class_shares (share_id) on delete cascade,
+  user_id uuid not null references auth.users (id) on delete cascade,
+  class_id uuid not null unique references public.classes (id) on delete cascade,
+  joined_at timestamptz not null default now(),
+  primary key (share_id, user_id)
+);
+create index if not exists class_members_user on public.class_members (user_id);
+alter table public.class_members enable row level security;
+
+-- A friend's request to join a class, waiting for its owner.
+create table if not exists public.class_join_requests (
+  id uuid primary key default gen_random_uuid(),
+  class_id uuid not null references public.classes (id) on delete cascade,
+  from_user uuid not null references auth.users (id) on delete cascade,
+  created_at timestamptz not null default now(),
+  unique (class_id, from_user)
+);
+create index if not exists class_join_requests_from on public.class_join_requests (from_user);
+alter table public.class_join_requests enable row level security;
+
+create or replace function tnt_private.friends(a uuid, b uuid)
+returns boolean
+language sql
+stable
+set search_path = ''
+as $$
+  select exists (select 1 from public.friendships f where f.user_a = least(a, b) and f.user_b = greatest(a, b));
+$$;
+
+-- A class someone keeps a class they joined in (not one they share themselves).
+create or replace function tnt_private.joined(target uuid)
+returns boolean
+language sql
+stable
+set search_path = ''
+as $$
+  select exists (
+    select 1 from public.class_members m join public.class_shares s on s.share_id = m.share_id
+    where m.class_id = target and s.class_id <> target
+  );
+$$;
+
+-- `target`'s share, made now (with its owner in it) if it has none.
+create or replace function tnt_private.share_of(target uuid, owner uuid)
+returns uuid
+language plpgsql
+set search_path = ''
+as $$
+declare
+  found_share uuid;
+begin
+  perform pg_advisory_xact_lock(hashtextextended('tnotetaker class share ' || target::text, 0));
+  select s.share_id into found_share from public.class_shares s where s.class_id = target;
+  if found_share is null then
+    -- Two random UUIDs: 244 random bits.
+    insert into public.class_shares (class_id, owner_id, invite_code)
+    values (target, owner, replace(gen_random_uuid()::text || gen_random_uuid()::text, '-', ''))
+    returning share_id into found_share;
+    insert into public.class_members (share_id, user_id, class_id) values (found_share, owner, target);
+  end if;
+  return found_share;
+end;
+$$;
+
+-- Puts `member` in a share, in a class of their own made for it: named like the
+-- owner's, with " (2)" and on if they have one by that name (as the app does).
+-- Returns that class, or the one they're in it with already.
+create or replace function tnt_private.add_member(target_share uuid, member uuid)
+returns uuid
+language plpgsql
+set search_path = ''
+as $$
+declare
+  theirs uuid;
+  wanted text;
+  shade text;
+  pick text;
+  n integer := 2;
+begin
+  perform pg_advisory_xact_lock(hashtextextended('tnotetaker class members ' || target_share::text, 0));
+  select m.class_id into theirs from public.class_members m where m.share_id = target_share and m.user_id = member;
+  if theirs is not null then
+    return theirs;
+  end if;
+  select c.name, c.color into wanted, shade
+  from public.class_shares s join public.classes c on c.id = s.class_id
+  where s.share_id = target_share;
+  pick := wanted;
+  while n < 100 and exists (select 1 from public.classes c where c.user_id = member and lower(c.name) = lower(pick)) loop
+    pick := trim(left(wanted, 55)) || ' (' || n || ')';
+    n := n + 1;
+  end loop;
+  theirs := gen_random_uuid();
+  insert into public.classes (id, user_id, name, color) values (theirs, member, pick, shade);
+  insert into public.class_members (share_id, user_id, class_id) values (target_share, member, theirs);
+  return theirs;
+end;
+$$;
+
+revoke all on all functions in schema tnt_private from public, anon, authenticated;
+
+-- Whether your friends see your classes.
+create or replace function public.set_show_classes(show boolean)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+begin
+  if me is null then
+    raise exception 'TNT_NOT_SIGNED_IN' using errcode = 'P0001';
+  end if;
+  insert into public.profiles as p (user_id, show_classes) values (me, coalesce(show, false))
+  on conflict (user_id) do update set show_classes = excluded.show_classes, updated_at = now();
+end;
+$$;
+
+-- A friend's classes you can see, and where you stand with each: 'member',
+-- 'requested' or ''. Only while they show their classes to friends, and never
+-- hidden ones, ones they joined (someone else's) or ones on a storage server.
+create or replace function public.friend_classes(friend uuid)
+returns table (class_id uuid, name text, color text, status text)
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select c.id, c.name, c.color,
+    case
+      when exists (
+        select 1 from public.class_shares s join public.class_members m on m.share_id = s.share_id
+        where s.class_id = c.id and m.user_id = (select auth.uid())
+      ) then 'member'
+      when exists (
+        select 1 from public.class_join_requests r where r.class_id = c.id and r.from_user = (select auth.uid())
+      ) then 'requested'
+      else ''
+    end
+  from public.classes c
+  join public.profiles p on p.user_id = c.user_id
+  where c.user_id = friend
+    and friend <> (select auth.uid())
+    and p.show_classes
+    and not c.hidden
+    and not c.shared_on_server
+    and tnt_private.friends(friend, (select auth.uid()))
+    and not tnt_private.joined(c.id)
+  order by c.created_at, c.id
+  limit 500;
+$$;
+
+-- Asks to join a friend's class (one friend_classes lists). Returns 'member' if
+-- you're in it already, else 'requested'.
+create or replace function public.request_join_class(target uuid)
+returns text
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  owner uuid;
+begin
+  if me is null then
+    raise exception 'TNT_NOT_SIGNED_IN' using errcode = 'P0001';
+  end if;
+  select c.user_id into owner
+  from public.classes c join public.profiles p on p.user_id = c.user_id
+  where c.id = target and p.show_classes and not c.hidden and not c.shared_on_server and not tnt_private.joined(c.id);
+  if owner is null or owner = me or not tnt_private.friends(owner, me) then
+    raise exception 'TNT_CLASS_UNAVAILABLE' using errcode = 'P0001';
+  end if;
+  if exists (
+    select 1 from public.class_shares s join public.class_members m on m.share_id = s.share_id
+    where s.class_id = target and m.user_id = me
+  ) then
+    return 'member';
+  end if;
+  -- 100 waiting at most per account, so the table can't be filled.
+  perform pg_advisory_xact_lock(hashtextextended('tnotetaker join requests ' || me::text, 0));
+  if not exists (select 1 from public.class_join_requests r where r.class_id = target and r.from_user = me)
+    and (select count(*) from public.class_join_requests r where r.from_user = me) >= 100 then
+    raise exception 'TNT_TOO_MANY_JOIN_REQUESTS' using errcode = 'P0001';
+  end if;
+  insert into public.class_join_requests (class_id, from_user) values (target, me)
+  on conflict (class_id, from_user) do nothing;
+  return 'requested';
+end;
+$$;
+
+-- Requests to join your classes, from friends ('incoming'), and yours
+-- ('outgoing'). `user_id` is who asked (incoming) or whose class it is (outgoing).
+create or replace function public.my_join_requests()
+returns table (
+  id uuid,
+  direction text,
+  class_id uuid,
+  class_name text,
+  user_id uuid,
+  email text,
+  display_name text,
+  created_at timestamptz
+)
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select r.id, 'incoming', c.id, c.name, u.id, u.email::text, coalesce(p.display_name, ''), r.created_at
+  from public.class_join_requests r
+  join public.classes c on c.id = r.class_id and c.user_id = (select auth.uid())
+  join auth.users u on u.id = r.from_user
+  left join public.profiles p on p.user_id = r.from_user
+  where tnt_private.friends(r.from_user, (select auth.uid()))
+  union all
+  -- (Only while you could still ask: a class hidden since doesn't show.)
+  select r.id, 'outgoing', c.id, c.name, c.user_id, '', coalesce(p.display_name, ''), r.created_at
+  from public.class_join_requests r
+  join public.classes c on c.id = r.class_id
+  join public.profiles p on p.user_id = c.user_id
+  where r.from_user = (select auth.uid())
+    and p.show_classes and not c.hidden and not c.shared_on_server
+    and tnt_private.friends(c.user_id, (select auth.uid()))
+  order by 8, 1
+  limit 500;
+$$;
+
+-- Answers a request to join one of your classes. Yes: they're in (the class is
+-- shared now if it wasn't). No: the request goes.
+create or replace function public.answer_join_request(request uuid, accept boolean)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  wanted uuid;
+  asker uuid;
+begin
+  select r.class_id, r.from_user into wanted, asker
+  from public.class_join_requests r join public.classes c on c.id = r.class_id
+  where r.id = request and c.user_id = me
+  for update of r;
+  if not found then
+    return;
+  end if;
+  if not coalesce(accept, false) then
+    delete from public.class_join_requests r where r.id = request;
+    return;
+  end if;
+  if not tnt_private.friends(me, asker) then
+    raise exception 'TNT_NOT_FRIENDS' using errcode = 'P0001';
+  end if;
+  if tnt_private.joined(wanted) then
+    raise exception 'TNT_CLASS_JOINED' using errcode = 'P0001';
+  end if;
+  if exists (select 1 from public.classes c where c.id = wanted and c.shared_on_server) then
+    raise exception 'TNT_CLASS_ON_SERVER' using errcode = 'P0001';
+  end if;
+  perform tnt_private.add_member(tnt_private.share_of(wanted, me), asker);
+  delete from public.class_join_requests r where r.id = request;
+end;
+$$;
+
+-- Takes back your request to join a class.
+create or replace function public.cancel_join_request(request uuid)
+returns void
+language sql
+security definer
+set search_path = ''
+as $$
+  delete from public.class_join_requests r where r.id = request and r.from_user = (select auth.uid());
+$$;
+
+-- Shares one of your classes (if it isn't yet), and gives its share and invite
+-- code. A class you joined can't be (only its owner hands out its code), nor one
+-- shared on a storage server.
+create or replace function public.share_class(target uuid)
+returns table (share_id uuid, invite_code text)
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  shared uuid;
+begin
+  if me is null then
+    raise exception 'TNT_NOT_SIGNED_IN' using errcode = 'P0001';
+  end if;
+  if not exists (select 1 from public.classes c where c.id = target and c.user_id = me) then
+    raise exception 'TNT_CLASS_NOT_SAVED' using errcode = 'P0001';
+  end if;
+  if tnt_private.joined(target) then
+    raise exception 'TNT_CLASS_JOINED' using errcode = 'P0001';
+  end if;
+  if exists (select 1 from public.classes c where c.id = target and c.shared_on_server) then
+    raise exception 'TNT_CLASS_ON_SERVER' using errcode = 'P0001';
+  end if;
+  shared := tnt_private.share_of(target, me);
+  return query select s.share_id, s.invite_code from public.class_shares s where s.share_id = shared;
+end;
+$$;
+
+-- Joins a class with its invite code, in a class of yours made for it. Returns
+-- that class, and whose the shared class is.
+create or replace function public.join_class_with_code(share uuid, code text)
+returns table (class_id uuid, name text, color text, created_at timestamptz, updated_at timestamptz, owner_id uuid, owner_name text)
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  me uuid := auth.uid();
+  mine uuid;
+begin
+  if me is null then
+    raise exception 'TNT_NOT_SIGNED_IN' using errcode = 'P0001';
+  end if;
+  if not exists (
+    select 1 from public.class_shares s where s.share_id = join_class_with_code.share and s.invite_code = coalesce(code, '')
+  ) then
+    raise exception 'TNT_BAD_INVITE' using errcode = 'P0001';
+  end if;
+  mine := tnt_private.add_member(join_class_with_code.share, me);
+  return query
+    select c.id, c.name, c.color, c.created_at, c.updated_at, s.owner_id, coalesce(p.display_name, '')
+    from public.classes c
+    join public.class_shares s on s.share_id = join_class_with_code.share
+    left join public.profiles p on p.user_id = s.owner_id
+    where c.id = mine;
+end;
+$$;
+
+-- The shared classes you're in, yours too: the class of yours that holds each,
+-- whose it is, the owner's name and color for it, and (yours only) its code.
+create or replace function public.my_class_shares()
+returns table (share_id uuid, class_id uuid, owner_id uuid, owner_name text, name text, color text, invite_code text)
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select s.share_id, m.class_id, s.owner_id, coalesce(p.display_name, ''), oc.name, oc.color,
+    case when s.owner_id = (select auth.uid()) then s.invite_code else '' end
+  from public.class_members m
+  join public.class_shares s on s.share_id = m.share_id
+  join public.classes oc on oc.id = s.class_id
+  left join public.profiles p on p.user_id = s.owner_id
+  where m.user_id = (select auth.uid())
+  order by m.joined_at, s.share_id;
+$$;
+
+-- Stops sharing one of your classes. Everyone else is out of it; their classes
+-- and lectures stay theirs.
+create or replace function public.unshare_class(share uuid)
+returns void
+language sql
+security definer
+set search_path = ''
+as $$
+  delete from public.class_shares s where s.share_id = unshare_class.share and s.owner_id = (select auth.uid());
+$$;
+
+-- Leaves a class you joined. Your class and lectures stay yours.
+create or replace function public.leave_class(share uuid)
+returns void
+language sql
+security definer
+set search_path = ''
+as $$
+  delete from public.class_members m
+  using public.class_shares s
+  where m.share_id = leave_class.share and s.share_id = m.share_id
+    and m.user_id = (select auth.uid()) and s.owner_id <> m.user_id;
+$$;
+
+-- The lectures your classmates keep in the classes you share with them: their
+-- cards, not what's in them (class_lecture_body). Yours aren't listed.
+create or replace function public.classmates_lectures()
+returns table (
+  share_id uuid,
+  id uuid,
+  author_id uuid,
+  author_name text,
+  title text,
+  started_at timestamptz,
+  duration real,
+  preview text,
+  note_count integer,
+  size integer,
+  updated_at timestamptz
+)
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select mine.share_id, l.id, l.user_id, coalesce(p.display_name, ''), l.title, l.started_at, l.duration,
+    l.preview, l.note_count, l.size, l.updated_at
+  from public.class_members mine
+  join public.class_members theirs on theirs.share_id = mine.share_id and theirs.user_id <> mine.user_id
+  join public.lectures l on l.user_id = theirs.user_id and l.class_id = theirs.class_id
+  left join public.profiles p on p.user_id = theirs.user_id
+  where mine.user_id = (select auth.uid());
+$$;
+
+-- What's in a classmate's lecture (`body`, as in lectures), and its version.
+create or replace function public.class_lecture_body(lecture uuid)
+returns table (body text, updated_at timestamptz)
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select l.body, l.updated_at
+  from public.lectures l
+  join public.class_members theirs on theirs.user_id = l.user_id and theirs.class_id = l.class_id
+  join public.class_members mine on mine.share_id = theirs.share_id and mine.user_id = (select auth.uid())
+  where l.id = class_lecture_body.lecture
+  limit 1;
+$$;
+
+revoke all on public.class_shares, public.class_members, public.class_join_requests from anon, authenticated;
+revoke execute on function public.set_show_classes(boolean), public.friend_classes(uuid), public.request_join_class(uuid),
+  public.my_join_requests(), public.answer_join_request(uuid, boolean), public.cancel_join_request(uuid),
+  public.share_class(uuid), public.join_class_with_code(uuid, text), public.my_class_shares(), public.unshare_class(uuid),
+  public.leave_class(uuid), public.classmates_lectures(), public.class_lecture_body(uuid)
+  from public, anon;
+grant execute on function public.set_show_classes(boolean), public.friend_classes(uuid), public.request_join_class(uuid),
+  public.my_join_requests(), public.answer_join_request(uuid, boolean), public.cancel_join_request(uuid),
+  public.share_class(uuid), public.join_class_with_code(uuid, text), public.my_class_shares(), public.unshare_class(uuid),
+  public.leave_class(uuid), public.classmates_lectures(), public.class_lecture_body(uuid)
+  to authenticated;
+
+-- The API picks up the new tables and functions now rather than in a minute.
 notify pgrst, 'reload schema';

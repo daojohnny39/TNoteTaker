@@ -43,10 +43,8 @@ const {
   createRemoteStore,
   createStorageServer,
   suggestServerUrl,
-  decodeClassInvite,
   decodeClaimLink,
   probeCertificate,
-  urlIdentity,
 } = require('./storage');
 const { loadOrMakeCertificate, cleanFingerprint } = require('./tls');
 const { connectionSecurity, openNetworkStatus } = require('./network');
@@ -82,7 +80,6 @@ const NOTES_PROVIDERS = ['claude', 'openai', 'antigravity'];
 const NOTE_FONTS = ['playpen', 'shantell', 'inter', 'opendyslexic'];
 const STORAGE_MODES = ['none', 'folder', 'remote'];
 const DEFAULT_STORAGE_PORT = 47832;
-const DEFAULT_FRIEND_PORT = 47833;
 const NOTES_TIMEOUT = 90_000;
 const MAX_NOTES_PROMPT = 40_000;
 
@@ -117,11 +114,9 @@ let devices = null; // the account's other computers, created once the app is re
 let library = null; // saved lectures, created once the app is ready
 let storageServer = null; // built-in long-term storage HTTP host
 let storageHostState = { enabled: false, running: false, url: '', port: DEFAULT_STORAGE_PORT, error: '' };
-let friendServer = null; // lightweight direct friend & shared-class host (no personal drive shared)
-let friendHostState = { enabled: false, running: false, url: '', port: DEFAULT_FRIEND_PORT, error: '' };
-// The address and certificate each host last ran with, to ask the library to sync
-// when one starts or moves (see refreshForHost).
-const hostRefreshed = { storage: '', friend: '' };
+// The address and certificate the storage host last ran with, to ask the library
+// to sync when it starts or moves (see refreshForHost).
+const hostRefreshed = { storage: '' };
 let servingBlocker = null; // keeps this computer awake while it runs Whisper for another
 let relaunchArgs = null; // the Mac app's restart after an update, opened in will-quit
 let status = {
@@ -256,13 +251,11 @@ function cleanPrefs(input) {
   if (typeof input.storageHostKey === 'string' && input.storageHostKey.length <= 256) out.storageHostKey = input.storageHostKey.trim();
   if (typeof input.storageHostSecret === 'string' && input.storageHostSecret.length <= 256) out.storageHostSecret = input.storageHostSecret.trim();
   if (SHARE_POLICIES.includes(input.storageSharePolicy)) out.storageSharePolicy = input.storageSharePolicy;
-  // Lightweight direct friend host (connects with friends without sharing any personal drive).
+  // The friend host ("Share classes from this computer") this app ran before
+  // classes were shared through the account. Only read from the prefs file:
+  // classes shared on it stop being shared (library.js retireShares), and while
+  // its switch is still on, Friends says where it went (friends:status).
   if (typeof input.friendHostEnabled === 'boolean') out.friendHostEnabled = input.friendHostEnabled;
-  if (Number.isFinite(Number(input.friendHostPort))) {
-    const port = Math.round(Number(input.friendHostPort));
-    if (port >= 1024 && port <= 65535) out.friendHostPort = port;
-  }
-  if (typeof input.friendHostKey === 'string' && input.friendHostKey.length <= 256) out.friendHostKey = input.friendHostKey.trim();
   if (typeof input.friendHostSecret === 'string' && input.friendHostSecret.length <= 256) out.friendHostSecret = input.friendHostSecret.trim();
   if (typeof input.serverClientId === 'string' && /^[a-zA-Z0-9._-]{8,120}$/.test(input.serverClientId)) {
     out.serverClientId = input.serverClientId;
@@ -312,10 +305,8 @@ function loadPrefs() {
     storageHostKey: '',
     storageHostSecret: '',
     storageSharePolicy: 'shared-classes',
-    friendHostEnabled: false,
-    friendHostPort: DEFAULT_FRIEND_PORT,
-    friendHostKey: '',
     friendHostSecret: '',
+    friendHostEnabled: false,
     starredBranches: [],
     serverPins: {},
   };
@@ -380,9 +371,8 @@ function pinFor(url) {
   if (prefs?.serverPins?.[origin]) return prefs.serverPins[origin];
   if (claimed?.pin && originOf(claimed.url) === origin) return claimed.pin;
   if (storageServer && originOf(storageHostState.url) === origin) return storageServer.fingerprint();
-  if (friendServer && originOf(friendHostState.url) === origin) return friendServer.fingerprint();
-  // (A friend's fingerprint is used for that friend's server only, in friendStore():
-  // anyone can put any address in their profile.)
+  // (A friend's fingerprint is used for that friend's server only, in the library's
+  // getPinFor: anyone can put any address in their profile.)
   return '';
 }
 
@@ -425,8 +415,9 @@ function currentOwnerId() {
   return prefs.serverClientId;
 }
 
+// The classes shared on this computer's storage host (not through the account).
 function sharedClassAllowList(classes = library?.status()?.classes || []) {
-  return classes.map((c) => c.shareId || (c.publishedDir ? c.id : '')).filter(Boolean);
+  return classes.filter((c) => c.shareId && c.shareVia !== 'account').map((c) => c.shareId);
 }
 
 // This computer's own server, as others reach it: https, on its LAN or Tailscale address.
@@ -447,33 +438,9 @@ function storageHostSnapshot() {
   };
 }
 
-function friendRelayRoot() {
-  return path.join(app.getPath('userData'), 'friends-relay');
-}
-
-function friendHostSnapshot() {
-  return {
-    ...friendHostState,
-    enabled: Boolean(prefs?.friendHostEnabled && !prefs?.storageHostEnabled),
-    port: prefs?.friendHostPort || DEFAULT_FRIEND_PORT,
-    rootDir: friendRelayRoot(),
-    ownerKey: prefs?.friendHostKey || '',
-    secret: prefs?.friendHostSecret || '',
-    sharePolicy: 'shared-classes',
-    pin: friendServer?.fingerprint() || '',
-    allowedShareIds: new Set(sharedClassAllowList()),
-  };
-}
-
-function activeShareHostSnapshot() {
-  if (prefs?.storageHostEnabled) return storageHostSnapshot();
-  if (prefs?.friendHostEnabled) return friendHostSnapshot();
-  return storageHostSnapshot();
-}
-
-// The library publishes your class names to the host that's running (see
-// syncExternalStorage in library.js), so it syncs again when a host starts, or comes
-// back on a new address or certificate; not on every settings change.
+// Classes shared on the storage host sync with it (syncExternalStorage in
+// library.js), so the library syncs again when the host starts, or comes back on
+// a new address or certificate; not on every settings change.
 function refreshForHost(which, snap) {
   const key = snap.running ? `${snap.url}|${snap.pin}` : '';
   if (key && key !== hostRefreshed[which]) {
@@ -568,89 +535,6 @@ async function syncStorageHost() {
   return snap;
 }
 
-async function syncFriendHost() {
-  if (!prefs) return friendHostSnapshot();
-  if (!prefs.friendHostEnabled || prefs.storageHostEnabled) {
-    if (friendServer) {
-      await friendServer.close().catch(() => {});
-      friendServer = null;
-    }
-    friendHostState = { enabled: Boolean(prefs.friendHostEnabled), running: false, url: '', port: prefs.friendHostPort, error: '' };
-    hostRefreshed.friend = '';
-    return friendHostSnapshot();
-  }
-  let generated = false;
-  if (!prefs.friendHostKey) {
-    prefs.friendHostKey = crypto.randomBytes(18).toString('base64url');
-    generated = true;
-  }
-  if (!prefs.friendHostSecret) {
-    prefs.friendHostSecret = crypto.randomBytes(24).toString('base64url');
-    generated = true;
-  }
-  if (generated) writePrefsFile();
-
-  const rootDir = friendRelayRoot();
-  const allowedShareIds = sharedClassAllowList();
-  try {
-    fs.mkdirSync(rootDir, { recursive: true });
-    if (!friendServer) {
-      friendServer = createStorageServer({
-        rootDir,
-        tls: loadOrMakeCertificate(rootDir),
-        httpsOnly: true,
-        claimedBy: currentOwnerId(),
-        ownerName: resolveAuthorName(),
-        ownerKey: prefs.friendHostKey,
-        secret: prefs.friendHostSecret,
-        sharePolicy: 'shared-classes',
-        allowFriendSharedClasses: true,
-        allowFriendPersonalBackups: false,
-        requireJoinApproval: true,
-        allowedShareIds,
-      });
-      // Saved state names who owned it last; it's the signed-in account's now.
-      friendServer.updateConfig(hostOwner());
-      let addr;
-      try {
-        addr = await friendServer.listen(prefs.friendHostPort, '0.0.0.0');
-      } catch (err) {
-        if (err.code !== 'EADDRINUSE') throw err;
-        addr = await friendServer.listen(0, '0.0.0.0');
-      }
-      friendHostState = {
-        enabled: true,
-        running: true,
-        url: hostUrl(addr.port),
-        port: addr.port,
-        error: '',
-      };
-    } else {
-      const currentPort = friendServer.address()?.port || prefs.friendHostPort;
-      friendServer.updateConfig({
-        rootDir,
-        ...hostOwner(),
-        ownerKey: prefs.friendHostKey,
-        secret: prefs.friendHostSecret,
-        sharePolicy: 'shared-classes',
-        allowedShareIds,
-      });
-      friendHostState = {
-        enabled: true,
-        running: true,
-        url: hostUrl(currentPort),
-        port: currentPort,
-        error: '',
-      };
-    }
-  } catch (err) {
-    friendHostState = { enabled: true, running: false, url: '', port: prefs.friendHostPort, error: err.message };
-  }
-  const snap = friendHostSnapshot();
-  refreshForHost('friend', snap);
-  return snap;
-}
-
 // The storage key, only while the URL is the one it was given for (storage-keys.js).
 function storageKey(p = prefs) {
   return storageKeyFor(p);
@@ -658,10 +542,14 @@ function storageKey(p = prefs) {
 
 async function setPrefs(patch, { bindKey = false } = {}) {
   const prevStorage = prefs
-    ? `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${storageKey()}|${prefs.storageHostEnabled}|${prefs.storageHostDir}|${prefs.friendHostEnabled}`
+    ? `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${storageKey()}|${prefs.storageHostEnabled}|${prefs.storageHostDir}`
     : '';
   const before = prefs;
-  prefs = mergeStoragePrefs(prefs, cleanPrefs(patch), { bindKey });
+  const clean = cleanPrefs(patch);
+  // The retired friend host's settings come only from the prefs file.
+  delete clean.friendHostEnabled;
+  delete clean.friendHostSecret;
+  prefs = mergeStoragePrefs(prefs, clean, { bindKey });
   // "Account cloud sync only" picked by the user: the account's server isn't
   // connected again behind the user's back (see maybeAutoConnectClaimedServer).
   if (before && patch?.storageMode !== undefined && prefs.storageMode !== before.storageMode) {
@@ -670,8 +558,8 @@ async function setPrefs(patch, { bindKey = false } = {}) {
   applyTheme();
   devices?.update({ sharing: prefs.shareEngine, claimedServerUrl: ownedServerUrl() });
   writePrefsFile();
-  await Promise.all([syncStorageHost(), syncFriendHost()]);
-  const nextStorage = `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${storageKey()}|${prefs.storageHostEnabled}|${prefs.storageHostDir}|${prefs.friendHostEnabled}`;
+  await syncStorageHost();
+  const nextStorage = `${prefs.storageMode}|${prefs.storageFolder}|${prefs.storageUrl}|${storageKey()}|${prefs.storageHostEnabled}|${prefs.storageHostDir}`;
   if (nextStorage !== prevStorage) {
     library?.refresh();
     afterStorageChange?.();
@@ -1255,7 +1143,7 @@ app.whenReady().then(() => {
   ipcMain.handle('library:share-class', (_event, id) => library.shareClass(id));
   ipcMain.handle('library:class-invite', (_event, id) => library.getClassInvite(id));
   ipcMain.handle('library:join-class', (_event, invite) => library.joinSharedClass(invite));
-  ipcMain.handle('library:unlink-class', (_event, id) => library.unlinkSharedClass(id));
+  ipcMain.handle('library:unlink-class', (_event, { id, force } = {}) => library.unlinkSharedClass(id, { force: force === true }));
   ipcMain.handle('library:set-primary', (_event, { id, siblings } = {}) => library.setPreferredPrimary(id, siblings));
   ipcMain.handle('storage:pick-folder', async () => {
     const res = await dialog.showOpenDialog(win || undefined, {
@@ -1344,18 +1232,15 @@ app.whenReady().then(() => {
     const url = String(overrideUrl || '').trim().replace(/\/+$/, '')
       || (prefs.storageMode === 'remote' && prefs.storageUrl)
       || (prefs.storageHostEnabled && storageHostState.url)
-      || (prefs.friendHostEnabled && friendHostState.url)
       || '';
     if (!url) return null;
     let token = '';
     if (overrideUrl) {
       if (overrideUrl === prefs.storageUrl) token = storageKey();
       else if (prefs.storageHostEnabled && overrideUrl === storageHostState.url) token = prefs.storageHostKey || '';
-      else if (prefs.friendHostEnabled && overrideUrl === friendHostState.url) token = prefs.friendHostKey || '';
     } else {
       token = (prefs.storageMode === 'remote' && prefs.storageUrl ? storageKey() : '')
-        || (prefs.storageHostEnabled ? prefs.storageHostKey : '')
-        || (prefs.friendHostEnabled ? prefs.friendHostKey : '');
+        || (prefs.storageHostEnabled ? prefs.storageHostKey : '');
     }
     return createRemoteStore(url, { token, pin: pinFor(url) });
   }
@@ -1592,29 +1477,11 @@ app.whenReady().then(() => {
 
   // --- friends: added by sign-up email, through the account ---------------------
   //
-  // The friend list lives in the account (supabase/setup.sql). This computer's own
-  // servers let in exactly those friends (syncFriendsToServers), and a friend's
-  // computer signs in to them with its own device key (storage.js signIn). Each
-  // friend's server address and certificate come from their profile, so nothing a
-  // server says can point this app somewhere else.
-
-  const joinStoreFile = () => path.join(app.getPath('userData'), 'friends-peers.json');
-  // Classes this computer asked to join ("<server url>|<shareId>"): only those are
-  // joined when a server says a request was approved.
-  function loadJoinStore() {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(joinStoreFile(), 'utf8'));
-      return { joins: parsed?.joins && typeof parsed.joins === 'object' ? parsed.joins : {} };
-    } catch {
-      return { joins: {} };
-    }
-  }
-  function saveJoinStore(data) {
-    try {
-      fs.mkdirSync(path.dirname(joinStoreFile()), { recursive: true });
-      fs.writeFileSync(joinStoreFile(), JSON.stringify({ joins: data.joins }, null, 2));
-    } catch {}
-  }
+  // The friend list lives in the account (supabase/setup.sql), and so do friends'
+  // classes, requests to join them, and shared classes themselves (library.js), so
+  // no computer or server has to be reachable from a friend's. This account's own
+  // servers still learn its friends (syncFriendsToServers), for classes shared on
+  // them before classes went through the account.
 
   // The servers this account runs: the one it claimed, and this computer's own.
   function ownServers() {
@@ -1623,9 +1490,6 @@ app.whenReady().then(() => {
     if (owned) list.push({ url: owned, token: storageKey(), pin: pinFor(owned) });
     if (prefs.storageHostEnabled && storageServer && storageHostState.url) {
       list.push({ url: storageHostState.url, token: prefs.storageHostKey, pin: storageServer.fingerprint() });
-    }
-    if (prefs.friendHostEnabled && friendServer && friendHostState.url) {
-      list.push({ url: friendHostState.url, token: prefs.friendHostKey, pin: friendServer.fingerprint() });
     }
     return list;
   }
@@ -1653,9 +1517,7 @@ app.whenReady().then(() => {
       ? { url: claimed.url, pin: claimed.pin || '' }
       : prefs.storageHostEnabled && storageServer && storageHostState.url
         ? { url: storageHostState.url, pin: storageServer.fingerprint() }
-        : prefs.friendHostEnabled && friendServer && friendHostState.url
-          ? { url: friendHostState.url, pin: friendServer.fingerprint() }
-          : null;
+        : null;
     const name = resolveAuthorName();
     const intent = JSON.stringify([user.id, name, server]);
     if (intent === lastProfile) return;
@@ -1698,11 +1560,12 @@ app.whenReady().then(() => {
     if (allOk) lastFriendSync = signature;
   }
 
-  // The friend list from the account, with this computer's key listed, the profile
-  // up to date, and this account's servers told. Quietly: for sign-in and a timer.
+  // The friend list and class join requests from the account, with this
+  // computer's key listed, the profile up to date, and this account's servers
+  // told. Quietly: for sign-in and a timer.
   async function refreshFriends() {
     const forUser = account?.status()?.user?.id;
-    const res = await account?.friends?.();
+    const [res, joins] = await Promise.all([account?.friends?.(), account?.joinRequests?.()]);
     if (!res?.ok) return res || { ok: false, message: 'Sign in first.' };
     // Signed out, or someone else signed in, while it was asked: not theirs.
     if (!forUser || account.status()?.user?.id !== forUser) return { ok: false, message: 'Signed out.' };
@@ -1712,43 +1575,7 @@ app.whenReady().then(() => {
     account.deviceKey().catch(() => {});
     publishProfile().catch(() => {});
     syncFriendsToServers().catch(() => {});
-    return res;
-  }
-
-  // Sessions on friends' servers, from signing in with this computer's key: one per
-  // account, server and certificate, kept in memory only and dropped when the
-  // account changes (see the account's onChange below). A server is its whole address:
-  // two under one host (`/alice`, `/bob`, or `/bob?x=1` beside the root) never get
-  // each other's session.
-  const friendSessions = new Map();
-  const sessionKey = (url, pin) => `${account?.status()?.user?.id || ''}|${urlIdentity(url) || String(url || '').trim().replace(/\/+$/, '')}|${pin}`;
-
-  async function friendStore(friend) {
-    const url = String(friend?.serverUrl || '').replace(/\/+$/, '');
-    if (!url) throw new Error(`${friend?.displayName || friend?.email || 'This friend'} hasn’t set up a server for sharing classes yet.`);
-    const pin = friend.serverPin || pinFor(url);
-    const key = sessionKey(url, pin);
-    let token = friendSessions.get(key);
-    if (!token) {
-      const device = await account.deviceKey();
-      if (!device) throw new Error('Sign in first.');
-      token = await createRemoteStore(url, { pin }).signIn(device);
-      // Only for the account that signed in (it may have changed meanwhile).
-      if (sessionKey(url, pin) !== key) throw new Error('Signed out.');
-      friendSessions.set(key, token);
-    }
-    return createRemoteStore(url, { token, pin });
-  }
-
-  // Runs `fn(store)` on a friend's server, signing in again once if the session ended.
-  async function onFriendServer(friend, fn) {
-    try {
-      return await fn(await friendStore(friend));
-    } catch (err) {
-      if (err.status !== 401) throw err;
-      friendSessions.delete(sessionKey(friend.serverUrl, friend.serverPin || pinFor(friend.serverUrl)));
-      return fn(await friendStore(friend));
-    }
+    return { ...res, joins: joins?.ok ? joins.requests : [] };
   }
 
   // Another account (or none): nothing of the last one's carries over.
@@ -1756,7 +1583,6 @@ app.whenReady().then(() => {
   function forgetFriendsIfAccountChanged(userId) {
     if ((userId || '') === friendsFor) return;
     friendsFor = userId || '';
-    friendSessions.clear();
     friendList = [];
     friendsLoadedFor = '';
     lastProfile = '';
@@ -1772,84 +1598,37 @@ app.whenReady().then(() => {
     for (const r of res.incoming) if (friendEmails.has(r.email.toLowerCase())) await account.answerFriend(r.id, false);
   }
 
-  // Joins a class a friend's server says this computer was let into, if this
-  // computer asked for it. The friend's server address and certificate come from
-  // their profile, not the invite, so a server can't send your recordings elsewhere.
-  const joinKey = (userId, url, shareId) => `${userId}|${url}|${String(shareId || '').toLowerCase()}`;
-
-  async function joinApproved(store, friend, shareId, invite, forUser) {
-    // Only into the library of the account that asked (another may have signed in since).
-    if (!forUser || account?.status()?.user?.id !== forUser) return false;
-    const key = joinKey(forUser, friend.serverUrl, shareId);
-    if (!store.joins[key]) return false;
-    const parsed = decodeClassInvite(invite);
-    if (!parsed || parsed.shareId !== String(shareId || '').toLowerCase()) return false;
-    const res = await library.joinSharedClass({ ...parsed, storageUrl: friend.serverUrl, pin: friend.serverPin || pinFor(friend.serverUrl) }).catch(() => null);
-    if (!res?.ok) return false;
-    delete store.joins[key];
-    saveJoinStore(store);
-    return true;
-  }
-
-  const hostMeta = () => ({
-    friendHostEnabled: Boolean(prefs.friendHostEnabled),
-    friendHostUrl: friendHostState.url || '',
-    friendHostError: friendHostState.error || '',
-    storageHostEnabled: Boolean(prefs.storageHostEnabled),
-    hasOwnServer: ownServers().length > 0,
-  });
-
-  const publicFriend = (f) => ({ userId: f.userId, email: f.email, displayName: f.displayName, hasServer: Boolean(f.serverUrl) });
+  const publicFriend = (f) => ({ userId: f.userId, email: f.email, displayName: f.displayName, showsClasses: f.showsClasses });
 
   ipcMain.handle('friends:status', async () => {
     const forUser = account?.status()?.user?.id;
-    const res = await refreshFriends();
-    if (!res?.ok) return { ...res, ...hostMeta() };
-    // Class join requests waiting for you, on your servers.
-    const joinIncoming = [];
-    for (const srv of ownServers()) {
-      try {
-        const j = await createRemoteStore(srv.url, { token: srv.token, pin: srv.pin }).listJoinRequests();
-        for (const r of j?.incoming || []) joinIncoming.push({ ...r, serverUrl: srv.url });
-      } catch {
-        // That server is off: its requests show next time.
-      }
+    const [res, profile] = await Promise.all([refreshFriends(), account?.myProfile?.()]);
+    if (!res?.ok) return res;
+    if (account.status()?.user?.id !== forUser) return { ok: false, message: 'Signed out.' };
+    // On (from any computer): the note about the old switch has done its job.
+    if (profile?.ok && profile.showClasses && prefs.friendHostEnabled) {
+      prefs = { ...prefs, friendHostEnabled: false };
+      writePrefsFile();
     }
-    // Your requests to join friends' classes: joined once approved.
-    const store = loadJoinStore();
-    const joinOutgoing = [];
-    for (const friend of friendList) {
-      if (account.status()?.user?.id !== forUser) break;
-      if (!friend.serverUrl || !Object.keys(store.joins).some((k) => k.startsWith(`${forUser}|${friend.serverUrl}|`))) continue;
-      try {
-        const j = await onFriendServer(friend, (c) => c.listJoinRequests());
-        for (const r of j?.outgoing || []) {
-          if (r.status === 'approved' && r.invite) {
-            // Cleared from the server only once joined, so an approval isn't lost.
-            if (await joinApproved(store, friend, r.shareId, r.invite, forUser)) await onFriendServer(friend, (c) => c.dismissJoinRequest(r.id)).catch(() => {});
-          } else if (r.status === 'pending') {
-            joinOutgoing.push({ ...r, friendId: friend.userId });
-          }
-        }
-      } catch {
-        // Their server is off: asked again next time.
-      }
-    }
-    if (account.status()?.user?.id !== forUser) return { ok: false, message: 'Signed out.', ...hostMeta() };
-    // Friends sign in over https only: a server of yours at an http address can't take them.
-    const claimed = account.claimedServer?.();
-    const httpServer = claimed?.url?.startsWith('http:') ? claimed.url : '';
+    // A class a friend let you into comes with the library's next list.
+    library?.refresh();
     return {
       ok: true,
-      httpServer,
-      me: { email: account.status()?.user?.email || '', displayName: resolveAuthorName() },
+      me: {
+        email: account.status()?.user?.email || '',
+        displayName: resolveAuthorName(),
+        showClasses: Boolean(profile?.showClasses),
+        // "Share classes from this computer" was on; it didn't carry over.
+        hadOldSwitch: Boolean(prefs.friendHostEnabled && !profile?.showClasses),
+      },
       friends: friendList.map(publicFriend),
       // (Leftovers between people who are friends now go in cleanUpRequests().)
       incoming: res.incoming.filter((r) => !friendList.some((f) => f.email.toLowerCase() === r.email.toLowerCase())),
       outgoing: res.outgoing.filter((r) => !friendList.some((f) => f.email.toLowerCase() === r.email.toLowerCase())),
-      joinIncoming,
-      joinOutgoing,
-      ...hostMeta(),
+      // Friends asking to join your classes.
+      joinIncoming: res.joins
+        .filter((r) => r.direction === 'incoming')
+        .map((r) => ({ id: r.id, classId: r.classId, className: r.className, fromName: r.displayName || r.email, fromEmail: r.email })),
     };
   });
 
@@ -1869,51 +1648,62 @@ app.whenReady().then(() => {
 
   ipcMain.handle('friends:remove', async (_event, userId) => {
     const res = await account.removeFriend(userId);
-    // Out of this account's servers at once.
-    if (res.ok) await refreshFriends().catch(() => {});
+    // Out of this account's servers at once; out of each other's classes too
+    // (the account does that), which the library's next list shows.
+    if (res.ok) {
+      await refreshFriends().catch(() => {});
+      library?.refresh();
+    }
+    return res;
+  });
+
+  // Whether your friends see your classes (and can ask to join them). Off until
+  // you turn it on, even if the old "Share classes from this computer" was on: a
+  // class could be hidden on another computer that hasn't sent that up yet.
+  ipcMain.handle('friends:set-show-classes', async (_event, show) => {
+    const res = await account.setShowClasses(Boolean(show));
+    // Chosen now: the note about the old switch has done its job.
+    if (res.ok && prefs.friendHostEnabled) {
+      prefs = { ...prefs, friendHostEnabled: false };
+      writePrefsFile();
+    }
     return res;
   });
 
   ipcMain.handle('friends:classes', async (_event, userId) => {
     const friend = friendList.find((f) => f.userId === userId);
     if (!friend) return { ok: false, classes: [], message: 'That’s not one of your friends.' };
-    try {
-      const res = await onFriendServer(friend, (c) => c.classDirectory());
-      return { ok: true, classes: res?.classes || [] };
-    } catch (err) {
-      return { ok: false, classes: [], ...(certProblem(err, friend.serverUrl) || {}), message: err.message || 'Could not load friend classes.' };
-    }
+    return account.friendClasses(friend.userId);
   });
 
-  ipcMain.handle('friends:request-join', async (_event, { userId, shareId } = {}) => {
-    const friend = friendList.find((f) => f.userId === userId);
-    if (!friend?.serverUrl) return { ok: false, message: 'That friend has no server to join classes on.' };
-    const sid = String(shareId || '').toLowerCase();
-    try {
-      const store = loadJoinStore();
-      const forUser = account.status()?.user?.id;
-      store.joins[joinKey(forUser, friend.serverUrl, sid)] = true;
-      saveJoinStore(store);
-      const res = await onFriendServer(friend, (c) => c.requestJoinClass(sid));
-      if (res?.status === 'approved' && res.invite) await joinApproved(loadJoinStore(), friend, sid, res.invite, forUser);
-      return { ok: true, ...res };
-    } catch (err) {
-      return { ok: false, message: err.message || 'Could not request to join class.' };
-    }
+  ipcMain.handle('friends:request-join', async (_event, { classId } = {}) => account.requestJoinClass(classId));
+
+  // Takes back your request to join a friend's class.
+  ipcMain.handle('friends:cancel-join', async (_event, { classId } = {}) => {
+    const joins = await account.joinRequests();
+    if (!joins.ok) return joins;
+    const req = joins.requests.find((r) => r.direction === 'outgoing' && r.classId === classId);
+    return req ? account.cancelJoinRequest(req.id) : { ok: true };
   });
 
-  ipcMain.handle('friends:respond-join', async (_event, { reqId, action, serverUrl } = {}) => {
-    const srv = ownServers().find((s) => s.url === serverUrl);
-    if (!srv) return { ok: false, message: 'That request is on a server you don’t run any more.' };
-    try {
-      const res = await createRemoteStore(srv.url, { token: srv.token, pin: srv.pin }).respondJoinRequest(reqId, action);
-      if (action === 'approve' && res?.request?.shareId) {
-        await library.ensureClassSharedByShareId(res.request.shareId, { serverUrl: srv.url }).catch(() => {});
+  // Lets a friend into one of your classes, or not. (The account refuses a class
+  // shared on a storage server; this says so before it's heard of it.)
+  ipcMain.handle('friends:respond-join', async (_event, { reqId, action } = {}) => {
+    const accept = action === 'approve';
+    if (accept) {
+      const joins = await account.joinRequests();
+      if (!joins.ok) return joins;
+      const req = joins.requests.find((r) => r.id === reqId && r.direction === 'incoming');
+      if (!req) return { ok: false, message: 'That request isn’t waiting any more.' };
+      const cls = library.status().classes.find((c) => c.id === req.classId);
+      if (cls?.sharedOnServer) {
+        return { ok: false, message: `${cls.name} is shared on a storage server. Send ${req.displayName || req.email || 'them'} its invite code instead (class menu → Share invite code).` };
       }
-      return { ok: true, ...res };
-    } catch (err) {
-      return { ok: false, message: err.message || 'Could not respond to join request.' };
     }
+    const res = await account.answerJoinRequest(reqId, accept);
+    // Your class is shared now: the library's next list says so.
+    if (res.ok && accept) library.refresh();
+    return res;
   });
 
   afterStorageChange = () => {
@@ -1983,18 +1773,16 @@ app.whenReady().then(() => {
       const owner = cls?.shareOwnerId && friendList.find((f) => f.userId === cls.shareOwnerId);
       return owner?.serverPin && originOf(owner.serverUrl) === originOf(url) ? owner.serverPin : '';
     },
-    getHostInfo: () => activeShareHostSnapshot(),
+    getHostInfo: () => storageHostSnapshot(),
+    // Classes shared on the friend host stop being shared (nothing runs it now).
+    getRetiredSecrets: () => [prefs?.friendHostSecret || ''],
     onChange: (status) => {
       send('library:status', status);
       const allow = status?.classes ? sharedClassAllowList(status.classes) : null;
-      if (allow) {
-        storageServer?.updateConfig({ allowedShareIds: allow });
-        friendServer?.updateConfig({ allowedShareIds: allow });
-      }
+      if (allow) storageServer?.updateConfig({ allowedShareIds: allow });
     },
   });
   syncStorageHost();
-  syncFriendHost();
   account = createAccount({
     dataDir: path.join(userData, 'account'),
     configFile: path.join(__dirname, 'account-config.json'),
@@ -2007,7 +1795,6 @@ app.whenReady().then(() => {
       // Signed in (even offline): find the account's other computers, and its lectures.
       if (next.state === 'signed-in' || next.state === 'new-password') {
         storageServer?.updateConfig({ ...hostOwner(), claimedBy: next.user.id });
-        friendServer?.updateConfig({ ...hostOwner(), claimedBy: next.user.id });
         library.start(next.user.id);
         devices.start(next.user.id);
         maybeAutoConnectClaimedServer();
@@ -2051,7 +1838,6 @@ app.on('will-quit', () => {
   account?.stop();
   devices?.stop();
   storageServer?.close();
-  friendServer?.close();
   if (server) {
     const { proc } = server;
     server = null;

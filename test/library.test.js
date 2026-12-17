@@ -55,7 +55,7 @@ function fakeAccount({ quota = DEFAULT_QUOTA } = {}) {
     return { data: [next] };
   }
   function run(q) {
-    account.requests.push(q.table === 'classes' ? `${q.op} classes` : q.op);
+    account.requests.push(q.table === 'classes' ? `${q.op} classes` : q.op === 'rpc' && q.fn !== 'lecture_quota' ? `rpc ${q.fn}` : q.op);
     // A database that hasn't had setup.sql since classes came.
     if (account.noClasses) {
       if (q.table === 'classes') return { data: null, error: { code: 'PGRST205', message: "Could not find the table 'public.classes' in the schema cache" } };
@@ -81,6 +81,9 @@ function fakeAccount({ quota = DEFAULT_QUOTA } = {}) {
     if (account.offline) return { data: null, error: { message: 'TypeError: fetch failed' } };
     if (account.missing) return { data: null, error: { code: 'PGRST205', message: "Could not find the table 'public.lectures'" } };
     const pick = (row) => (q.columns ? Object.fromEntries(q.columns.split(',').map((c) => [c, row[c] ?? null])) : row);
+    // Shared classes' functions, played by fakeClassroom() below.
+    if (q.op === 'rpc' && account.rpcs?.[q.fn]) return account.rpcs[q.fn](q.args || {}, q);
+    if (q.op === 'rpc' && q.fn !== 'lecture_quota') return { data: null, error: { code: 'PGRST202', message: `Could not find the function public.${q.fn}` } };
     if (q.op === 'rpc') return { data: account.quota };
     const table = q.table === 'classes' ? classes : rows;
     const matches = (row) => Boolean(row) && Object.entries(q.filters).every(([column, value]) => row[column] === value);
@@ -104,6 +107,7 @@ function fakeAccount({ quota = DEFAULT_QUOTA } = {}) {
     }
     if (q.op === 'delete') {
       table.delete(q.filters.id);
+      account.afterDelete?.(q.table, q.filters.id);
       return { data: null };
     }
     throw new Error(`unexpected ${q.op}`);
@@ -143,9 +147,15 @@ function fakeAccount({ quota = DEFAULT_QUOTA } = {}) {
         return b;
       },
       maybeSingle: () => b,
-      // account.delays: { table: ms } holds that table's answers back, to try other orders.
+      // account.delays: { table or function: ms } holds those answers back, to try other orders.
+      // account.late: the same, but the answer is made at once (as the database would).
       then: (resolve, reject) => {
-        const ms = account.delays?.[q.table];
+        const late = account.late?.[q.table || q.fn];
+        if (late) {
+          const result = run(q);
+          return new Promise((r) => setTimeout(r, late)).then(() => result).then(resolve, reject);
+        }
+        const ms = account.delays?.[q.table || q.fn];
         return (ms ? new Promise((r) => setTimeout(r, ms)) : Promise.resolve()).then(() => run(q)).then(resolve, reject);
       },
     };
@@ -153,7 +163,7 @@ function fakeAccount({ quota = DEFAULT_QUOTA } = {}) {
   }
   account.client = {
     from: (table) => builder({ table, filters: {}, order: [] }),
-    rpc: (fn) => builder({ op: 'rpc', fn, filters: {}, order: [] }),
+    rpc: (fn, args) => builder({ op: 'rpc', fn, args, filters: {}, order: [] }),
   };
   return account;
 }
@@ -189,6 +199,15 @@ function setup(t, { quota, dataDir } = {}) {
   const changes = [];
   const library = createLibrary({ dataDir: dir, getClient: () => account.client, onChange: (s) => changes.push(s), timers });
   return { dir, account, timers, library, changes };
+}
+
+// A class shared on a storage server, the way classes were shared before they
+// went through the account: shareClass() keeps such a class where it is.
+function markSharedOnServer(dir, userId, classId, ownerName = 'Alice') {
+  const file = path.join(dir, userId.toLowerCase(), 'index.json');
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  Object.assign(saved.classes[classId], { shareId: require('node:crypto').randomUUID(), shareOwnerId: userId, shareOwnerName: ownerName });
+  fs.writeFileSync(file, JSON.stringify(saved));
 }
 
 const meta = (n, extra = {}) => ({ id: id(n), title: `Lecture ${n}`, startedAt: `2026-12-0${n}T10:00:00Z`, duration: 3000, preview: 'Glycolysis · Krebs cycle', noteCount: 4, ...extra });
@@ -1131,6 +1150,9 @@ test('friends link a shared class via remote storage server (https), see attribu
       meta: { id: id(1), title: 'Mitosis', classId: sharedBio, duration: 3000, wordCount: 4500, noteCount: 15 },
       data: { notes: 'Mitosis phases', transcript: 'Prophase metaphase anaphase' },
     });
+    libA.stop();
+    markSharedOnServer(dirA, USER, sharedBio);
+    libA.start(USER);
 
     const shared = await libA.shareClass(sharedBio);
     assert.equal(shared.ok, true);
@@ -1236,6 +1258,10 @@ test('shared classes: a join never takes over a same-named class, and shared cop
     libA.addClass({ id: bio, name: 'Biology', color: 'moss' });
     await libA.save({ meta: meta(1, { classId: bio }), data: body('alice one') });
     await libA.save({ meta: meta(2, { classId: bio }), data: body('alice two') });
+    libA.stop();
+    markSharedOnServer(dirA, USER, bio);
+    libA = makeA();
+    libA.start(USER);
     const shared = await libA.shareClass(bio);
     const onServer = () => ownerStore.listSharedLectures(shared.shareId);
     assert.ok(await until(async () => (await onServer()).length === 2, timersA));
@@ -1395,429 +1421,674 @@ test('a class joined over http moves to https when its server does, if its certi
   }
 });
 
-test('syncExternalStorage publishes non-hidden class directory headers to a pinned HTTPS friend host', async () => {
-  const { createStorageServer, createRemoteStore, makeDeviceKey, signWithDevice } = require('../src/storage.js');
-  const { makeCertificate, fingerprintOf } = require('../src/tls.js');
-  const tls = makeCertificate();
-  const pin = fingerprintOf(tls.cert);
-  const hostDir = tempDir();
-  const libDir = tempDir();
-  const host = createStorageServer({
-    rootDir: hostDir,
-    tls,
-    httpsOnly: true,
-    claimedBy: USER,
-    ownerKey: 'k-host',
-    secret: 's-host',
-    allowFriendSharedClasses: true,
-    requireJoinApproval: true,
-  });
-  try {
-    const { port } = await host.listen(0, '127.0.0.1');
-    const url = `https://127.0.0.1:${port}`;
-    const friendKey = makeDeviceKey();
-    await createRemoteStore(url, { token: 'k-host', pin }).syncFriends([
-      { userId: OTHER, displayName: 'Friend', keys: [friendKey.publicKey] },
-    ]);
-    const account = fakeAccount();
-    const timers = fakeTimers();
-    const lib = createLibrary({
-      dataDir: libDir,
-      getClient: () => account.client,
-      getAuthor: () => ({ name: 'Owner' }),
-      getHostInfo: () => ({ enabled: true, url, ownerKey: 'k-host', pin, sharePolicy: 'shared-classes' }),
-      timers,
-    });
-    lib.start(USER);
-    lib.addClass({ id: id(1), name: 'Physics', color: 'sage' });
-    lib.addClass({ id: id(2), name: 'Private Diary', color: 'slate', hidden: true });
-    lib.refresh();
-    for (let i = 0; i < 40; i++) {
-      await timers.flush();
-      await new Promise((r) => setTimeout(r, 20));
+// --- classes shared through the account ------------------------------------------
+
+const THIRD = '77777777-2222-4333-8444-555555555555';
+
+// The shared-class functions of supabase/setup.sql, for a few fake accounts at
+// once. (The SQL itself is checked on Postgres.)
+function fakeClassroom() {
+  const crypto = require('node:crypto');
+  const accounts = new Map(); // user id -> fakeAccount()
+  const names = new Map();
+  const shares = new Map(); // share id -> { shareId, classId, ownerId, code }
+  let members = []; // { shareId, userId, classId }
+  const ok = (data) => ({ data });
+  const fail = (code) => ({ data: null, error: { code: 'P0001', message: code } });
+  const memberOf = (shareId, userId) => members.find((m) => m.shareId === shareId && m.userId === userId);
+  const joined = (classId) => members.some((m) => m.classId === classId && shares.get(m.shareId)?.classId !== classId);
+  function shareOf(ownerId, classId) {
+    let share = [...shares.values()].find((s) => s.classId === classId);
+    if (!share) {
+      share = { shareId: crypto.randomUUID(), classId, ownerId, code: crypto.randomBytes(32).toString('hex') };
+      shares.set(share.shareId, share);
+      members.push({ shareId: share.shareId, userId: ownerId, classId });
     }
-    const friendAnon = createRemoteStore(url, { pin });
-    const friendToken = await friendAnon.signIn({
-      userId: OTHER,
-      publicKey: friendKey.publicKey,
-      sign: (m) => signWithDevice(friendKey.privateKey, m),
-    });
-    const dir = await createRemoteStore(url, { token: friendToken, pin }).classDirectory();
-    assert.deepEqual(dir.classes.map((c) => c.name), ['Physics']);
-    lib.stop();
-  } finally {
-    await host.close();
-    fs.rmSync(hostDir, { recursive: true, force: true });
-    fs.rmSync(libDir, { recursive: true, force: true });
+    return share;
   }
-});
-
-test('class names go out again to a new host (another address), not only the first one', async () => {
-  const { createStorageServer, createRemoteStore, makeDeviceKey, signWithDevice } = require('../src/storage.js');
-  const { makeCertificate, fingerprintOf } = require('../src/tls.js');
-  const friendKey = makeDeviceKey();
-  const hosts = [];
-  const dirs = [];
-  async function startHost(ownerKey) {
-    const tls = makeCertificate();
-    const dir = tempDir();
-    dirs.push(dir);
-    const server = createStorageServer({
-      rootDir: dir, tls, httpsOnly: true, claimedBy: USER, ownerKey, secret: `s-${ownerKey}`,
-      allowFriendSharedClasses: true, requireJoinApproval: true,
-    });
-    hosts.push(server);
-    const { port } = await server.listen(0, '127.0.0.1');
-    const info = { enabled: true, url: `https://127.0.0.1:${port}`, ownerKey, pin: fingerprintOf(tls.cert), sharePolicy: 'shared-classes' };
-    await createRemoteStore(info.url, { token: ownerKey, pin: info.pin }).syncFriends([
-      { userId: OTHER, displayName: 'Friend', keys: [friendKey.publicKey] },
-    ]);
-    return info;
+  // In a class of their own, named like the owner's (with " (2)" and on).
+  function addMember(share, userId) {
+    const there = memberOf(share.shareId, userId);
+    if (there) return there.classId;
+    const theirs = accounts.get(share.ownerId).classes.get(share.classId);
+    const account = accounts.get(userId);
+    let name = theirs.name;
+    for (let n = 2; [...account.classes.values()].some((c) => c.name.toLowerCase() === name.toLowerCase()); n++) name = `${theirs.name} (${n})`;
+    const classId = crypto.randomUUID();
+    account.classes.set(classId, { id: classId, name, color: theirs.color, created_at: '2026-12-16T00:00:00Z', updated_at: '2026-12-16T00:00:00Z', hidden: false });
+    members.push({ shareId: share.shareId, userId, classId });
+    return classId;
   }
-  const namesOn = async (info) => {
-    const token = await createRemoteStore(info.url, { pin: info.pin }).signIn({
-      userId: OTHER,
-      publicKey: friendKey.publicKey,
-      sign: (m) => signWithDevice(friendKey.privateKey, m),
-    });
-    return (await createRemoteStore(info.url, { token, pin: info.pin }).classDirectory()).classes.map((c) => c.name);
-  };
-  const libDir = tempDir();
-  try {
-    const first = await startHost('k-first');
-    const second = await startHost('k-second');
-    let host = first;
-    const account = fakeAccount();
-    const timers = fakeTimers();
-    const lib = createLibrary({
-      dataDir: libDir,
-      getClient: () => account.client,
-      getAuthor: () => ({ name: 'Owner' }),
-      getHostInfo: () => host,
-      timers,
-    });
-    const settle = async () => {
-      for (let i = 0; i < 40; i++) {
-        await timers.flush();
-        await new Promise((r) => setTimeout(r, 20));
+  // Lectures `me` can read in others' classes: [membership, lecture row].
+  function visible(me) {
+    const out = [];
+    for (const mine of members.filter((m) => m.userId === me)) {
+      for (const theirs of members.filter((m) => m.shareId === mine.shareId && m.userId !== me)) {
+        for (const row of accounts.get(theirs.userId).rows.values()) if (row.class_id === theirs.classId) out.push([theirs, row]);
       }
-    };
-    lib.start(USER);
-    lib.addClass({ id: id(1), name: 'Physics', color: 'sage' });
-    lib.refresh();
-    await settle();
-    assert.deepEqual(await namesOn(first), ['Physics']);
-    host = second; // the host came back on another address, or you moved to another one
-    lib.refresh();
-    await settle();
-    assert.deepEqual(await namesOn(second), ['Physics']);
-    lib.stop();
-  } finally {
-    await Promise.all(hosts.map((h) => h.close()));
-    for (const d of [...dirs, libDir]) fs.rmSync(d, { recursive: true, force: true });
+    }
+    return out;
   }
-});
-
-test('a class published to a directory by an older version keeps its id when shared', async () => {
-  const dir = tempDir();
-  try {
-    const account = fakeAccount();
-    const make = () => createLibrary({ dataDir: dir, getClient: () => account.client, getAuthor: () => ({ name: 'Owner' }), timers: fakeTimers() });
-    let lib = make();
-    lib.start(USER);
-    lib.addClass({ id: id(1), name: 'Physics', color: 'sage' });
-    lib.stop();
-    // Before directories were kept per server, a published class said `publishedDir: true`.
-    const file = path.join(dir, USER.toLowerCase(), 'index.json');
-    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
-    saved.classes[id(1)].publishedDir = true;
-    fs.writeFileSync(file, JSON.stringify(saved));
-    lib = make();
-    lib.start(USER);
-    await lib.shareClass(id(1));
-    // Friends who saw it in the directory asked to join by that id.
-    assert.equal(lib.status().classes.find((c) => c.id === id(1)).shareId, id(1));
-    lib.stop();
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+  function handlers(me) {
+    return {
+      my_class_shares: () => ok(members.filter((m) => m.userId === me).map((m) => {
+        const share = shares.get(m.shareId);
+        const owners = accounts.get(share.ownerId).classes.get(share.classId);
+        return {
+          share_id: share.shareId,
+          class_id: m.classId,
+          owner_id: share.ownerId,
+          owner_name: names.get(share.ownerId),
+          name: owners.name,
+          color: owners.color,
+          invite_code: share.ownerId === me ? share.code : '',
+        };
+      })),
+      share_class: ({ target }) => {
+        if (!accounts.get(me).classes.has(target)) return fail('TNT_CLASS_NOT_SAVED');
+        if (joined(target)) return fail('TNT_CLASS_JOINED');
+        if (accounts.get(me).classes.get(target).shared_on_server) return fail('TNT_CLASS_ON_SERVER');
+        const share = shareOf(me, target);
+        return ok([{ share_id: share.shareId, invite_code: share.code }]);
+      },
+      join_class_with_code: ({ share: shareId, code }) => {
+        const share = shares.get(shareId);
+        if (!share || share.code !== code) return fail('TNT_BAD_INVITE');
+        const classId = addMember(share, me);
+        const row = accounts.get(me).classes.get(classId);
+        return ok([{ class_id: classId, name: row.name, color: row.color, created_at: row.created_at, updated_at: row.updated_at, owner_id: share.ownerId, owner_name: names.get(share.ownerId) }]);
+      },
+      unshare_class: ({ share: shareId }) => {
+        if (shares.get(shareId)?.ownerId === me) {
+          shares.delete(shareId);
+          members = members.filter((m) => m.shareId !== shareId);
+        }
+        return ok(null);
+      },
+      leave_class: ({ share: shareId }) => {
+        if (shares.get(shareId)?.ownerId !== me) members = members.filter((m) => !(m.shareId === shareId && m.userId === me));
+        return ok(null);
+      },
+      classmates_lectures: (_args, q) => {
+        const rows = visible(me)
+          .map(([theirs, row]) => ({
+            share_id: theirs.shareId,
+            id: row.id,
+            author_id: theirs.userId,
+            author_name: names.get(theirs.userId),
+            title: row.title,
+            started_at: row.started_at,
+            duration: row.duration,
+            preview: row.preview,
+            note_count: row.note_count,
+            size: row.size,
+            updated_at: row.updated_at,
+          }))
+          .sort((a, b) => a.id.localeCompare(b.id));
+        const [from, to] = q.range || [0, rows.length];
+        return ok(rows.slice(from, to + 1));
+      },
+      class_lecture_body: ({ lecture }) => ok(visible(me).filter(([, row]) => row.id === lecture).map(([, row]) => ({ body: row.body, updated_at: row.updated_at }))),
+    };
   }
-});
-
-test('friends connect end-to-end across server-to-peer, peer-to-server, and peer-to-peer topologies', async () => {
-  const https = require('node:https');
-  const {
-    createStorageServer,
-    createRemoteStore,
-    decodeClassInvite,
-    makeDeviceKey,
-    signWithDevice,
-  } = require('../src/storage.js');
-  const { makeCertificate, fingerprintOf } = require('../src/tls.js');
-
-  const SRV_USER = USER;
-  const PEER_A = OTHER;
-  const PEER_B = '77777777-2222-4333-8444-555555555555';
-
-  const srvTls = makeCertificate();
-  const proxyTls = makeCertificate();
-  const peerATls = makeCertificate();
-  const peerBTls = makeCertificate();
-
-  const srvPin = fingerprintOf(srvTls.cert);
-  const peerAPin = fingerprintOf(peerATls.cert);
-  const peerBPin = fingerprintOf(peerBTls.cert);
-
-  const dirs = [tempDir(), tempDir(), tempDir(), tempDir(), tempDir(), tempDir()];
-  const [srvData, peerAData, peerBData, srvLibDir, peerALibDir, peerBLibDir] = dirs;
-
-  const srvHost = createStorageServer({
-    rootDir: srvData, tls: srvTls, httpsOnly: true,
-    claimedBy: SRV_USER, ownerKey: 'k-srv', secret: 's-srv',
-    allowFriendSharedClasses: true, requireJoinApproval: true,
-  });
-  // Peer A starts with a pre-sign-in placeholder `claimedBy` and updates on sign-in, matching main.js startup order.
-  const peerAHost = createStorageServer({
-    rootDir: peerAData, tls: peerATls, httpsOnly: true,
-    claimedBy: 'placeholder-client-id', ownerKey: 'k-pa', secret: 's-pa',
-    allowFriendSharedClasses: true, allowFriendPersonalBackups: false, requireJoinApproval: true,
-  });
-  const peerBHost = createStorageServer({
-    rootDir: peerBData, tls: peerBTls, httpsOnly: true,
-    claimedBy: PEER_B, ownerKey: 'k-pb', secret: 's-pb',
-    allowFriendSharedClasses: true, allowFriendPersonalBackups: false, requireJoinApproval: true,
-  });
-
-  const prevAgent = https.globalAgent;
-  const upstreamAgent = new https.Agent({ ca: srvTls.cert, checkServerIdentity: () => undefined });
-  let proxy;
-  try {
-    const [srvAddr, paAddr, pbAddr] = await Promise.all([
-      srvHost.listen(0, '127.0.0.1'),
-      peerAHost.listen(0, '127.0.0.1'),
-      peerBHost.listen(0, '127.0.0.1'),
-    ]);
-    const srvLocalUrl = `https://127.0.0.1:${srvAddr.port}`;
-    const peerAUrl = `https://127.0.0.1:${paAddr.port}`;
-    const peerBUrl = `https://127.0.0.1:${pbAddr.port}`;
-
-    // Front proxy in front of srvHost simulates Cloudflare/Apache publicUrl termination.
-    proxy = https.createServer({ cert: proxyTls.cert, key: proxyTls.key }, (req, res) => {
-      const chunks = [];
-      req.on('data', (c) => chunks.push(c));
-      req.on('end', () => {
-        const up = https.request(`${srvLocalUrl}${req.url}`, {
-          method: req.method,
-          headers: { ...req.headers, host: req.headers.host },
-          agent: upstreamAgent,
-        }, (upRes) => {
-          res.writeHead(upRes.statusCode || 502, upRes.headers);
-          upRes.pipe(res);
-        });
-        up.on('error', (e) => { res.writeHead(502); res.end(e.message); });
-        up.end(Buffer.concat(chunks));
-      });
-    });
-    await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
-    const srvPublicUrl = `https://127.0.0.1:${proxy.address().port}`;
-    srvHost.updateConfig({ publicUrl: srvPublicUrl });
-    https.globalAgent = new https.Agent({ ca: proxyTls.cert, checkServerIdentity: () => undefined });
-
-    // Keys for each user's device + friend ACL sync across all three servers.
-    const srvDev = makeDeviceKey();
-    const paDev = makeDeviceKey();
-    const pbDev = makeDeviceKey();
-    const friendEntries = [
-      { userId: SRV_USER, displayName: 'Server Owner', keys: [srvDev.publicKey] },
-      { userId: PEER_A, displayName: 'Peer A', keys: [paDev.publicKey] },
-      { userId: PEER_B, displayName: 'Peer B', keys: [pbDev.publicKey] },
-    ];
-    const srvAdmin = createRemoteStore(srvLocalUrl, { token: 'k-srv', pin: srvPin });
-    const paAdmin = createRemoteStore(peerAUrl, { token: 'k-pa', pin: peerAPin });
-    const pbAdmin = createRemoteStore(peerBUrl, { token: 'k-pb', pin: peerBPin });
-    await Promise.all([
-      srvAdmin.syncFriends(friendEntries),
-      paAdmin.syncFriends(friendEntries),
-      pbAdmin.syncFriends(friendEntries),
-    ]);
-
-    const timers = [fakeTimers(), fakeTimers(), fakeTimers()];
-    const settleAll = async () => {
-      for (let i = 0; i < 40; i++) {
-        await Promise.all(timers.map((t) => t.flush()));
-        await new Promise((r) => setTimeout(r, 15));
-      }
-    };
-    const until = async (fn) => {
-      for (let i = 0; i < 200; i++) {
-        if (await fn()) return true;
-        await Promise.all(timers.map((t) => t.flush()));
-        await new Promise((r) => setTimeout(r, 15));
-      }
-      return false;
-    };
-
-    const makePeerLib = (libDir, userId, name, hostInfo, storageStore, t) => {
+  return {
+    shares,
+    members: () => members,
+    add(userId, name) {
       const account = fakeAccount();
-      const lib = createLibrary({
-        dataDir: libDir,
-        getClient: () => account.client,
-        getStorage: () => storageStore,
-        getAuthor: () => ({ name }),
-        getWriterKeys: () => [`${userId}-writer-key-0123456789abcdef`],
-        getHostInfo: () => hostInfo,
-        timers: t,
-      });
-      lib.start(userId);
-      return lib;
-    };
+      accounts.set(userId, account);
+      names.set(userId, name);
+      account.rpcs = handlers(userId);
+      // Deleting a class: the owner's ends its share, anyone else's leaves it.
+      account.afterDelete = (table, classId) => {
+        if (table !== 'classes') return;
+        for (const share of [...shares.values()]) if (share.classId === classId) shares.delete(share.shareId);
+        members = members.filter((m) => m.classId !== classId && shares.has(m.shareId));
+      };
+      return account;
+    },
+    // The owner's yes to a friend's request (answer_join_request).
+    letIn: (ownerId, classId, userId) => addMember(shareOf(ownerId, classId), userId),
+  };
+}
 
-    const srvLib = makePeerLib(srvLibDir, SRV_USER, 'Server Owner', { enabled: false }, srvAdmin, timers[0]);
-    const paLib = makePeerLib(
-      peerALibDir, PEER_A, 'Peer A',
-      { enabled: true, url: peerAUrl, ownerKey: 'k-pa', pin: peerAPin, secret: 's-pa', sharePolicy: 'shared-classes' },
-      null, timers[1],
-    );
-    const pbLib = makePeerLib(
-      peerBLibDir, PEER_B, 'Peer B',
-      { enabled: true, url: peerBUrl, ownerKey: 'k-pb', pin: peerBPin, secret: 's-pb', sharePolicy: 'shared-classes' },
-      null, timers[2],
-    );
-
-    const signInFriend = async (url, pin, uid, dev) => {
-      const tok = await createRemoteStore(url, { pin }).signIn({
-        userId: uid, publicKey: dev.publicKey, sign: (m) => signWithDevice(dev.privateKey, m),
-      });
-      return createRemoteStore(url, { token: tok, pin });
-    };
-
-    // Create classes + lectures BEFORE sign-in finishes claimedBy sync on Peer A to exercise startup ordering.
-    const srvClassId = id(101);
-    const paClassId = id(102);
-    const pbClassId = id(103);
-    srvLib.addClass({ id: srvClassId, name: 'Algebra', color: 'cobalt' });
-    paLib.addClass({ id: paClassId, name: 'Physics', color: 'sage' });
-    pbLib.addClass({ id: pbClassId, name: 'Biology', color: 'moss' });
-    await settleAll();
-
-    // Sign-in completes -> updateConfig updates Peer A's claimedBy to PEER_A (main.js
-    // names the computer's stand-in id as the one to take over from).
-    peerAHost.updateConfig({ claimedBy: PEER_A, adoptFrom: ['placeholder-client-id'] });
-
-    // Helper performing full browse -> requestJoin -> approve -> ensureClassSharedByShareId -> joinSharedClass.
-    async function connectFriendToClass(joinerLib, ownerAdmin, ownerLib, targetUrl, targetPin, joinerId, joinerDev, className) {
-      const friendClient = await signInFriend(targetUrl, targetPin, joinerId, joinerDev);
-      const dir = await friendClient.classDirectory();
-      const cls = dir.classes.find((c) => c.name === className);
-      assert.ok(cls, `${className} visible in ${targetUrl} directory`);
-      const req = await friendClient.requestJoinClass(cls.shareId);
-      assert.equal(req.status, 'pending');
-      const approved = await ownerAdmin.respondJoinRequest(req.request.id, 'approve');
-      assert.equal(await ownerLib.ensureClassSharedByShareId(approved.request.shareId), true);
-      const parsed = decodeClassInvite(approved.request.invite);
-      const joined = await joinerLib.joinSharedClass({ ...parsed, storageUrl: targetUrl, pin: targetPin });
-      assert.equal(joined.ok, true);
-    }
-
-    // 1. Peer -> Server (Peer A joins Server's Algebra via proxied publicUrl, pin '')
-    await connectFriendToClass(paLib, srvAdmin, srvLib, srvPublicUrl, '', PEER_A, paDev, 'Algebra');
-    await srvLib.save({ meta: meta(1, { classId: srvClassId, title: 'Server Algebra Lec' }), data: body('quadratic formula') });
-    await paLib.save({
-      meta: meta(2, { classId: paLib.status().classes.find((c) => c.shareId === srvClassId).id, title: 'Peer Notes Lec' }),
-      data: body('completed square'),
-    });
-    assert.ok(await until(() => {
-      srvLib.refresh();
-      paLib.refresh();
-      return paLib.status().lectures.some((l) => l.title === 'Server Algebra Lec');
-    }), 'peer receives server lecture');
-    assert.ok(await until(() => {
-      paLib.refresh();
-      srvLib.refresh();
-      return srvLib.status().lectures.some((l) => l.title === 'Peer Notes Lec');
-    }), 'server receives peer lecture');
-
-    // 2. Server -> Peer (Server joins Peer A's Physics on Peer A's pinned friendHost)
-    await connectFriendToClass(srvLib, paAdmin, paLib, peerAUrl, peerAPin, SRV_USER, srvDev, 'Physics');
-    await paLib.save({ meta: meta(3, { classId: paClassId, title: 'Peer A Physics Lec' }), data: body('newtons laws') });
-    assert.ok(await until(() => {
-      paLib.refresh();
-      srvLib.refresh();
-      return srvLib.status().lectures.some((l) => l.title === 'Peer A Physics Lec');
-    }), 'server receives peer lecture');
-
-    // 3. Peer -> Peer (Peer A <-> Peer B both on pinned friendHost)
-    await connectFriendToClass(paLib, pbAdmin, pbLib, peerBUrl, peerBPin, PEER_A, paDev, 'Biology');
-    await pbLib.save({ meta: meta(4, { classId: pbClassId, title: 'Peer B Bio Lec' }), data: body('mitochondria') });
-    assert.ok(await until(() => {
-      pbLib.refresh();
-      paLib.refresh();
-      return paLib.status().lectures.some((l) => l.title === 'Peer B Bio Lec');
-    }), 'peer A receives peer B lecture');
-
-    await connectFriendToClass(pbLib, paAdmin, paLib, peerAUrl, peerAPin, PEER_B, pbDev, 'Physics');
-    assert.ok(await until(() => {
-      paLib.refresh();
-      pbLib.refresh();
-      return pbLib.status().lectures.some((l) => l.title === 'Peer A Physics Lec');
-    }), 'peer B receives peer A lecture');
-
-    srvLib.stop();
-    paLib.stop();
-    pbLib.stop();
-  } finally {
-    https.globalAgent = prevAgent;
-    if (proxy) await new Promise((r) => proxy.close(r));
-    await Promise.all([srvHost.close(), peerAHost.close(), peerBHost.close()]);
-    for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+// Runs a library's timers until `check()` holds (or gives up).
+async function until(check, timers) {
+  for (let i = 0; i < 200; i++) {
+    if (await check()) return true;
+    await timers.flush();
+    await new Promise((r) => setTimeout(r, 5));
   }
+  return false;
+}
+
+function classmates(t, room, ...people) {
+  return people.map(([userId, name, extra = {}]) => {
+    const dir = tempDir();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const account = room.add(userId, name);
+    const timers = fakeTimers();
+    const library = createLibrary({ dataDir: dir, getClient: () => account.client, getAuthor: () => ({ name }), timers, ...extra });
+    library.start(userId);
+    t.after(() => library.stop());
+    return { account, timers, library, dir };
+  });
+}
+
+test('a class shared through the account: its code lets a classmate in, and each sees the other’s lectures, with no server', async (t) => {
+  const { decodeClassInvite, encodeClassInvite } = require('../src/storage.js');
+  const room = fakeClassroom();
+  // Alice backs her lectures up to a folder; shared classes never use it.
+  const sharedCalls = [];
+  const backup = new Proxy({ kind: 'folder' }, {
+    get: (target, prop) => (prop in target ? target[prop] : async (...args) => {
+      if (/Shared|ClassInfo/.test(String(prop))) sharedCalls.push(prop);
+      return prop === 'listSharedLectures' ? [] : null;
+    }),
+  });
+  const [a, b] = classmates(t, room, [USER, 'Alice', { getStorage: () => backup }], [OTHER, 'Bob']);
+  const bio = id(50);
+  a.library.addClass({ id: bio, name: 'Biology', color: 'moss' });
+  await a.library.save({ meta: meta(1, { classId: bio }), data: body('alice on mitosis') });
+  await a.timers.flush();
+
+  const shared = await a.library.shareClass(bio);
+  assert.equal(shared.ok, true, shared.message);
+  const invite = decodeClassInvite(shared.invite);
+  assert.equal(invite.via, 'account');
+  assert.equal(invite.storageUrl, '');
+  assert.equal(invite.shareId, shared.shareId);
+  assert.equal(a.library.status().classes[0].shareVia, 'account');
+  assert.equal((await a.library.shareClass(bio)).invite, shared.invite, 'sharing it again gives the same code');
+  assert.equal(a.library.getClassInvite(bio).invite, shared.invite);
+
+  // Bob has a Biology of his own: the code makes him a class of his own for this one.
+  b.library.addClass({ id: id(60), name: 'Biology', color: 'clay' });
+  await b.timers.flush();
+  const joined = await b.library.joinSharedClass(shared.invite);
+  assert.equal(joined.ok, true, joined.message);
+  assert.notEqual(joined.id, id(60));
+  assert.equal(joined.name, 'Biology (2)');
+  assert.equal(joined.added, 1);
+  const seen = b.library.status().lectures.find((l) => l.id === id(1));
+  assert.deepEqual([seen.authorName, seen.readOnly, seen.classId], ['Alice', true, joined.id]);
+  const opened = await b.library.open(id(1));
+  assert.equal(opened.ok, true, opened.message);
+  assert.equal(opened.data.paragraphs[0].w[0][0], 'alice on mitosis');
+  assert.equal((await b.library.joinSharedClass(shared.invite)).id, joined.id, 'joining again is the same class');
+  // Only the owner hands out the code.
+  assert.match((await b.library.shareClass(joined.id)).message, /Only Alice/);
+  assert.equal(b.library.getClassInvite(joined.id).ok, false);
+  // An account invite never points anywhere, whatever's put in it.
+  const forged = `tnt-class:${Buffer.from(JSON.stringify({ ...invite, storageUrl: 'https://elsewhere.example', pin: 'AB'.repeat(32) })).toString('base64url')}`;
+  assert.deepEqual([decodeClassInvite(forged).storageUrl, decodeClassInvite(forged).pin], ['', '']);
+  assert.match((await b.library.joinSharedClass(encodeClassInvite({ ...invite, shareToken: 'f'.repeat(64) }))).message, /doesn’t work/);
+
+  // Bob's lecture in it: Alice sees it with her next list. His own Biology's stays his.
+  await b.library.save({ meta: meta(2, { classId: joined.id }), data: body('bob from the back row') });
+  await b.library.save({ meta: meta(3, { classId: id(60) }), data: body('bob private') });
+  await b.timers.flush();
+  a.library.refresh();
+  await a.timers.flush();
+  assert.deepEqual(a.library.status().lectures.filter((l) => l.readOnly).map((l) => [l.id, l.authorName, l.classId]), [[id(2), 'Bob', bio]]);
+  assert.equal((await a.library.open(id(2))).data.paragraphs[0].w[0][0], 'bob from the back row');
+  // Alice takes Bob's lecture off her list: it stays off after her next list.
+  assert.equal(a.library.remove(id(2)).ok, true);
+  a.library.refresh();
+  await a.timers.flush();
+  assert.ok(!a.library.status().lectures.some((l) => l.id === id(2)));
+
+  // Moved out of the class, Alice's lecture goes from Bob's list at his next one.
+  await a.library.move([id(1)], null);
+  await a.timers.flush();
+  b.library.refresh();
+  await b.timers.flush();
+  assert.ok(!b.library.status().lectures.some((l) => l.id === id(1)));
+  // Nothing went to a server or folder: the lectures stay in their authors' own rows.
+  assert.deepEqual(sharedCalls, []);
+  assert.equal(a.account.rows.size, 1);
+  assert.equal(b.account.rows.size, 2);
 });
 
-test('letting a friend into a class gives a never-shared class the server it was asked on, and moves no other class', async () => {
-  const dir = tempDir();
-  try {
-    const account = fakeAccount();
-    // Nothing listens here: these syncs fail at once, which is all this test needs.
-    const host = { enabled: true, url: 'https://127.0.0.1:9', secret: 's-host', pin: 'sha256:host', sharePolicy: 'shared-classes' };
-    const remote = { kind: 'remote', origin: 'https://127.0.0.1:7' };
-    const make = () => createLibrary({
-      dataDir: dir,
-      getClient: () => account.client,
-      getStorage: () => remote,
-      getAuthor: () => ({ name: 'Owner' }),
-      getHostInfo: () => host,
-      timers: fakeTimers(),
-    });
-    let lib = make();
-    lib.start(USER);
-    for (const n of [1, 2, 3]) lib.addClass({ id: id(n), name: `Class ${n}`, color: 'sage' });
-    lib.stop();
-    // Class 3 was shared on the account's server before this computer ran a host.
-    const file = path.join(dir, USER.toLowerCase(), 'index.json');
-    const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
-    Object.assign(saved.classes[id(3)], { shareId: 'share-3', shareOwnerId: USER, shareUrl: remote.origin, shareToken: '' });
-    fs.writeFileSync(file, JSON.stringify(saved));
-    lib = make();
-    lib.start(USER);
+test('a friend let into a class gets it with their next list, and the owner’s other computer sees it shared', async (t) => {
+  const room = fakeClassroom();
+  const [a, b] = classmates(t, room, [USER, 'Alice'], [OTHER, 'Bob']);
+  const bio = id(50);
+  a.library.addClass({ id: bio, name: 'Biology', color: 'moss' });
+  await a.library.save({ meta: meta(1, { classId: bio }), data: body('alice on mitosis') });
+  await a.timers.flush();
+  room.letIn(USER, bio, OTHER);
 
-    assert.equal(await lib.ensureClassSharedByShareId(id(1), { serverUrl: `${host.url}/` }), true);
-    assert.equal(await lib.ensureClassSharedByShareId(id(2), { serverUrl: remote.origin }), true);
-    assert.equal(await lib.ensureClassSharedByShareId('share-3', { serverUrl: host.url }), true);
-    lib.stop();
-    const after = JSON.parse(fs.readFileSync(file, 'utf8')).classes;
-    // Asked on this computer's host: the class lives there now, with a token for it.
-    assert.equal(after[id(1)].shareId, id(1));
-    assert.equal(after[id(1)].shareUrl, host.url);
-    assert.ok(after[id(1)].shareToken);
-    // Asked on the account's server: it lives there, as before (no host address).
-    assert.equal(after[id(2)].shareId, id(2));
-    assert.equal(after[id(2)].shareUrl || '', '');
-    assert.equal(after[id(2)].shareToken || '', '');
-    // Already shared elsewhere: it stays where it is.
-    assert.equal(after[id(3)].shareUrl, remote.origin);
-    assert.equal(after[id(3)].shareToken || '', '');
-  } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
-  }
+  b.library.refresh();
+  await b.timers.flush();
+  const theirs = b.library.status().classes.find((c) => c.shareVia === 'account');
+  assert.ok(theirs, 'Bob has the class');
+  assert.deepEqual([theirs.name, theirs.shareOwnerId, theirs.shareOwnerName], ['Biology', USER, 'Alice']);
+  assert.ok(b.library.status().lectures.some((l) => l.id === id(1) && l.classId === theirs.id));
+
+  a.library.refresh();
+  await a.timers.flush();
+  assert.equal(a.library.status().classes[0].shareVia, 'account');
+
+  // Alice's laptop: the same class, shared, with the same code.
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const timers = fakeTimers();
+  const laptop = createLibrary({ dataDir: dir, getClient: () => a.account.client, getAuthor: () => ({ name: 'Alice' }), timers });
+  laptop.start(USER);
+  t.after(() => laptop.stop());
+  await timers.flush();
+  assert.equal(laptop.status().classes.find((c) => c.id === bio)?.shareVia, 'account');
+  assert.equal(laptop.getClassInvite(bio).invite, a.library.getClassInvite(bio).invite);
+});
+
+test('leaving a shared class or stopping one takes it off the others, and both keep their own class and lectures', async (t) => {
+  const room = fakeClassroom();
+  const [a, b] = classmates(t, room, [USER, 'Alice'], [OTHER, 'Bob']);
+  const bio = id(50);
+  a.library.addClass({ id: bio, name: 'Biology', color: 'moss' });
+  await a.library.save({ meta: meta(1, { classId: bio }), data: body('alice') });
+  await a.timers.flush();
+  const { invite } = await a.library.shareClass(bio);
+  const joined = await b.library.joinSharedClass(invite);
+  await b.library.save({ meta: meta(2, { classId: joined.id }), data: body('bob') });
+  await b.timers.flush();
+
+  // Bob leaves while the account can't be reached: it's sent when it can be, and
+  // the class stays left meanwhile.
+  const leave = b.account.rpcs.leave_class;
+  b.account.rpcs.leave_class = () => ({ data: null, error: { code: '500', message: 'Internal Server Error' } });
+  assert.equal(b.library.unlinkSharedClass(joined.id).ok, true);
+  assert.equal(b.library.status().classes.find((c) => c.id === joined.id).shareId, '');
+  assert.ok(!b.library.status().lectures.some((l) => l.id === id(1)), 'Alice’s lecture is off his list at once');
+  b.library.refresh();
+  await b.timers.flush();
+  assert.ok(room.members().some((m) => m.userId === OTHER), 'not sent yet');
+  b.account.rpcs.leave_class = leave;
+  b.library.refresh();
+  assert.ok(await until(() => !room.members().some((m) => m.userId === OTHER), b.timers), 'sent once back');
+  assert.equal(b.library.status().classes.find((c) => c.id === joined.id).shareId, '', 'and the list doesn’t bring it back');
+  assert.ok(b.library.status().lectures.some((l) => l.id === id(2)), 'Bob’s own lecture stays');
+  a.library.refresh();
+  await a.timers.flush();
+  assert.ok(!a.library.status().lectures.some((l) => l.id === id(2)), 'Alice no longer sees his');
+
+  // Alice stops sharing: Bob (back in) is out at his next list.
+  await b.library.joinSharedClass(invite);
+  assert.equal(a.library.unlinkSharedClass(bio).ok, true);
+  await a.timers.flush();
+  assert.equal(room.shares.size, 0);
+  b.library.refresh();
+  await b.timers.flush();
+  assert.ok(b.library.status().classes.every((c) => c.shareVia !== 'account'));
+  assert.ok(!b.library.status().lectures.some((l) => l.id === id(1)));
+  assert.equal(a.library.status().classes.find((c) => c.id === bio).shareId, '');
+  assert.ok(a.library.status().lectures.some((l) => l.id === id(1)), 'her lecture stays');
+
+  // Shared again, then deleted by its owner: gone for Bob too.
+  const again = await a.library.shareClass(bio);
+  assert.notEqual(again.invite, invite, 'a new share, with a new code');
+  const rejoined = await b.library.joinSharedClass(again.invite);
+  assert.equal(rejoined.ok, true);
+  assert.equal(a.library.removeClass(bio).ok, true);
+  await a.timers.flush();
+  b.library.refresh();
+  await b.timers.flush();
+  assert.equal(b.library.status().classes.find((c) => c.id === rejoined.id)?.shareId, '');
+});
+
+test('a class you joined takes its owner’s new name, unless you named it yourself', async (t) => {
+  const room = fakeClassroom();
+  const [a, b] = classmates(t, room, [USER, 'Alice'], [OTHER, 'Bob']);
+  const bio = id(50);
+  a.library.addClass({ id: bio, name: 'Biology', color: 'moss' });
+  await a.timers.flush();
+  const theirs = room.letIn(USER, bio, OTHER);
+  b.library.refresh();
+  await b.timers.flush();
+  const nameOf = () => b.library.status().classes.find((c) => c.id === theirs).name;
+  assert.equal(nameOf(), 'Biology');
+  a.library.changeClass(bio, { name: 'Biology 101' });
+  await a.timers.flush();
+  b.library.refresh();
+  await b.timers.flush();
+  assert.equal(nameOf(), 'Biology 101');
+  assert.equal(b.account.classes.get(theirs).name, 'Biology 101', 'and it goes up');
+  b.library.changeClass(theirs, { name: 'Bio with Alice' });
+  await b.timers.flush();
+  b.library.refresh();
+  await b.timers.flush();
+  assert.equal(nameOf(), 'Bio with Alice');
+  // Not to a name another of his classes has.
+  b.library.addClass({ id: id(61), name: 'Bio II', color: 'clay' });
+  a.library.changeClass(bio, { name: 'Bio II' });
+  await a.timers.flush();
+  await b.timers.flush();
+  b.library.refresh();
+  await b.timers.flush();
+  assert.equal(nameOf(), 'Bio with Alice');
+});
+
+test('a list asked for before a class was shared doesn’t unshare it', async (t) => {
+  const room = fakeClassroom();
+  const [a] = classmates(t, room, [USER, 'Alice']);
+  const bio = id(50);
+  a.library.addClass({ id: bio, name: 'Biology', color: 'moss' });
+  await a.timers.flush();
+  // The list's answer is made now (not shared yet) and arrives after the share.
+  a.account.late = { my_class_shares: 60 };
+  a.account.requests.length = 0;
+  a.library.refresh();
+  const listing = a.timers.flush();
+  assert.ok(await until(() => a.account.requests.includes('rpc my_class_shares'), { flush: async () => {} }));
+  assert.equal((await a.library.shareClass(bio)).ok, true);
+  await listing;
+  // The late answer lands, and the list's sync ends.
+  await new Promise((r) => setTimeout(r, 150));
+  await a.timers.flush();
+  assert.ok(!a.account.requests.includes('rpc share_class') || a.account.requests.indexOf('rpc my_class_shares') < a.account.requests.indexOf('rpc share_class'));
+  assert.equal(a.library.status().classes[0].shareVia, 'account');
+  a.account.late = null;
+  a.library.refresh();
+  await a.timers.flush();
+  assert.equal(a.library.status().classes[0].shareVia, 'account');
+});
+
+test('classes shared on the old friend host stop being shared; others stay', async (t) => {
+  const { createClassToken } = require('../src/storage.js');
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const account = fakeAccount();
+  const make = () => createLibrary({ dataDir: dir, getClient: () => account.client, getRetiredSecrets: () => ['old-host-secret', ''], timers: fakeTimers() });
+  let lib = make();
+  lib.start(USER);
+  lib.addClass({ id: id(1), name: 'Physics', color: 'sage' });
+  lib.addClass({ id: id(2), name: 'Chemistry', color: 'teal' });
+  lib.addClass({ id: id(3), name: 'Joined', color: 'teal' });
+  lib.stop();
+  const file = path.join(dir, USER.toLowerCase(), 'index.json');
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  const share = (classId, secret, ownerId) => {
+    const shareId = require('node:crypto').randomUUID();
+    Object.assign(saved.classes[classId], {
+      shareId,
+      shareUrl: 'https://100.111.243.64:47833',
+      shareToken: createClassToken(secret, { shareId, ownerId }),
+      shareOwnerId: ownerId,
+    });
+  };
+  share(id(1), 'old-host-secret', USER);
+  share(id(2), 'storage-host-secret', USER);
+  share(id(3), 'old-host-secret', OTHER); // someone else's, whatever its token
+  // A friend let into one of hers there: under the class's own id, neither address
+  // nor token, and no storage. Looked at on the first start after the upgrade only.
+  saved.classes[id(4)] = { ...saved.classes[id(1)], id: id(4), name: 'Drama', shareId: id(4), shareUrl: '', shareToken: '', shareOwnerId: USER };
+  // A folder share (its own share id) whose folder is switched off for now: stays.
+  saved.classes[id(5)] = { ...saved.classes[id(1)], id: id(5), name: 'Art', shareId: require('node:crypto').randomUUID(), shareUrl: '', shareToken: '', shareOwnerId: USER };
+  delete saved.flagsSent;
+  fs.writeFileSync(file, JSON.stringify(saved));
+  lib = make();
+  lib.start(USER);
+  const byId = (key) => lib.status().classes.find((c) => c.id === key);
+  assert.equal(byId(id(1)).shareId, '');
+  assert.equal(byId(id(1)).shareUrl, '');
+  assert.notEqual(byId(id(2)).shareId, '');
+  assert.notEqual(byId(id(3)).shareId, '');
+  assert.equal(byId(id(4)).shareId, '');
+  assert.notEqual(byId(id(5)).shareId, '');
+  // Later starts leave such a class alone.
+  lib.stop();
+  const again = JSON.parse(fs.readFileSync(file, 'utf8'));
+  again.classes[id(4)] = { ...again.classes[id(4)], shareId: id(4), shareOwnerId: USER };
+  fs.writeFileSync(file, JSON.stringify(again));
+  lib = make();
+  lib.start(USER);
+  assert.equal(lib.status().classes.find((c) => c.id === id(4)).shareId, id(4));
+  lib.stop();
+});
+
+test('a class shared through the account from another computer before it heard the class is on a server here is stopped; the server share stays', async (t) => {
+  const room = fakeClassroom();
+  const [a] = classmates(t, room, [USER, 'Alice']);
+  const bio = id(50);
+  a.library.addClass({ id: bio, name: 'Biology', color: 'moss' });
+  await a.timers.flush();
+  a.library.stop();
+  markSharedOnServer(a.dir, USER, bio);
+  // Her laptop shares it first, through the account.
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const timers = fakeTimers();
+  const laptop = createLibrary({ dataDir: dir, getClient: () => a.account.client, getAuthor: () => ({ name: 'Alice' }), timers });
+  laptop.start(USER);
+  t.after(() => laptop.stop());
+  await timers.flush();
+  assert.equal((await laptop.shareClass(bio)).ok, true);
+  assert.equal(room.shares.size, 1);
+  // The desktop, with the server share, comes along, but can't reach the account's
+  // sharing for now: the laptop hears the class is on a server, and neither keeps
+  // the account share nor says otherwise.
+  const unshare = a.account.rpcs.unshare_class;
+  a.account.rpcs.unshare_class = () => ({ data: null, error: { code: '500', message: 'Internal Server Error' } });
+  a.library.start(USER);
+  await a.timers.flush();
+  assert.equal(a.account.classes.get(bio).shared_on_server, true);
+  assert.equal(room.shares.size, 1);
+  laptop.refresh();
+  await timers.flush();
+  assert.equal(laptop.status().classes[0].shareVia, '');
+  laptop.changeClass(bio, { name: 'Biology 101' });
+  await timers.flush();
+  assert.equal(a.account.classes.get(bio).shared_on_server, true, 'the laptop’s upload leaves it as it is');
+  // Back: the account share goes.
+  a.account.rpcs.unshare_class = unshare;
+  a.library.refresh();
+  assert.ok(await until(() => room.shares.size === 0, a.timers));
+  const desk = a.library.status().classes.find((c) => c.id === bio);
+  assert.equal(desk.shareVia, '');
+  assert.notEqual(desk.shareId, '');
+  assert.equal(a.account.classes.get(bio).shared_on_server, true);
+  laptop.refresh();
+  await timers.flush();
+  assert.equal(laptop.status().classes[0].shareVia, '');
+  assert.equal(laptop.status().classes[0].sharedOnServer, true);
+});
+
+test('a class shared on a server with no storage here says so instead of handing out an empty invite', async (t) => {
+  const { account, library, dir } = setup(t);
+  library.start(USER);
+  library.addClass(cls(1));
+  library.stop();
+  const file = path.join(dir, USER.toLowerCase(), 'index.json');
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  Object.assign(saved.classes[cls(1).id], { shareId: cls(1).id, shareOwnerId: USER });
+  fs.writeFileSync(file, JSON.stringify(saved));
+  library.start(USER);
+  assert.match((await library.shareClass(cls(1).id)).message, /isn’t set up on this computer/);
+  assert.equal(account.rows.size, 0);
+});
+
+test('a class shared on a storage server says so in the account, so it isn’t shared through it too; unlinking clears that', async (t) => {
+  const room = fakeClassroom();
+  const [a] = classmates(t, room, [USER, 'Alice']);
+  const bio = id(50);
+  a.library.addClass({ id: bio, name: 'Biology', color: 'moss' });
+  await a.timers.flush();
+  a.library.stop();
+  markSharedOnServer(a.dir, USER, bio);
+  a.library.start(USER);
+  await a.timers.flush();
+  assert.equal(a.account.classes.get(bio).shared_on_server, true);
+
+  // Alice's laptop doesn't have the server share, but knows of it.
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const timers = fakeTimers();
+  const laptop = createLibrary({ dataDir: dir, getClient: () => a.account.client, getAuthor: () => ({ name: 'Alice' }), timers });
+  laptop.start(USER);
+  t.after(() => laptop.stop());
+  await timers.flush();
+  assert.equal(laptop.status().classes[0].sharedOnServer, true);
+  assert.match((await laptop.shareClass(bio)).message, /storage server from another of your computers/);
+  assert.equal(room.shares.size, 0);
+  // Only the computer holding the link unlinks it.
+  assert.match(laptop.unlinkSharedClass(bio).message, /Unlink it there/);
+  assert.equal(laptop.status().classes[0].sharedOnServer, true);
+  // A rename there keeps it so.
+  laptop.changeClass(bio, { name: 'Biology 101' });
+  await timers.flush();
+  assert.equal(a.account.classes.get(bio).shared_on_server, true);
+
+  // The account told otherwise (a stale write) while Alice's desktop has it: it says so again.
+  a.account.classes.get(bio).shared_on_server = false;
+  a.library.refresh();
+  await a.timers.flush();
+  assert.equal(a.account.classes.get(bio).shared_on_server, true);
+  // Forgotten on the laptop anyway (as if the desktop were gone): the desktop, still
+  // here, says so again at its next sync.
+  assert.equal(laptop.unlinkSharedClass(bio, { force: true }).ok, true);
+  await timers.flush();
+  assert.equal(a.account.classes.get(bio).shared_on_server, false);
+  a.library.refresh();
+  await a.timers.flush();
+  assert.equal(a.account.classes.get(bio).shared_on_server, true);
+  laptop.refresh();
+  await timers.flush();
+  assert.equal(laptop.status().classes[0].sharedOnServer, true);
+
+  // Unlinked on the desktop: shareable through the account from either.
+  assert.equal(a.library.unlinkSharedClass(bio).ok, true);
+  await a.timers.flush();
+  assert.equal(a.account.classes.get(bio).shared_on_server, false);
+  laptop.refresh();
+  await timers.flush();
+  assert.equal(laptop.status().classes[0].sharedOnServer, false);
+  assert.equal((await laptop.shareClass(bio)).ok, true);
+});
+
+test('a rename from an older copy doesn’t show a class another computer hid, and a choice made here before the first sync stays', async (t) => {
+  const first = setup(t);
+  first.library.start(USER);
+  first.library.addClass(cls(1));
+  first.library.addClass(cls(2));
+  await first.timers.flush();
+  // The laptop renames class 1 (its copy says not hidden) while the desktop hides it.
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const timers = fakeTimers();
+  const laptop = createLibrary({ dataDir: dir, getClient: () => first.account.client, timers });
+  laptop.start(USER);
+  t.after(() => laptop.stop());
+  await timers.flush();
+  laptop.changeClass(cls(1).id, { name: 'Renamed' });
+  first.library.changeClass(cls(1).id, { hidden: true });
+  await first.timers.flush();
+  await timers.flush();
+  assert.equal(first.account.classes.get(cls(1).id).name, 'Renamed');
+  assert.equal(first.account.classes.get(cls(1).id).hidden, true);
+
+  // Hidden here before the upgrade, then shown here before the first sync: shown.
+  first.library.stop();
+  const file = path.join(first.dir, USER.toLowerCase(), 'index.json');
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  saved.classes[cls(2).id].hidden = true;
+  delete saved.flagsSent;
+  fs.writeFileSync(file, JSON.stringify(saved));
+  first.account.offline = true;
+  first.library.start(USER);
+  await first.timers.flush();
+  first.library.changeClass(cls(2).id, { hidden: false });
+  first.account.offline = false;
+  first.library.refresh();
+  await first.timers.flush();
+  first.library.refresh();
+  await first.timers.flush();
+  assert.equal(first.library.status().classes.find((c) => c.id === cls(2).id).hidden, false);
+  assert.equal(first.account.classes.get(cls(2).id).hidden, false);
+});
+
+test('a hidden class deleted on another computer and renamed here comes back hidden', async (t) => {
+  const { account, timers, library } = setup(t);
+  library.start(USER);
+  library.addClass(cls(1, { hidden: true }));
+  await timers.flush();
+  assert.equal(account.classes.get(cls(1).id).hidden, true);
+  account.classes.delete(cls(1).id);
+  library.changeClass(cls(1).id, { name: 'Renamed' });
+  await timers.flush();
+  assert.equal(account.classes.get(cls(1).id).name, 'Renamed');
+  assert.equal(account.classes.get(cls(1).id).hidden, true);
+  library.refresh();
+  await timers.flush();
+  assert.equal(library.status().classes[0].hidden, true);
+});
+
+test('a computer without the server link never says a class isn’t on a server, even with an older copy', async (t) => {
+  const { account, timers, library } = setup(t);
+  library.start(USER);
+  library.addClass(cls(1));
+  await timers.flush();
+  // A rename here, from before this computer heard the class went on a server
+  // from another one (whose upload lands meanwhile).
+  library.changeClass(cls(1).id, { name: 'Renamed' });
+  account.classes.get(cls(1).id).shared_on_server = true;
+  await timers.flush();
+  assert.equal(account.classes.get(cls(1).id).name, 'Renamed');
+  assert.equal(account.classes.get(cls(1).id).shared_on_server, true);
+});
+
+test('classes hidden or on a server before classes went through the account go up once, so friends never see them', async (t) => {
+  const first = setup(t);
+  first.library.start(USER);
+  first.library.addClass(cls(1));
+  first.library.addClass(cls(2));
+  await first.timers.flush();
+  first.library.stop();
+  // As an older version left it: hidden only on this computer, and no flagsSent.
+  // Class 3, hidden here too, was deleted on another computer meanwhile.
+  first.library.start(USER);
+  first.library.addClass(cls(3));
+  await first.timers.flush();
+  first.library.stop();
+  first.account.classes.delete(cls(3).id);
+  const file = path.join(first.dir, USER.toLowerCase(), 'index.json');
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  saved.classes[cls(1).id].hidden = true;
+  saved.classes[cls(3).id].hidden = true;
+  delete saved.flagsSent;
+  fs.writeFileSync(file, JSON.stringify(saved));
+  assert.equal(first.account.classes.get(cls(1).id).hidden, false);
+  first.library.start(USER);
+  await first.timers.flush();
+  assert.equal(first.account.classes.get(cls(1).id).hidden, true);
+  assert.equal(first.library.status().classes.find((c) => c.id === cls(1).id).hidden, true);
+  assert.equal(first.account.classes.get(cls(2).id).hidden, false);
+  assert.ok(!first.account.classes.has(cls(3).id), 'a class deleted elsewhere doesn’t come back');
+  assert.ok(!first.library.status().classes.some((c) => c.id === cls(3).id));
+  // Once: hidden on another computer after that comes down here.
+  first.account.classes.get(cls(2).id).hidden = true;
+  first.library.stop();
+  first.library.start(USER);
+  await first.timers.flush();
+  assert.equal(first.library.status().classes.find((c) => c.id === cls(2).id).hidden, true);
+});
+
+test('hiding a class from friends goes to the account, and other computers', async (t) => {
+  const first = setup(t);
+  first.library.start(USER);
+  first.library.addClass(cls(1));
+  await first.timers.flush();
+  first.library.changeClass(cls(1).id, { hidden: true });
+  await first.timers.flush();
+  assert.equal(first.account.classes.get(cls(1).id).hidden, true);
+  const dir = tempDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const timers = fakeTimers();
+  const second = createLibrary({ dataDir: dir, getClient: () => first.account.client, timers });
+  second.start(USER);
+  await timers.flush();
+  assert.equal(second.status().classes[0].hidden, true);
+  second.stop();
 });
 
 // Last, so it sees every query the tests above made.

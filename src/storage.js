@@ -88,6 +88,8 @@ function verifyClassToken(secret, token) {
 
 // Pack a shared-class invite into a copy-pasteable string. Includes optional
 // remote storage connection info when the server owner allows classmate access.
+// `via: 'account'`: a class shared through the account (library.js), whose
+// `shareToken` is its invite code there; no server.
 function encodeClassInvite(invite) {
   const clean = {
     v: 1,
@@ -101,6 +103,11 @@ function encodeClassInvite(invite) {
     // The server's certificate fingerprint, so joining is over https from the start.
     pin: cleanFingerprint(invite.pin),
   };
+  if (invite.via === 'account') {
+    clean.via = 'account';
+    clean.storageUrl = '';
+    clean.pin = '';
+  }
   return `${INVITE_PREFIX}${b64uEncode(JSON.stringify(clean))}`;
 }
 
@@ -124,6 +131,7 @@ function decodeClassInvite(raw) {
   } catch {
     return null;
   }
+  const account = parsed.via === 'account';
   return {
     v: 1,
     shareId: parsed.shareId,
@@ -131,9 +139,10 @@ function decodeClassInvite(raw) {
     color: String(parsed.color || 'clay'),
     ownerId: String(parsed.ownerId || ''),
     ownerName: String(parsed.ownerName || '').trim().slice(0, 80),
-    storageUrl: String(parsed.storageUrl || '').trim().replace(/\/+$/, ''),
+    storageUrl: account ? '' : String(parsed.storageUrl || '').trim().replace(/\/+$/, ''),
     shareToken: String(parsed.shareToken || '').trim(),
-    pin: cleanFingerprint(parsed.pin),
+    pin: account ? '' : cleanFingerprint(parsed.pin),
+    via: account ? 'account' : '',
   };
 }
 

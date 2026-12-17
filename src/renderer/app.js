@@ -5911,6 +5911,11 @@ function renderClassHead(here) {
     $('class-shared-text').textContent = info.shareOwnerName && info.shareOwnerId !== (login.user?.id || '')
       ? `Linked class · Shared by ${info.shareOwnerName}`
       : 'Shared class · Synced with classmates';
+  } else if (info?.sharedOnServer) {
+    // Shared on a storage server from another of this account's computers, which
+    // is where it's shared or unlinked from.
+    sharedPill.hidden = false;
+    $('class-shared-text').textContent = 'Shared on a storage server from another of your computers';
   } else {
     sharedPill.hidden = true;
   }
@@ -6478,14 +6483,23 @@ function openClassMenu() {
       return swatch;
     }),
   );
+  // Through the account, only a class's owner hands out its code.
+  const yours = !info.shareOwnerId || info.shareOwnerId === (login.user?.id || '');
+  // (A class on a storage server from another computer shares from there.)
+  $('class-share').hidden = (info.shareVia === 'account' && !yours) || (info.sharedOnServer && !info.shareId);
   $('class-share').querySelector('span').textContent = info.shareId ? 'Share invite code' : 'Share with classmates';
   $('class-toggle-hidden').querySelector('span').textContent = info.hidden ? 'Show in friends’ class list' : 'Hide from friends';
-  $('class-unlink').hidden = !info.shareId;
+  $('class-unlink').hidden = !info.shareId && !info.sharedOnServer;
+  $('class-unlink').querySelector('span').textContent = !info.shareId
+    ? 'Forget storage server share'
+    : info.shareVia !== 'account'
+      ? 'Unlink shared class'
+      : yours ? 'Stop sharing class' : 'Leave shared class';
   const menu = $('class-menu');
   menu.hidden = false;
   $('class-more').setAttribute('aria-expanded', 'true');
   placePopover(menu, $('class-more'));
-  $('class-share').focus({ preventScroll: true });
+  menu.querySelector('.menu-item:not([hidden])')?.focus({ preventScroll: true });
 }
 
 $('class-share').addEventListener('click', async () => {
@@ -6516,8 +6530,21 @@ $('class-unlink').addEventListener('click', async () => {
   const info = classById(homePlace);
   closeMenus({ focus: false });
   if (!info) return;
+  const yours = !info.shareOwnerId || info.shareOwnerId === (login.user?.id || '');
+  if (!info.shareId) {
+    // On a server from another of your computers, which is where it's unlinked.
+    const sure = window.confirm(`Forget that ${info.name} is shared on a storage server?\n\nOnly do this if the computer you shared it from is gone or no longer has it. If that computer still has it, it says so again the next time it syncs.`);
+    if (!sure) return;
+    const res = await window.tnt.unlinkClass(info.id, true).catch((err) => ({ ok: false, message: err.message }));
+    toast(res?.ok ? `${info.name} can be shared through your account now.` : res?.message || 'Couldn’t do that.', { duration: 6000 });
+    return;
+  }
   await window.tnt.unlinkClass(info.id).catch(() => {});
-  toast(`Unlinked ${info.name}. Your own lectures stay saved here.`, { duration: 6000 });
+  toast(info.shareVia !== 'account'
+    ? `Unlinked ${info.name}. Your own lectures stay saved here.`
+    : yours
+      ? `${info.name} isn’t shared any more. Everyone else is out of it; your lectures stay.`
+      : `You left ${info.name}. Your own lectures in it stay yours.`, { duration: 6000 });
 });
 $('class-rename').addEventListener('click', () => {
   closeMenus({ focus: false });
@@ -6739,11 +6766,13 @@ function openShareInviteDialog(invite, opener) {
   $('share-invite-code').value = invite || '';
   const info = classById(homePlace);
   const hasRemoteDrive = (prefs.storageHostEnabled && prefs.storageSharePolicy !== 'owner-only') || (prefs.storageMode === 'remote' && prefs.storageUrl);
-  $('share-drive-note').textContent = info?.hidden
-    ? 'Hidden class: never appears in friends’ class lists. Only classmates with this invite code can join (without needing to be friends).'
-    : hasRemoteDrive
-      ? 'Includes your shared remote storage server so anyone with this code can join and contribute even without adding you as a friend.'
-      : 'Tip: To let classmates sync through a shared server without manual setup, configure a Remote Server in Settings → Storage.';
+  $('share-drive-note').textContent = info?.shareVia === 'account'
+    ? `Anyone with this code can join from their TNoteTaker account, friend or not. Everyone in the class sees its lectures.${info.hidden ? ' It’s hidden from friends’ class lists, so the code is the only way in.' : ''}`
+    : info?.hidden
+      ? 'Hidden class: never appears in friends’ class lists. Only classmates with this invite code can join (without needing to be friends).'
+      : hasRemoteDrive
+        ? 'Includes your shared remote storage server so anyone with this code can join and contribute even without adding you as a friend.'
+        : 'Tip: To let classmates sync through a shared server without manual setup, configure a Remote Server in Settings → Storage.';
   $('share-dialog-scrim').hidden = false;
   $('share-dialog').hidden = false;
   $('app').inert = true;
@@ -6892,16 +6921,12 @@ async function refreshFriendsDialog() {
   }
   content.hidden = false;
   $('my-friend-email').textContent = res.me?.email || '—';
-  // Without a server of your own, this computer can share your classes with friends.
-  $('friend-host-card').hidden = Boolean(res.hasOwnServer && !res.friendHostEnabled);
-  $('friend-host-toggle').checked = Boolean(res.friendHostEnabled);
-  statusMsg.textContent = res.friendHostError
-    ? `Couldn’t start sharing from this computer: ${res.friendHostError}`
-    : res.httpServer
-      ? 'Friends can’t sign in to your server while it’s on http. Settings → Shared classes & long-term storage → Make it secure.'
-      : res.hasOwnServer
-      ? 'Friends can see the classes you share and ask to join.'
-      : 'Add friends by email. To share your own classes with them, turn on sharing from this computer, or claim a server in Settings.';
+  $('friend-show-toggle').checked = Boolean(res.me?.showClasses);
+  statusMsg.textContent = res.me?.showClasses
+    ? 'Friends can see your classes and ask to join them.'
+    : res.me?.hadOldSwitch
+      ? '“Share classes from this computer” is now “Show your classes to friends”, through your account. Turn it on so friends can see your classes again.'
+      : 'Add friends by email. Turn on “Show your classes to friends” so they can ask to join yours.';
 
   const incoming = res.incoming || [];
   $('friends-incoming-wrap').hidden = !incoming.length;
@@ -6923,9 +6948,9 @@ async function refreshFriendsDialog() {
   const joinIncoming = res.joinIncoming || [];
   $('join-incoming-wrap').hidden = !joinIncoming.length;
   $('join-incoming-list').replaceChildren(
-    ...joinIncoming.map((req) => friendRow(`${req.fromName} → ${req.className}`, '', [
-      friendButton('Approve', 'primary', () => friendAction(() => window.tnt.respondJoinFriendClass(req.id, 'approve', req.serverUrl), 'Couldn’t approve.')),
-      friendButton('Decline', '', () => friendAction(() => window.tnt.respondJoinFriendClass(req.id, 'decline', req.serverUrl), 'Couldn’t decline.')),
+    ...joinIncoming.map((req) => friendRow(`${req.fromName} → ${req.className}`, req.fromEmail, [
+      friendButton('Approve', 'primary', () => friendAction(() => window.tnt.respondJoinFriendClass(req.id, 'approve'), 'Couldn’t approve.')),
+      friendButton('Decline', '', () => friendAction(() => window.tnt.respondJoinFriendClass(req.id, 'decline'), 'Couldn’t decline.')),
     ])),
   );
 
@@ -6934,9 +6959,9 @@ async function refreshFriendsDialog() {
   $('friends-list').replaceChildren(
     ...friends.map((f) => {
       const view = friendButton('View classes', '', () => loadFriendClasses(f));
-      if (!f.hasServer) {
+      if (!f.showsClasses) {
         view.disabled = true;
-        view.title = `${f.displayName || f.email} isn’t sharing classes yet.`;
+        view.title = `${f.displayName || f.email} doesn’t show their classes to friends.`;
       }
       return friendRow(f.displayName || f.email, f.email, [
         view,
@@ -6980,7 +7005,7 @@ async function loadFriendClasses(friend, { quiet = false } = {}) {
   const classes = res.classes || [];
   if (!classes.length) {
     const empty = el('li', 'friend-row');
-    empty.append(el('span', 'friend-sub', 'No visible classes shared yet.'));
+    empty.append(el('span', 'friend-sub', 'No classes to show yet.'));
     list.replaceChildren(empty);
     return;
   }
@@ -6992,27 +7017,41 @@ async function loadFriendClasses(friend, { quiet = false } = {}) {
       dot.dataset.color = c.color || 'clay';
       main.append(dot, el('span', 'friend-name', c.name));
       const actions = el('div', 'friend-actions');
-      const btn = el('button', `btn ${c.alreadyMember || c.requestStatus === 'pending' ? '' : 'primary'}`);
+      const btn = el('button', `btn ${c.status ? '' : 'primary'}`);
       btn.type = 'button';
-      if (c.alreadyMember) {
+      if (c.status === 'member') {
         btn.textContent = 'Joined';
         btn.disabled = true;
-      } else if (c.requestStatus === 'pending') {
-        btn.textContent = 'Requested';
-        btn.disabled = true;
+      } else if (c.status === 'requested') {
+        // Waiting for them; the request can be taken back.
+        btn.textContent = 'Cancel request';
+        btn.title = `You asked to join ${c.name}`;
+        btn.addEventListener('click', async () => {
+          btn.disabled = true;
+          const r = await window.tnt.cancelJoinFriendClass(c.classId).catch((err) => ({ ok: false, message: err.message }));
+          if (!r?.ok) {
+            $('friends-problem').textContent = r?.message || 'Couldn’t cancel.';
+            btn.disabled = false;
+            return;
+          }
+          $('friends-problem').textContent = '';
+          await loadFriendClasses(friend, { quiet: true });
+        });
       } else {
         btn.textContent = 'Ask to join';
         btn.addEventListener('click', async () => {
           btn.disabled = true;
-          const r = await window.tnt.requestJoinFriendClass(friend.userId, c.shareId).catch((err) => ({ ok: false, message: err.message }));
+          const r = await window.tnt.requestJoinFriendClass(c.classId).catch((err) => ({ ok: false, message: err.message }));
           if (!r?.ok) {
             $('friends-problem').textContent = r?.message || 'Request failed.';
             btn.disabled = false;
             return;
           }
           $('friends-problem').textContent = '';
-          btn.textContent = r.status === 'approved' ? 'Joined' : 'Requested';
-          toast(r.status === 'approved' ? `Joined ${c.name}` : `Asked to join ${c.name}`);
+          await loadFriendClasses(friend, { quiet: true });
+          toast(r.status === 'member'
+            ? `You’re in ${c.name} already`
+            : `Asked to join ${c.name}. It shows up in your classes once ${friend.displayName || friend.email} lets you in.`, { duration: 6000 });
         });
       }
       actions.append(btn);
@@ -7024,12 +7063,18 @@ async function loadFriendClasses(friend, { quiet = false } = {}) {
 
 $('friends-dialog-close').addEventListener('click', closeFriendsDialog);
 $('friends-dialog-scrim').addEventListener('click', closeFriendsDialog);
-$('friend-host-toggle').addEventListener('change', async () => {
-  const toggle = $('friend-host-toggle');
+$('friend-show-toggle').addEventListener('change', async () => {
+  const toggle = $('friend-show-toggle');
   const next = toggle.checked;
   toggle.disabled = true;
   try {
-    prefs = { ...prefs, ...(await window.tnt.setPrefs({ friendHostEnabled: next })) };
+    const res = await window.tnt.setShowClasses(next).catch((err) => ({ ok: false, message: err.message }));
+    if (!res?.ok) {
+      toggle.checked = !next;
+      $('friends-problem').textContent = res?.message || 'Couldn’t change that.';
+      return;
+    }
+    $('friends-problem').textContent = '';
     await refreshFriendsDialog();
   } finally {
     toggle.disabled = false;
