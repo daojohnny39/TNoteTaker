@@ -30,6 +30,7 @@
     <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
     <symbol id="i-down" viewBox="0 0 24 24"><path d="M12 5v14"/><path d="m19 12-7 7-7-7"/></symbol>
     <symbol id="i-mic" viewBox="0 0 24 24"><path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><path d="M12 19v3"/></symbol>
+    <symbol id="i-headphones" viewBox="0 0 24 24"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></symbol>
     <symbol id="i-alert" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/></symbol>
     <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></symbol>
     <symbol id="i-audio" viewBox="0 0 24 24"><path d="M2 10v3"/><path d="M6 6v11"/><path d="M10 3v18"/><path d="M14 8v7"/><path d="M18 5v13"/><path d="M22 10v3"/></symbol>
@@ -368,6 +369,25 @@
         <button id="record-btn" class="record-btn" disabled>
           <span class="record-icon" aria-hidden="true"></span><span id="record-label">Record</span>
         </button>
+
+        <div class="dock-inputs" id="dock-inputs">
+          <label class="dock-pick" title="Microphone">
+            <svg class="i" aria-hidden="true"><use href="#i-mic"/></svg>
+            <select id="dock-mic-select" class="dock-select" aria-label="Microphone">
+              <option value="">Default microphone</option>
+            </select>
+          </label>
+          <div class="dock-out" id="dock-audio-out-wrap" hidden>
+            <button type="button" id="dock-audio-out-btn" class="dock-out-toggle" aria-pressed="false"
+                    title="Also capture audio out (e.g. Zoom or Discord in headphones)">
+              <svg class="i" aria-hidden="true"><use href="#i-headphones"/></svg>
+              <span class="dock-out-label">+ Audio out</span>
+            </button>
+            <select id="dock-audio-out-select" class="dock-select" aria-label="Audio output" hidden>
+              <option value="">Default audio out</option>
+            </select>
+          </div>
+        </div>
 
         <div class="dock-live" id="dock-live" hidden>
           <span class="live-dot" aria-hidden="true"></span>
@@ -850,6 +870,23 @@
           <option value="">Default microphone</option>
         </select>
         <p class="help">Changing it while recording switches over right away.</p>
+        <label class="row adv-only audio-out-row">
+          <span>
+            <span class="label">Include audio out (calls, headphones)</span>
+            <span class="help">Hear both your microphone and what plays through your output device, such as a Zoom or Discord call.</span>
+          </span>
+          <input type="checkbox" id="audio-out-toggle" class="switch" role="switch">
+        </label>
+        <div class="row stacked adv-only audio-out-wrap" id="audio-out-wrap" hidden>
+          <div class="input-row">
+            <span class="label" id="audio-out-heading">Audio out</span>
+            <button type="button" id="audio-out-refresh" class="link-btn audio-out-refresh">Refresh</button>
+          </div>
+          <select id="audio-out-select" class="select" aria-labelledby="audio-out-heading">
+            <option value="">Default audio output</option>
+          </select>
+          <p class="help" id="audio-out-help"></p>
+        </div>
       </section>
 
       <section class="group" id="engine-group" aria-labelledby="engine-heading">

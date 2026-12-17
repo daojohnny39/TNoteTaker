@@ -12,6 +12,7 @@ const {
   app,
   BrowserWindow,
   clipboard,
+  desktopCapturer,
   dialog,
   ipcMain,
   nativeTheme,
@@ -30,6 +31,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { createAccount } = require('./account');
 const { createAi } = require('./ai');
+const { createAudioLoopback } = require('./audio-loopback');
 const { SYSTEM_PROMPT: NOTES_SYSTEM_PROMPT } = require('./renderer/notes-core');
 const { passWithoutLoops } = require('./renderer/loops');
 const { createDevices } = require('./devices');
@@ -196,6 +198,8 @@ function cleanPrefs(input) {
   if (THEMES.includes(input.theme)) out.theme = input.theme;
   if (typeof input.showStats === 'boolean') out.showStats = input.showStats;
   if (typeof input.micId === 'string' && input.micId.length <= 512) out.micId = input.micId;
+  if (typeof input.captureAudioOut === 'boolean') out.captureAudioOut = input.captureAudioOut;
+  if (typeof input.audioOutId === 'string' && input.audioOutId.length <= 512) out.audioOutId = input.audioOutId;
   if (typeof input.filterVoices === 'boolean') out.filterVoices = input.filterVoices;
   // Which computer runs Whisper: '' for this one, or another computer's device id.
   if (typeof input.engineDevice === 'string' && /^([0-9a-f-]{36})?$/.test(input.engineDevice)) out.engineDevice = input.engineDevice;
@@ -283,6 +287,8 @@ function loadPrefs() {
     theme: 'system',
     showStats: false,
     micId: '',
+    captureAudioOut: false,
+    audioOutId: '',
     filterVoices: true,
     engineDevice: '',
     engineDeviceName: '',
@@ -1093,7 +1099,9 @@ function createWindow() {
   // click. Load it again, but not over and over if it keeps crashing.
   const page = win.webContents;
   let reloadedAt = 0;
+  page.on('did-start-loading', () => audioLoopback?.stop());
   page.on('render-process-gone', (_event, { reason }) => {
+    audioLoopback?.stop();
     if (reason === 'clean-exit' || page.isDestroyed() || Date.now() - reloadedAt < 30_000) return;
     reloadedAt = Date.now();
     page.reload();
@@ -1109,17 +1117,64 @@ function createWindow() {
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 }
 
+let audioLoopback = null;
+let allowDisplayLoopback = false;
+let displayLoopbackTimer = null;
+
+function armDisplayLoopback(enabled) {
+  clearTimeout(displayLoopbackTimer);
+  displayLoopbackTimer = null;
+  allowDisplayLoopback = Boolean(enabled);
+  if (allowDisplayLoopback) {
+    displayLoopbackTimer = setTimeout(() => {
+      allowDisplayLoopback = false;
+    }, 10_000);
+    displayLoopbackTimer.unref?.();
+  }
+}
+
 app.whenReady().then(() => {
-  // The window only needs microphone access (for lecture capture) and sanitized
-  // clipboard writes (for renderer Copy fallbacks).
+  // The window only needs microphone access (for lecture capture), sanitized
+  // clipboard writes (for renderer Copy fallbacks), and display-capture only
+  // during our own audio-out loopback start request.
   const allowedPermissions = new Set(['media', 'clipboard-sanitized-write']);
   session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
+    if (permission === 'display-capture') return callback(allowDisplayLoopback);
     if (!allowedPermissions.has(permission)) callback(false);
     else if (permission === 'media' && process.platform === 'darwin') {
       systemPreferences.askForMediaAccess('microphone').then(callback, () => callback(false));
     } else callback(true);
   });
-  session.defaultSession.setPermissionCheckHandler((_wc, permission) => allowedPermissions.has(permission));
+  session.defaultSession.setPermissionCheckHandler((_wc, permission) => (
+    permission === 'display-capture' ? allowDisplayLoopback : allowedPermissions.has(permission)
+  ));
+  session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
+    if (!allowDisplayLoopback) return callback(null);
+    armDisplayLoopback(false);
+    try {
+      const sources = await desktopCapturer.getSources({ types: ['screen'] });
+      if (!sources.length) return callback(null);
+      callback({ video: sources[0], audio: 'loopback' });
+    } catch {
+      callback(null);
+    }
+  });
+
+  audioLoopback = createAudioLoopback({
+    onData: (pcm) => send('audio:loopback-data', pcm),
+    onError: (message) => send('audio:loopback-error', message),
+  });
+  ipcMain.handle('audio:outputs', () => audioLoopback.listOutputs());
+  ipcMain.handle('audio:start-loopback', async (_event, { deviceId = '' } = {}) => {
+    const res = await audioLoopback.start(deviceId);
+    armDisplayLoopback(res?.ok && res.mode === 'display');
+    return res;
+  });
+  ipcMain.handle('audio:stop-loopback', () => {
+    armDisplayLoopback(false);
+    audioLoopback.stop();
+    return { ok: true };
+  });
 
   ipcMain.handle('whisper:status', () => status);
   ipcMain.handle('whisper:transcribe', (_event, request) => transcribe(request));
@@ -1970,6 +2025,8 @@ app.whenReady().then(() => {
 app.on('window-all-closed', () => app.quit());
 app.on('will-quit', () => {
   for (const abort of notesRequests.values()) abort.abort();
+  armDisplayLoopback(false);
+  audioLoopback?.stop();
   ai?.stopAll();
   account?.stop();
   devices?.stop();

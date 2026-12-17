@@ -54,7 +54,8 @@ const VOTE_STEP = 2; // ...every 0.2 s or more...
 const MAX_VOTES = 16; // ...but no more than this many
 const CHANGE_BUDGET = 1000; // ms to find the cut before settling for the quietest point
 
-// Runs on the audio thread: collects samples into 100 ms frames.
+// Runs on the audio thread: collects samples into 100 ms frames, and feeds
+// optional PCM chunks from the chosen audio output monitor into the mix.
 const WORKLET_SOURCE = `
 class FrameCollector extends AudioWorkletProcessor {
   constructor() {
@@ -77,7 +78,53 @@ class FrameCollector extends AudioWorkletProcessor {
     return true;
   }
 }
+class PcmStreamSource extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.maxBuffered = ${SAMPLE_RATE} * 0.25;
+    this.queue = [];
+    this.headOffset = 0;
+    this.buffered = 0;
+    this.port.onmessage = (event) => {
+      if (event.data === 'clear') {
+        this.queue = [];
+        this.headOffset = 0;
+        this.buffered = 0;
+        return;
+      }
+      const chunk = event.data;
+      if (!chunk || !chunk.length) return;
+      this.queue.push(chunk);
+      this.buffered += chunk.length;
+      while (this.buffered > this.maxBuffered && this.queue.length > 1) {
+        const dropped = this.queue.shift();
+        this.buffered -= dropped.length - this.headOffset;
+        this.headOffset = 0;
+      }
+    };
+  }
+  process(_inputs, outputs) {
+    const out = outputs[0] && outputs[0][0];
+    if (!out) return true;
+    let filled = 0;
+    while (filled < out.length && this.queue.length) {
+      const head = this.queue[0];
+      const take = Math.min(out.length - filled, head.length - this.headOffset);
+      out.set(head.subarray(this.headOffset, this.headOffset + take), filled);
+      filled += take;
+      this.headOffset += take;
+      this.buffered -= take;
+      if (this.headOffset >= head.length) {
+        this.queue.shift();
+        this.headOffset = 0;
+      }
+    }
+    for (let i = filled; i < out.length; i++) out[i] = 0;
+    return true;
+  }
+}
 registerProcessor('frame-collector', FrameCollector);
+registerProcessor('pcm-stream-source', PcmStreamSource);
 `;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -115,6 +162,11 @@ class AudioInput {
     this.ctx = null;
     this.source = null;
     this.stream = null;
+    this.limiter = null;
+    this.loopbackNode = null;
+    this.loopbackSource = null;
+    this.loopbackStream = null;
+    this.loopbackActive = false;
     this.micRequest = 0; // bumped by stop() and each open, so a late microphone is let go
   }
 
@@ -144,14 +196,14 @@ class AudioInput {
     this.ctx = ctx;
   }
 
-  // Resolves to false if it was stopped (or opened again) while the microphone
-  // was opening: that one is let go at once.
-  async startMic(deviceId) {
+  // Resolves to false if it was stopped (or opened again) while opening:
+  // any opened streams are let go at once.
+  async startCapture({ micId = '', includeAudioOut = false, audioOutId = '', onLoopbackWarning = null } = {}) {
     const request = ++this.micRequest;
     await this.ensureContext();
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
-        deviceId: deviceId ? { exact: deviceId } : undefined,
+        deviceId: micId ? { exact: micId } : undefined,
         channelCount: 1,
         echoCancellation: false,
         noiseSuppression: true,
@@ -164,8 +216,78 @@ class AudioInput {
     }
     this.stream = stream;
     this.source = this.ctx.createMediaStreamSource(stream);
-    this.source.connect(this.collector);
+    if (!includeAudioOut) {
+      this.source.connect(this.collector);
+      return true;
+    }
+
+    // Mix microphone and audio output through a peak limiter so overlapping speech
+    // doesn't clip while normal single-speaker volume stays untouched.
+    const limiter = this.ctx.createDynamicsCompressor();
+    limiter.threshold.value = -3;
+    limiter.knee.value = 3;
+    limiter.ratio.value = 12;
+    limiter.attack.value = 0.002;
+    limiter.release.value = 0.05;
+    limiter.connect(this.collector);
+    this.limiter = limiter;
+    this.source.connect(limiter);
+
+    try {
+      const started = await window.tnt.startAudioLoopback(audioOutId || '');
+      if (request !== this.micRequest) {
+        if (started?.ok) window.tnt.stopAudioLoopback().catch(() => {});
+        return false;
+      }
+      if (started?.mode === 'display') {
+        const displayStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+        for (const track of displayStream.getVideoTracks()) track.stop();
+        if (request !== this.micRequest) {
+          for (const track of displayStream.getTracks()) track.stop();
+          return false;
+        }
+        const audioTracks = displayStream.getAudioTracks();
+        if (!audioTracks.length) {
+          for (const track of displayStream.getTracks()) track.stop();
+          onLoopbackWarning?.('Audio output wasn’t shared; recording microphone only.');
+          return true;
+        }
+        this.loopbackStream = displayStream;
+        this.loopbackSource = this.ctx.createMediaStreamSource(new MediaStream(audioTracks));
+        this.loopbackSource.connect(limiter);
+        return true;
+      }
+      if (started?.ok) {
+        const node = new AudioWorkletNode(this.ctx, 'pcm-stream-source', {
+          numberOfInputs: 0,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+        });
+        node.connect(limiter);
+        this.loopbackNode = node;
+        this.loopbackActive = true;
+        return true;
+      }
+      onLoopbackWarning?.(started?.error || 'Couldn’t capture audio output; recording microphone only.');
+    } catch (err) {
+      if (request !== this.micRequest) return false;
+      onLoopbackWarning?.(`Couldn’t capture audio output (${err.message}); recording microphone only.`);
+    }
     return true;
+  }
+
+  startMic(deviceId) {
+    return this.startCapture({ micId: deviceId });
+  }
+
+  pushLoopbackPcm(chunk) {
+    if (!this.loopbackActive || !this.loopbackNode || !chunk?.byteLength) return;
+    const samples = Math.floor(chunk.byteLength / 2);
+    if (!samples) return;
+    const floats = new Float32Array(samples);
+    const view = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    for (let i = 0; i < samples; i++) floats[i] = view.getInt16(i * 2, true) / 0x8000;
+    this.loopbackNode.port.postMessage(floats, [floats.buffer]);
   }
 
   async startFile(data, { muted, onEnded }) {
@@ -210,6 +332,27 @@ class AudioInput {
     if (this.stream) {
       for (const track of this.stream.getTracks()) track.stop();
       this.stream = null;
+    }
+    if (this.loopbackNode) {
+      this.loopbackNode.port.postMessage('clear');
+      this.loopbackNode.disconnect();
+      this.loopbackNode = null;
+    }
+    if (this.loopbackSource) {
+      this.loopbackSource.disconnect();
+      this.loopbackSource = null;
+    }
+    if (this.loopbackStream) {
+      for (const track of this.loopbackStream.getTracks()) track.stop();
+      this.loopbackStream = null;
+    }
+    if (this.limiter) {
+      this.limiter.disconnect();
+      this.limiter = null;
+    }
+    if (this.loopbackActive) {
+      this.loopbackActive = false;
+      window.tnt.stopAudioLoopback().catch(() => {});
     }
   }
 }
@@ -1288,6 +1431,8 @@ let prefs = {
   theme: 'system',
   showStats: false,
   micId: '',
+  captureAudioOut: false,
+  audioOutId: '',
   filterVoices: true,
   engineDevice: '',
   engineDeviceName: '',
@@ -1357,6 +1502,16 @@ const player = new Player(() => renderPlayer());
 
 const recordBtn = $('record-btn');
 const micSelect = $('mic-select');
+const dockInputs = $('dock-inputs');
+const dockMicSelect = $('dock-mic-select');
+const dockAudioOutWrap = $('dock-audio-out-wrap');
+const dockAudioOutBtn = $('dock-audio-out-btn');
+const dockAudioOutSelect = $('dock-audio-out-select');
+const audioOutToggle = $('audio-out-toggle');
+const audioOutWrap = $('audio-out-wrap');
+const audioOutSelect = $('audio-out-select');
+const audioOutHelp = $('audio-out-help');
+const audioOutRefresh = $('audio-out-refresh');
 const fileInput = $('file-input');
 const fileBtn = $('file-btn');
 const copyBtn = $('copy-btn');
@@ -1410,6 +1565,7 @@ function refreshControls() {
   if (!live || inputPaused) resetWave();
 
   renderDockStatus();
+  renderAudioPrefs();
   renderPlayer();
   renderToolbar();
   renderEmpty();
@@ -1571,7 +1727,7 @@ async function startMic() {
   showNotice('');
   let opened;
   try {
-    opened = await opening(() => audio.startMic(micSelect.value));
+    opened = await opening(() => audio.startCapture(currentAudioConfig()));
   } catch (err) {
     showNotice(`Couldn't open the microphone: ${err.message}`);
     return;
@@ -1663,7 +1819,7 @@ async function resumeInput() {
   const was = mode;
   let opened;
   try {
-    opened = await opening(() => (was === 'mic' ? audio.startMic(micSelect.value) : audio.resumeFile().then(() => true)));
+    opened = await opening(() => (was === 'mic' ? audio.startCapture(currentAudioConfig()) : audio.resumeFile().then(() => true)));
   } catch (err) {
     // Stopped meanwhile: nothing to say about it any more.
     if (mode !== was || !inputPaused) return;
@@ -1702,16 +1858,107 @@ function fileEnded() {
   });
 }
 
+const effectiveAudioOut = () => advanced() && Boolean(prefs.captureAudioOut);
+let audioOutputsState = { perDevice: false, mode: 'display', outputs: [] };
+
+function currentAudioConfig() {
+  return {
+    micId: micSelect.value || prefs.micId || '',
+    includeAudioOut: effectiveAudioOut(),
+    audioOutId: audioOutSelect.value || prefs.audioOutId || '',
+    onLoopbackWarning: (msg) => showNotice(msg, 'info'),
+  };
+}
+
+function syncSelectValue(select, preferred) {
+  const opts = [...select.options];
+  select.value = opts.some((o) => o.value === preferred) ? preferred : '';
+}
+
+function renderAudioPrefs() {
+  syncSelectValue(micSelect, prefs.micId || '');
+  syncSelectValue(dockMicSelect, prefs.micId || '');
+  audioOutToggle.checked = Boolean(prefs.captureAudioOut);
+  audioOutWrap.hidden = !prefs.captureAudioOut;
+  syncSelectValue(audioOutSelect, prefs.audioOutId || '');
+  syncSelectValue(dockAudioOutSelect, prefs.audioOutId || '');
+
+  const showDock = mode !== 'file';
+  dockInputs.hidden = !showDock;
+  const adv = advanced();
+  dockAudioOutWrap.hidden = !adv || !showDock;
+  const on = effectiveAudioOut();
+  dockAudioOutBtn.setAttribute('aria-pressed', on ? 'true' : 'false');
+  dockAudioOutBtn.title = on
+    ? 'Audio out included — click to record microphone only'
+    : 'Include audio out (e.g. Zoom or Discord in headphones)';
+  dockAudioOutSelect.hidden = !on || !audioOutputsState.perDevice;
+}
+
 async function refreshMics() {
   const devices = (await navigator.mediaDevices.enumerateDevices()).filter(
     (d) => d.kind === 'audioinput' && d.deviceId !== 'default' && d.deviceId !== 'communications',
   );
-  micSelect.replaceChildren(
+  const buildOptions = () => [
     new Option('Default microphone', ''),
     ...devices.map((d, i) => new Option(d.label || `Microphone ${i + 1}`, d.deviceId)),
-  );
+  ];
+  micSelect.replaceChildren(...buildOptions());
+  dockMicSelect.replaceChildren(...buildOptions());
   // The saved choice comes back when that microphone is plugged in again.
-  micSelect.value = devices.some((d) => d.deviceId === prefs.micId) ? prefs.micId : '';
+  const picked = devices.some((d) => d.deviceId === prefs.micId) ? prefs.micId : '';
+  micSelect.value = picked;
+  dockMicSelect.value = picked;
+}
+
+async function refreshAudioOutputs() {
+  const info = await window.tnt.listAudioOutputs().catch(() => ({ perDevice: false, mode: 'display', outputs: [] }));
+  audioOutputsState = info || { perDevice: false, mode: 'display', outputs: [] };
+  const outputs = Array.isArray(audioOutputsState.outputs) ? audioOutputsState.outputs : [];
+  if (audioOutputsState.perDevice) {
+    const buildOptions = () => [
+      new Option('Default audio output', ''),
+      ...outputs.map((d, i) => new Option(d.label || `Audio output ${i + 1}`, d.id)),
+    ];
+    audioOutSelect.replaceChildren(...buildOptions());
+    dockAudioOutSelect.replaceChildren(...buildOptions());
+    audioOutSelect.disabled = false;
+    dockAudioOutSelect.disabled = false;
+    const picked = outputs.some((d) => d.id === prefs.audioOutId) ? prefs.audioOutId : '';
+    audioOutSelect.value = picked;
+    dockAudioOutSelect.value = picked;
+    audioOutHelp.textContent = outputs.length
+      ? 'Captures audio playing out of this device (such as headphones in Zoom or Discord) together with your microphone.'
+      : 'No audio output devices found right now; using the default audio output.';
+  } else {
+    const label = 'System audio output (default)';
+    audioOutSelect.replaceChildren(new Option(label, ''));
+    dockAudioOutSelect.replaceChildren(new Option(label, ''));
+    audioOutSelect.value = '';
+    dockAudioOutSelect.value = '';
+    audioOutSelect.disabled = true;
+    dockAudioOutSelect.disabled = true;
+    audioOutHelp.textContent = 'Captures audio from your active system playback device (speakers or headphones) alongside your microphone.';
+  }
+  renderAudioPrefs();
+}
+
+async function refreshAudioDevices() {
+  await Promise.all([refreshMics(), refreshAudioOutputs()]);
+}
+
+async function restartActiveAudio() {
+  if (mode !== 'mic' || inputPaused) return;
+  audio.stop();
+  const request = audio.micRequest + 1; // the one startCapture() is about to make
+  try {
+    await audio.startCapture(currentAudioConfig());
+  } catch (err) {
+    // Another source was picked (or it was paused or stopped) meanwhile.
+    if (audio.micRequest !== request) return;
+    showNotice(`Couldn't open that audio setup: ${err.message}`);
+    stopInput();
+  }
 }
 
 function playStartupFile() {
@@ -1742,21 +1989,31 @@ function pickFile(classId) {
 }
 fileBtn.addEventListener('click', () => pickFile(classHere()));
 
-micSelect.addEventListener('change', async () => {
-  setPrefs({ micId: micSelect.value });
-  // Paused, the new microphone opens on Resume.
-  if (mode !== 'mic' || inputPaused) return;
-  audio.stop();
-  const request = audio.micRequest + 1; // the one startMic() is about to make
-  try {
-    await audio.startMic(micSelect.value);
-  } catch (err) {
-    // Another microphone was picked (or it was paused or stopped) meanwhile.
-    if (audio.micRequest !== request) return;
-    showNotice(`Couldn't open that microphone: ${err.message}`);
-    stopInput();
-  }
-});
+async function handleMicChange(nextId) {
+  await setPrefs({ micId: nextId });
+  await restartActiveAudio();
+}
+
+micSelect.addEventListener('change', () => handleMicChange(micSelect.value));
+dockMicSelect.addEventListener('change', () => handleMicChange(dockMicSelect.value));
+
+async function handleAudioOutToggle(enabled) {
+  await setPrefs({ captureAudioOut: Boolean(enabled) });
+  if (enabled) await refreshAudioOutputs();
+  await restartActiveAudio();
+}
+
+audioOutToggle.addEventListener('change', () => handleAudioOutToggle(audioOutToggle.checked));
+dockAudioOutBtn.addEventListener('click', () => handleAudioOutToggle(!effectiveAudioOut()));
+
+async function handleAudioOutSelectChange(nextId) {
+  await setPrefs({ audioOutId: nextId });
+  await restartActiveAudio();
+}
+
+audioOutSelect.addEventListener('change', () => handleAudioOutSelectChange(audioOutSelect.value));
+dockAudioOutSelect.addEventListener('change', () => handleAudioOutSelectChange(dockAudioOutSelect.value));
+audioOutRefresh.addEventListener('click', () => refreshAudioOutputs());
 
 fileInput.addEventListener('change', async () => {
   const file = fileInput.files[0];
@@ -2188,7 +2445,7 @@ window.addEventListener('drop', async (event) => {
   startFile(file.name, await file.arrayBuffer(), { classId });
 });
 
-navigator.mediaDevices.addEventListener('devicechange', refreshMics);
+navigator.mediaDevices.addEventListener('devicechange', refreshAudioDevices);
 
 // ---------------------------------------------------------------------------
 // Updates from GitHub (src/updater.js does the work in the main process).
@@ -2410,6 +2667,7 @@ function openSettings(section) {
     refreshAccounts();
     renderLoginSettings();
     renderEngine();
+    refreshAudioDevices();
     loadRemoteOwnerRules();
     renderStorageSecurity();
   }
@@ -2781,6 +3039,7 @@ function renderPrefs() {
   $('prefer-gpu-toggle').checked = Boolean(prefs.preferRemoteGpu);
   $('advanced-toggle').checked = advanced();
   $('notes-toggle').checked = prefs.notesEnabled !== false;
+  renderAudioPrefs();
   renderStoragePrefs();
   if (branchInfo) renderBranches();
   applyNoteFont();
@@ -2822,7 +3081,11 @@ for (const input of themeInputs) {
 }
 for (const input of noteFontInputs) input.addEventListener('change', () => setPrefs({ noteFont: input.value }));
 $('stats-toggle').addEventListener('change', (event) => setPrefs({ showStats: event.target.checked }));
-$('advanced-toggle').addEventListener('change', (event) => setPrefs({ advancedSettings: event.target.checked }));
+$('advanced-toggle').addEventListener('change', async (event) => {
+  const wasOut = effectiveAudioOut();
+  await setPrefs({ advancedSettings: event.target.checked });
+  if (wasOut !== effectiveAudioOut()) await restartActiveAudio();
+});
 $('notes-toggle').addEventListener('change', (event) => setPrefs({ notesEnabled: event.target.checked }));
 const notesProviderSeg = $('notes-provider-segmented');
 const notesProviderThumb = notesProviderSeg.querySelector('.seg-thumb');
@@ -6989,6 +7252,10 @@ window.tnt.onDevices(applyDevices);
 window.tnt.onSignal(applySignal);
 window.tnt.onLibrary(applyLibrary);
 window.tnt.onStorageHostStatus(renderStorageHostStatus);
+window.tnt.onAudioLoopbackData((chunk) => audio.pushLoopbackPcm(chunk));
+window.tnt.onAudioLoopbackError((msg) => {
+  if (mode === 'mic' && !inputPaused && msg) showNotice(`${msg} Recording microphone only.`, 'info');
+});
 window.tnt.onPrefs?.((next) => {
   if (!next || typeof next !== 'object') return;
   prefs = { ...prefs, ...next };
@@ -7017,5 +7284,5 @@ voices = newVoiceFilter();
     showNotice(`Couldn't open the startup file: ${err.message}`);
   }
   applyStatus(await window.tnt.getStatus());
-  refreshMics();
+  refreshAudioDevices();
 })();
