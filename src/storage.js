@@ -1721,6 +1721,15 @@ function createStorageServer(options = {}) {
         folder = createFolderStore(rootDir);
         state = loadInitialState();
       }
+      if (typeof next.claimedBy === 'string' && next.claimedBy && next.claimedBy !== state.claimedBy) {
+        const prevClaimed = state.claimedBy;
+        state.claimedBy = next.claimedBy;
+        if (prevClaimed) {
+          for (const cls of Object.values(state.classes || {})) {
+            if (cls && cls.ownerId === prevClaimed) cls.ownerId = next.claimedBy;
+          }
+        }
+      }
       if (typeof next.ownerKey === 'string' && next.ownerKey) state.ownerKey = next.ownerKey;
       if (typeof next.secret === 'string' && next.secret) state.secret = next.secret;
       if (SHARE_POLICIES.includes(next.sharePolicy)) state.config.sharePolicy = next.sharePolicy;

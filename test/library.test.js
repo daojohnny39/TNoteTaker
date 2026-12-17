@@ -1543,6 +1543,234 @@ test('a class published to a directory by an older version keeps its id when sha
   }
 });
 
+test('friends connect end-to-end across server-to-peer, peer-to-server, and peer-to-peer topologies', async () => {
+  const https = require('node:https');
+  const {
+    createStorageServer,
+    createRemoteStore,
+    decodeClassInvite,
+    makeDeviceKey,
+    signWithDevice,
+  } = require('../src/storage.js');
+  const { makeCertificate, fingerprintOf } = require('../src/tls.js');
+
+  const SRV_USER = USER;
+  const PEER_A = OTHER;
+  const PEER_B = '77777777-2222-4333-8444-555555555555';
+
+  const srvTls = makeCertificate();
+  const proxyTls = makeCertificate();
+  const peerATls = makeCertificate();
+  const peerBTls = makeCertificate();
+
+  const srvPin = fingerprintOf(srvTls.cert);
+  const peerAPin = fingerprintOf(peerATls.cert);
+  const peerBPin = fingerprintOf(peerBTls.cert);
+
+  const dirs = [tempDir(), tempDir(), tempDir(), tempDir(), tempDir(), tempDir()];
+  const [srvData, peerAData, peerBData, srvLibDir, peerALibDir, peerBLibDir] = dirs;
+
+  const srvHost = createStorageServer({
+    rootDir: srvData, tls: srvTls, httpsOnly: true,
+    claimedBy: SRV_USER, ownerKey: 'k-srv', secret: 's-srv',
+    allowFriendSharedClasses: true, requireJoinApproval: true,
+  });
+  // Peer A starts with a pre-sign-in placeholder `claimedBy` and updates on sign-in, matching main.js startup order.
+  const peerAHost = createStorageServer({
+    rootDir: peerAData, tls: peerATls, httpsOnly: true,
+    claimedBy: 'placeholder-client-id', ownerKey: 'k-pa', secret: 's-pa',
+    allowFriendSharedClasses: true, allowFriendPersonalBackups: false, requireJoinApproval: true,
+  });
+  const peerBHost = createStorageServer({
+    rootDir: peerBData, tls: peerBTls, httpsOnly: true,
+    claimedBy: PEER_B, ownerKey: 'k-pb', secret: 's-pb',
+    allowFriendSharedClasses: true, allowFriendPersonalBackups: false, requireJoinApproval: true,
+  });
+
+  const prevAgent = https.globalAgent;
+  const upstreamAgent = new https.Agent({ ca: srvTls.cert, checkServerIdentity: () => undefined });
+  let proxy;
+  try {
+    const [srvAddr, paAddr, pbAddr] = await Promise.all([
+      srvHost.listen(0, '127.0.0.1'),
+      peerAHost.listen(0, '127.0.0.1'),
+      peerBHost.listen(0, '127.0.0.1'),
+    ]);
+    const srvLocalUrl = `https://127.0.0.1:${srvAddr.port}`;
+    const peerAUrl = `https://127.0.0.1:${paAddr.port}`;
+    const peerBUrl = `https://127.0.0.1:${pbAddr.port}`;
+
+    // Front proxy in front of srvHost simulates Cloudflare/Apache publicUrl termination.
+    proxy = https.createServer({ cert: proxyTls.cert, key: proxyTls.key }, (req, res) => {
+      const chunks = [];
+      req.on('data', (c) => chunks.push(c));
+      req.on('end', () => {
+        const up = https.request(`${srvLocalUrl}${req.url}`, {
+          method: req.method,
+          headers: { ...req.headers, host: req.headers.host },
+          agent: upstreamAgent,
+        }, (upRes) => {
+          res.writeHead(upRes.statusCode || 502, upRes.headers);
+          upRes.pipe(res);
+        });
+        up.on('error', (e) => { res.writeHead(502); res.end(e.message); });
+        up.end(Buffer.concat(chunks));
+      });
+    });
+    await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+    const srvPublicUrl = `https://127.0.0.1:${proxy.address().port}`;
+    srvHost.updateConfig({ publicUrl: srvPublicUrl });
+    https.globalAgent = new https.Agent({ ca: proxyTls.cert, checkServerIdentity: () => undefined });
+
+    // Keys for each user's device + friend ACL sync across all three servers.
+    const srvDev = makeDeviceKey();
+    const paDev = makeDeviceKey();
+    const pbDev = makeDeviceKey();
+    const friendEntries = [
+      { userId: SRV_USER, displayName: 'Server Owner', keys: [srvDev.publicKey] },
+      { userId: PEER_A, displayName: 'Peer A', keys: [paDev.publicKey] },
+      { userId: PEER_B, displayName: 'Peer B', keys: [pbDev.publicKey] },
+    ];
+    const srvAdmin = createRemoteStore(srvLocalUrl, { token: 'k-srv', pin: srvPin });
+    const paAdmin = createRemoteStore(peerAUrl, { token: 'k-pa', pin: peerAPin });
+    const pbAdmin = createRemoteStore(peerBUrl, { token: 'k-pb', pin: peerBPin });
+    await Promise.all([
+      srvAdmin.syncFriends(friendEntries),
+      paAdmin.syncFriends(friendEntries),
+      pbAdmin.syncFriends(friendEntries),
+    ]);
+
+    const timers = [fakeTimers(), fakeTimers(), fakeTimers()];
+    const settleAll = async () => {
+      for (let i = 0; i < 40; i++) {
+        await Promise.all(timers.map((t) => t.flush()));
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    };
+    const until = async (fn) => {
+      for (let i = 0; i < 200; i++) {
+        if (await fn()) return true;
+        await Promise.all(timers.map((t) => t.flush()));
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      return false;
+    };
+
+    const makePeerLib = (libDir, userId, name, hostInfo, storageStore, t) => {
+      const account = fakeAccount();
+      const lib = createLibrary({
+        dataDir: libDir,
+        getClient: () => account.client,
+        getStorage: () => storageStore,
+        getAuthor: () => ({ name }),
+        getWriterKeys: () => [`${userId}-writer-key-0123456789abcdef`],
+        getHostInfo: () => hostInfo,
+        timers: t,
+      });
+      lib.start(userId);
+      return lib;
+    };
+
+    const srvLib = makePeerLib(srvLibDir, SRV_USER, 'Server Owner', { enabled: false }, srvAdmin, timers[0]);
+    const paLib = makePeerLib(
+      peerALibDir, PEER_A, 'Peer A',
+      { enabled: true, url: peerAUrl, ownerKey: 'k-pa', pin: peerAPin, secret: 's-pa', sharePolicy: 'shared-classes' },
+      null, timers[1],
+    );
+    const pbLib = makePeerLib(
+      peerBLibDir, PEER_B, 'Peer B',
+      { enabled: true, url: peerBUrl, ownerKey: 'k-pb', pin: peerBPin, secret: 's-pb', sharePolicy: 'shared-classes' },
+      null, timers[2],
+    );
+
+    const signInFriend = async (url, pin, uid, dev) => {
+      const tok = await createRemoteStore(url, { pin }).signIn({
+        userId: uid, publicKey: dev.publicKey, sign: (m) => signWithDevice(dev.privateKey, m),
+      });
+      return createRemoteStore(url, { token: tok, pin });
+    };
+
+    // Create classes + lectures BEFORE sign-in finishes claimedBy sync on Peer A to exercise startup ordering.
+    const srvClassId = id(101);
+    const paClassId = id(102);
+    const pbClassId = id(103);
+    srvLib.addClass({ id: srvClassId, name: 'Algebra', color: 'cobalt' });
+    paLib.addClass({ id: paClassId, name: 'Physics', color: 'sage' });
+    pbLib.addClass({ id: pbClassId, name: 'Biology', color: 'moss' });
+    await settleAll();
+
+    // Sign-in completes -> updateConfig updates Peer A's claimedBy to PEER_A.
+    peerAHost.updateConfig({ claimedBy: PEER_A });
+
+    // Helper performing full browse -> requestJoin -> approve -> ensureClassSharedByShareId -> joinSharedClass.
+    async function connectFriendToClass(joinerLib, ownerAdmin, ownerLib, targetUrl, targetPin, joinerId, joinerDev, className) {
+      const friendClient = await signInFriend(targetUrl, targetPin, joinerId, joinerDev);
+      const dir = await friendClient.classDirectory();
+      const cls = dir.classes.find((c) => c.name === className);
+      assert.ok(cls, `${className} visible in ${targetUrl} directory`);
+      const req = await friendClient.requestJoinClass(cls.shareId);
+      assert.equal(req.status, 'pending');
+      const approved = await ownerAdmin.respondJoinRequest(req.request.id, 'approve');
+      assert.equal(await ownerLib.ensureClassSharedByShareId(approved.request.shareId), true);
+      const parsed = decodeClassInvite(approved.request.invite);
+      const joined = await joinerLib.joinSharedClass({ ...parsed, storageUrl: targetUrl, pin: targetPin });
+      assert.equal(joined.ok, true);
+    }
+
+    // 1. Peer -> Server (Peer A joins Server's Algebra via proxied publicUrl, pin '')
+    await connectFriendToClass(paLib, srvAdmin, srvLib, srvPublicUrl, '', PEER_A, paDev, 'Algebra');
+    await srvLib.save({ meta: meta(1, { classId: srvClassId, title: 'Server Algebra Lec' }), data: body('quadratic formula') });
+    await paLib.save({
+      meta: meta(2, { classId: paLib.status().classes.find((c) => c.shareId === srvClassId).id, title: 'Peer Notes Lec' }),
+      data: body('completed square'),
+    });
+    assert.ok(await until(() => {
+      srvLib.refresh();
+      paLib.refresh();
+      return paLib.status().lectures.some((l) => l.title === 'Server Algebra Lec');
+    }), 'peer receives server lecture');
+    assert.ok(await until(() => {
+      paLib.refresh();
+      srvLib.refresh();
+      return srvLib.status().lectures.some((l) => l.title === 'Peer Notes Lec');
+    }), 'server receives peer lecture');
+
+    // 2. Server -> Peer (Server joins Peer A's Physics on Peer A's pinned friendHost)
+    await connectFriendToClass(srvLib, paAdmin, paLib, peerAUrl, peerAPin, SRV_USER, srvDev, 'Physics');
+    await paLib.save({ meta: meta(3, { classId: paClassId, title: 'Peer A Physics Lec' }), data: body('newtons laws') });
+    assert.ok(await until(() => {
+      paLib.refresh();
+      srvLib.refresh();
+      return srvLib.status().lectures.some((l) => l.title === 'Peer A Physics Lec');
+    }), 'server receives peer lecture');
+
+    // 3. Peer -> Peer (Peer A <-> Peer B both on pinned friendHost)
+    await connectFriendToClass(paLib, pbAdmin, pbLib, peerBUrl, peerBPin, PEER_A, paDev, 'Biology');
+    await pbLib.save({ meta: meta(4, { classId: pbClassId, title: 'Peer B Bio Lec' }), data: body('mitochondria') });
+    assert.ok(await until(() => {
+      pbLib.refresh();
+      paLib.refresh();
+      return paLib.status().lectures.some((l) => l.title === 'Peer B Bio Lec');
+    }), 'peer A receives peer B lecture');
+
+    await connectFriendToClass(pbLib, paAdmin, paLib, peerAUrl, peerAPin, PEER_B, pbDev, 'Physics');
+    assert.ok(await until(() => {
+      paLib.refresh();
+      pbLib.refresh();
+      return pbLib.status().lectures.some((l) => l.title === 'Peer A Physics Lec');
+    }), 'peer B receives peer A lecture');
+
+    srvLib.stop();
+    paLib.stop();
+    pbLib.stop();
+  } finally {
+    https.globalAgent = prevAgent;
+    if (proxy) await new Promise((r) => proxy.close(r));
+    await Promise.all([srvHost.close(), peerAHost.close(), peerBHost.close()]);
+    for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+  }
+});
+
 // Last, so it sees every query the tests above made.
 test('every query names only tables and columns that supabase/setup.sql makes', () => {
   assert.deepEqual([...strays], []);

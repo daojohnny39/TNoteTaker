@@ -1428,16 +1428,7 @@ function createLibrary({
     if (changed && user === forUser && index) emit();
   }
 
-  async function shareClass(id, options = {}) {
-    const key = String(id || '').toLowerCase();
-    const cls = index?.classes[key];
-    if (!cls || !user) return { ok: false, message: 'Sign in and choose a class first.' };
-    const me = authorInfo();
-    const hostInfo = typeof getHostInfo === 'function' ? getHostInfo() : null;
-    const storage = typeof getStorage === 'function' ? getStorage() : null;
-    if (options.hidden !== undefined) cls.hidden = Boolean(options.hidden);
-    if (!cls.shareId) cls.shareId = cls.publishedDir ? cls.id : crypto.randomUUID();
-    cls.classMetaDirty = true;
+  function attachShareDestination(cls, me, hostInfo, storage) {
     if (!cls.shareOwnerId) {
       cls.shareOwnerId = me.id;
       cls.shareOwnerName = me.name;
@@ -1454,6 +1445,19 @@ function createLibrary({
       cls.shareToken = '';
       cls.sharePin = '';
     }
+  }
+
+  async function shareClass(id, options = {}) {
+    const key = String(id || '').toLowerCase();
+    const cls = index?.classes[key];
+    if (!cls || !user) return { ok: false, message: 'Sign in and choose a class first.' };
+    const me = authorInfo();
+    const hostInfo = typeof getHostInfo === 'function' ? getHostInfo() : null;
+    const storage = typeof getStorage === 'function' ? getStorage() : null;
+    if (options.hidden !== undefined) cls.hidden = Boolean(options.hidden);
+    if (!cls.shareId) cls.shareId = cls.publishedDir ? cls.id : crypto.randomUUID();
+    cls.classMetaDirty = true;
+    attachShareDestination(cls, me, hostInfo, storage);
     writeIndex();
     emit();
     await syncOneSharedClass(cls, user).catch(() => {});
@@ -1767,10 +1771,13 @@ function createLibrary({
     if (!index || !user) return false;
     const cls = Object.values(index.classes).find((c) => c.shareId === shareId || c.id === shareId);
     if (!cls) return false;
-    if (!cls.shareId) {
-      cls.shareId = shareId;
-      cls.shareOwnerId = user;
-      cls.shareOwnerName = authorInfo().name;
+    const me = authorInfo();
+    const hostInfo = typeof getHostInfo === 'function' ? getHostInfo() : null;
+    const storage = typeof getStorage === 'function' ? getStorage() : null;
+    if (!cls.shareId || !cls.shareUrl || !cls.shareToken) {
+      if (!cls.shareId) cls.shareId = shareId;
+      attachShareDestination(cls, me, hostInfo, storage);
+      cls.classMetaDirty = true;
       writeIndex();
       emit();
     }

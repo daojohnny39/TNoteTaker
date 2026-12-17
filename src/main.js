@@ -469,7 +469,10 @@ function activeShareHostSnapshot() {
 // back on a new address or certificate; not on every settings change.
 function refreshForHost(which, snap) {
   const key = snap.running ? `${snap.url}|${snap.pin}` : '';
-  if (key && key !== hostRefreshed[which]) library?.refresh?.();
+  if (key && key !== hostRefreshed[which]) {
+    library?.refresh?.();
+    afterStorageChange?.();
+  }
   hostRefreshed[which] = key;
 }
 
@@ -532,6 +535,7 @@ async function syncStorageHost() {
     } else {
       storageServer.updateConfig({
         rootDir,
+        claimedBy: currentOwnerId(),
         ownerKey: prefs.storageHostKey,
         secret: prefs.storageHostSecret,
         sharePolicy: prefs.storageSharePolicy,
@@ -614,6 +618,7 @@ async function syncFriendHost() {
       const currentPort = friendServer.address()?.port || prefs.friendHostPort;
       friendServer.updateConfig({
         rootDir,
+        claimedBy: currentOwnerId(),
         ownerKey: prefs.friendHostKey,
         secret: prefs.friendHostSecret,
         sharePolicy: 'shared-classes',
@@ -1988,6 +1993,8 @@ app.whenReady().then(() => {
       forgetFriendsIfAccountChanged(next.state === 'signed-in' || next.state === 'new-password' ? next.user?.id : '');
       // Signed in (even offline): find the account's other computers, and its lectures.
       if (next.state === 'signed-in' || next.state === 'new-password') {
+        storageServer?.updateConfig({ claimedBy: next.user.id });
+        friendServer?.updateConfig({ claimedBy: next.user.id });
         library.start(next.user.id);
         devices.start(next.user.id);
         maybeAutoConnectClaimedServer();
