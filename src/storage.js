@@ -1300,10 +1300,11 @@ function createStorageServer(options = {}) {
             createdAt: before?.createdAt || new Date().toISOString(),
           };
         }
-        // Everyone else (unfriended, or from before) is out, sessions and all.
-        for (const [id, u] of Object.entries(state.users)) {
-          if (u.role === 'owner') next[id] = u;
-        }
+        // Everyone else (unfriended, or from before) is out, sessions and all. So is
+        // the record of an account that owned this server before the one signed in now:
+        // it's a friend like any other here.
+        const ownerRecord = state.users[state.claimedBy];
+        if (ownerRecord?.role === 'owner') next[state.claimedBy] = ownerRecord;
         state.users = next;
         for (const [hash, sess] of Object.entries(state.sessions)) {
           if (!isFriend(sess.userId)) delete state.sessions[hash];
@@ -1720,6 +1721,53 @@ function createStorageServer(options = {}) {
         rootDir = path.resolve(String(next.rootDir));
         folder = createFolderStore(rootDir);
         state = loadInitialState();
+      }
+      // The signed-in account owns the server now. Its classes are the ones a friend
+      // sees; another account's classes stay that account's (hidden until it signs in
+      // here again). Only a stand-in id from before anyone signed in (`adoptFrom`)
+      // hands its classes over.
+      if (typeof next.claimedBy === 'string' && next.claimedBy) {
+        const owner = next.claimedBy.toLowerCase();
+        const standIns = new Set((Array.isArray(next.adoptFrom) ? next.adoptFrom : [])
+          .map((v) => String(v || '').toLowerCase())
+          .filter((v) => v && v !== owner));
+        const before = state.claimedBy;
+        state.claimedBy = owner;
+        const named = typeof next.ownerName === 'string' && next.ownerName.trim();
+        if (named) state.ownerName = named.slice(0, 60);
+        if (before && before !== owner && !standIns.has(before)) {
+          if (!named) state.ownerName = 'Owner'; // (not the last account's name)
+          // Another account owned it: its friends aren't this one's. They're out, sessions
+          // and all, until this account's app sends its own friends.
+          for (const [id, u] of Object.entries(state.users)) if (u?.role === 'member') delete state.users[id];
+          state.sessions = {};
+        }
+        // (As when a server is claimed after a reset.)
+        for (const [shareId, cls] of Object.entries(state.classes || {})) {
+          const was = String(cls?.ownerId || '').toLowerCase();
+          if (!standIns.has(was)) continue;
+          cls.ownerId = owner;
+          cls.members = [...new Set([...(cls.members || []).filter((m) => m !== was), owner])];
+          for (const r of state.joinRequests) if (r.shareId === shareId) r.classOwnerId = owner;
+          folder.putClassInfo(shareId, cls).catch(() => {});
+        }
+        for (const id of standIns) {
+          if (state.users[id]?.role === 'owner') delete state.users[id];
+        }
+        if (state.users[owner]?.role !== 'owner') {
+          // (A friend here before: as the owner it signs in with the owner key, not as a friend.)
+          state.users[owner] = {
+            userId: owner,
+            displayName: state.ownerName || 'Owner',
+            role: 'owner',
+            createdAt: state.users[owner]?.createdAt || new Date().toISOString(),
+          };
+          for (const [hash, sess] of Object.entries(state.sessions)) {
+            if (sess?.userId === owner) delete state.sessions[hash];
+          }
+        } else if (state.ownerName) {
+          state.users[owner].displayName = state.ownerName;
+        }
       }
       if (typeof next.ownerKey === 'string' && next.ownerKey) state.ownerKey = next.ownerKey;
       if (typeof next.secret === 'string' && next.secret) state.secret = next.secret;

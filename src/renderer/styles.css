@@ -869,8 +869,80 @@ body:not([data-mode="idle"]) .record-icon { border-radius: 2px; background: var(
 
 .dock-divider { display: none; width: 1px; height: 20px; margin: 0 4px; background: var(--line); }
 /* Only when there's more than Record before it. */
-:is(.dock-live, .dock-file, .dock-play, .dock-status, .pause-btn, .resume-btn):not([hidden]) ~ .dock-divider { display: block; }
+:is(.dock-inputs, .dock-live, .dock-file, .dock-play, .dock-status, .pause-btn, .resume-btn):not([hidden]) ~ .dock-divider { display: block; }
 .dock .icon-btn { width: 40px; height: 40px; border-radius: 999px; }
+
+.dock-inputs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+.dock-inputs[hidden],
+.dock-out[hidden],
+.dock-select[hidden] { display: none; }
+
+.dock-pick,
+.dock-out {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 36px;
+  min-width: 0;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--sunken);
+  color: var(--text);
+  transition: border-color 150ms, background-color 150ms;
+}
+.dock-pick:hover,
+.dock-out:hover { border-color: var(--line-strong); }
+.dock-pick > .i,
+.dock-out-toggle > .i { width: 14px; height: 14px; flex: none; color: var(--muted); }
+.dock-out { padding: 0 6px; gap: 4px; }
+
+.dock-select {
+  max-width: 148px;
+  min-width: 0;
+  height: 100%;
+  padding: 0 2px 0 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.dock-select:focus { outline: none; }
+.dock-pick:has(:focus-visible),
+.dock-out:has(:focus-visible) { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+.dock-out-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 150ms, color 150ms;
+}
+.dock-out-toggle[aria-pressed="true"] {
+  padding: 0 6px;
+  background: var(--ink);
+  color: var(--on-ink);
+}
+.dock-out-toggle[aria-pressed="true"] > .i { color: var(--on-ink); }
+.dock-out-toggle[aria-pressed="true"] .dock-out-label { display: none; }
 
 /* ---------------------------------------------------------------------------
    Pause and Resume. Paused, the red dot gives way to a still, hollow grey one
@@ -1599,9 +1671,18 @@ p.help:empty { display: none; }
   .save-state > span { display: none; }
   .transcript { padding-right: 16px; padding-left: 16px; }
   .dock-status { max-width: 220px; }
+  .dock-select { max-width: 96px; }
+  /* Just the headphones (its tooltip says what it does): the words don't fit. */
+  .dock-out-label { display: none; }
+  .dock-out-toggle { padding: 0 6px; }
   .file-name { display: none; }
   .seek { width: 90px; flex-basis: 90px; }
 }
+
+.audio-out-row { margin-top: 16px; }
+.audio-out-wrap { margin-top: 12px; }
+.audio-out-wrap[hidden] { display: none; }
+.audio-out-refresh { margin-left: auto; font-size: 12.5px; }
 
 /* Long-term NAS / remote storage controls inside Settings */
 .field-block { display: flex; flex-direction: column; gap: 6px; margin-bottom: 12px; }

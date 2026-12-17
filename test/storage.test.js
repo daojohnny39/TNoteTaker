@@ -1006,3 +1006,82 @@ test('a sign-in sees the server’s certificate even after a resumed connection 
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('a built-in server follows the signed-in account, and only a stand-in id hands its classes over', async () => {
+  const dir = tempDir();
+  // Started before anyone signed in: the computer's stand-in id owns it.
+  const make = (claimedBy) => createStorageServer({
+    rootDir: dir, tls: TLS, httpsOnly: true, claimedBy, ownerKey: 'k', secret: 's',
+    sharePolicy: 'shared-classes', allowFriendSharedClasses: true, requireJoinApproval: true,
+  });
+  let server = make('stand-in-0001');
+  try {
+    const addr = await server.listen(0, '127.0.0.1');
+    const url = `https://127.0.0.1:${addr.port}`;
+    const owner = createRemoteStore(url, { token: 'k', pin: PIN });
+    const anon = createRemoteStore(url, { pin: PIN });
+    await owner.putClassInfo('early-class', { name: 'Made before sign-in', hidden: false });
+    assert.equal(server.state().classes['early-class'].ownerId, 'stand-in-0001');
+    // A computer stuck on its stand-in (older versions) already has the account's friends,
+    // and here Alice herself is listed as one, signed in.
+    const carol = friendDevice('u-carol');
+    const alice = friendDevice('u-alice');
+    await owner.syncFriends([carol.entry, alice.entry]);
+    const aliceAsFriend = createRemoteStore(url, { token: await alice.signIn(anon), pin: PIN });
+    await aliceAsFriend.classDirectory();
+
+    // Alice signs in: the stand-in's class becomes hers, and the stand-in's record goes.
+    server.updateConfig({ claimedBy: 'U-ALICE', adoptFrom: ['stand-in-0001'] });
+    assert.equal(server.state().claimedBy, 'u-alice');
+    assert.equal(server.state().classes['early-class'].ownerId, 'u-alice');
+    assert.equal(server.state().users['stand-in-0001'], undefined);
+    assert.equal(server.state().users['u-alice'].role, 'owner');
+    // Her friends stay; her friend session doesn't.
+    assert.equal(server.state().users['u-carol'].role, 'member');
+    assert.equal(Object.values(server.state().sessions).some((sess) => sess.userId === 'u-alice'), false);
+    await assert.rejects(() => aliceAsFriend.classDirectory(), (err) => err.status === 401);
+    await owner.putClassInfo('alice-class', { name: 'Alice only', hidden: false, ownerId: 'u-alice' });
+
+    // Bob signs in on the same computer: the server is his now, but Alice's classes stay hers.
+    server.updateConfig({ claimedBy: 'u-bob', adoptFrom: ['stand-in-0001'] });
+    assert.equal(server.state().classes['alice-class'].ownerId, 'u-alice');
+    assert.equal(server.state().classes['early-class'].ownerId, 'u-alice');
+    await owner.putClassInfo('bob-class', { name: 'Bob only', hidden: false, ownerId: 'u-bob' });
+
+    // Bob's friend (who is Alice too) sees Bob's classes only, and can't ask to join Alice's.
+    await owner.syncFriends([carol.entry, alice.entry]);
+    assert.equal(server.state().users['u-alice'].role, 'member', "Alice's old owner record doesn't keep her out");
+    const carolStore = createRemoteStore(url, { token: await carol.signIn(anon), pin: PIN });
+    assert.deepEqual((await carolStore.classDirectory()).classes.map((c) => c.name), ['Bob only']);
+    await assert.rejects(() => carolStore.requestJoinClass('alice-class'), (err) => err.status === 403);
+    const aliceStore = createRemoteStore(url, { token: await alice.signIn(anon), pin: PIN });
+    assert.deepEqual((await aliceStore.classDirectory()).classes.map((c) => c.name), ['Bob only']);
+
+    // Alice signs in again: her classes are back for her friends. She was Bob's friend
+    // here, so her friend record (and its session) gives way to the owner's.
+    server.updateConfig({ claimedBy: 'u-alice', ownerName: 'Alice', adoptFrom: ['stand-in-0001'] });
+    assert.equal(server.state().users['u-alice'].role, 'owner');
+    assert.equal(server.state().users['u-alice'].displayName, 'Alice');
+    assert.equal(Object.values(server.state().sessions).some((sess) => sess.userId === 'u-alice'), false);
+    await assert.rejects(() => aliceStore.classDirectory(), (err) => err.status === 401);
+    // Bob's friends are out too, until Alice's app sends hers.
+    await assert.rejects(() => carolStore.classDirectory(), (err) => err.status === 401);
+    assert.equal(server.state().users['u-carol'], undefined);
+    await owner.syncFriends([carol.entry]);
+    assert.equal(server.state().users['u-alice'].role, 'owner');
+    const carolAgain = createRemoteStore(url, { token: await carol.signIn(anon), pin: PIN });
+    assert.deepEqual((await carolAgain.classDirectory()).classes.map((c) => c.name).sort(), ['Alice only', 'Made before sign-in']);
+
+    // Turned on again later: saved state names Alice until the app says Bob signed in.
+    await server.close();
+    server = make('u-bob');
+    assert.equal(server.state().claimedBy, 'u-alice');
+    server.updateConfig({ claimedBy: 'u-bob', adoptFrom: ['stand-in-0001'] });
+    assert.equal(server.state().claimedBy, 'u-bob');
+    assert.equal(server.state().users['u-bob'].displayName, 'Owner', "not Alice's name");
+    assert.equal(server.state().classes['alice-class'].ownerId, 'u-alice');
+  } finally {
+    await server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

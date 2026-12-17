@@ -57,6 +57,8 @@ async function main() {
   plist(info, '-replace', 'CFBundleDisplayName', '-string', NAME);
   plist(info, '-replace', 'CFBundleIdentifier', '-string', BUNDLE_ID);
   plist(info, '-replace', 'NSMicrophoneUsageDescription', '-string', `${NAME} listens to the lecture to transcribe it.`);
+  // Without it, macOS 14.2 and later never let the app record the computer's audio (audio out).
+  plist(info, '-replace', 'NSAudioCaptureUsageDescription', '-string', `${NAME} records your computer's audio with the lecture when you turn on audio out.`);
   try {
     // Checksum of the demo app removed below.
     plist(info, '-remove', 'ElectronAsarIntegrity');

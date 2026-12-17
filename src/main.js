@@ -12,6 +12,7 @@ const {
   app,
   BrowserWindow,
   clipboard,
+  desktopCapturer,
   dialog,
   ipcMain,
   nativeTheme,
@@ -30,6 +31,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { createAccount } = require('./account');
 const { createAi } = require('./ai');
+const { createAudioLoopback } = require('./audio-loopback');
 const { SYSTEM_PROMPT: NOTES_SYSTEM_PROMPT } = require('./renderer/notes-core');
 const { passWithoutLoops } = require('./renderer/loops');
 const { createDevices } = require('./devices');
@@ -196,6 +198,8 @@ function cleanPrefs(input) {
   if (THEMES.includes(input.theme)) out.theme = input.theme;
   if (typeof input.showStats === 'boolean') out.showStats = input.showStats;
   if (typeof input.micId === 'string' && input.micId.length <= 512) out.micId = input.micId;
+  if (typeof input.captureAudioOut === 'boolean') out.captureAudioOut = input.captureAudioOut;
+  if (typeof input.audioOutId === 'string' && input.audioOutId.length <= 512) out.audioOutId = input.audioOutId;
   if (typeof input.filterVoices === 'boolean') out.filterVoices = input.filterVoices;
   // Which computer runs Whisper: '' for this one, or another computer's device id.
   if (typeof input.engineDevice === 'string' && /^([0-9a-f-]{36})?$/.test(input.engineDevice)) out.engineDevice = input.engineDevice;
@@ -283,6 +287,8 @@ function loadPrefs() {
     theme: 'system',
     showStats: false,
     micId: '',
+    captureAudioOut: false,
+    audioOutId: '',
     filterVoices: true,
     engineDevice: '',
     engineDeviceName: '',
@@ -403,6 +409,13 @@ function activeHostRoot() {
   return prefs.storageHostDir || prefs.storageFolder || path.join(app.getPath('userData'), 'storage-host');
 }
 
+// The signed-in account a built-in server belongs to, and the stand-in id a server
+// started before sign-in was given, whose classes that account takes over.
+function hostOwner() {
+  const uid = account?.status()?.user?.id;
+  return { claimedBy: uid || '', ownerName: uid ? resolveAuthorName() : '', adoptFrom: [prefs?.serverClientId].filter(Boolean) };
+}
+
 function currentOwnerId() {
   const uid = account?.status()?.user?.id || prefs?.serverClientId;
   if (uid) return uid;
@@ -463,7 +476,10 @@ function activeShareHostSnapshot() {
 // back on a new address or certificate; not on every settings change.
 function refreshForHost(which, snap) {
   const key = snap.running ? `${snap.url}|${snap.pin}` : '';
-  if (key && key !== hostRefreshed[which]) library?.refresh?.();
+  if (key && key !== hostRefreshed[which]) {
+    library?.refresh?.();
+    afterStorageChange?.();
+  }
   hostRefreshed[which] = key;
 }
 
@@ -515,6 +531,8 @@ async function syncStorageHost() {
         sharePolicy: prefs.storageSharePolicy,
         allowedShareIds,
       });
+      // Saved state names who owned it last; it's the signed-in account's now.
+      storageServer.updateConfig(hostOwner());
       const addr = await storageServer.listen(prefs.storageHostPort, '0.0.0.0');
       storageHostState = {
         enabled: true,
@@ -526,6 +544,7 @@ async function syncStorageHost() {
     } else {
       storageServer.updateConfig({
         rootDir,
+        ...hostOwner(),
         ownerKey: prefs.storageHostKey,
         secret: prefs.storageHostSecret,
         sharePolicy: prefs.storageSharePolicy,
@@ -590,6 +609,8 @@ async function syncFriendHost() {
         requireJoinApproval: true,
         allowedShareIds,
       });
+      // Saved state names who owned it last; it's the signed-in account's now.
+      friendServer.updateConfig(hostOwner());
       let addr;
       try {
         addr = await friendServer.listen(prefs.friendHostPort, '0.0.0.0');
@@ -608,6 +629,7 @@ async function syncFriendHost() {
       const currentPort = friendServer.address()?.port || prefs.friendHostPort;
       friendServer.updateConfig({
         rootDir,
+        ...hostOwner(),
         ownerKey: prefs.friendHostKey,
         secret: prefs.friendHostSecret,
         sharePolicy: 'shared-classes',
@@ -1093,7 +1115,9 @@ function createWindow() {
   // click. Load it again, but not over and over if it keeps crashing.
   const page = win.webContents;
   let reloadedAt = 0;
+  page.on('did-start-loading', () => audioLoopback?.stop());
   page.on('render-process-gone', (_event, { reason }) => {
+    audioLoopback?.stop();
     if (reason === 'clean-exit' || page.isDestroyed() || Date.now() - reloadedAt < 30_000) return;
     reloadedAt = Date.now();
     page.reload();
@@ -1109,17 +1133,66 @@ function createWindow() {
   win.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 }
 
+let audioLoopback = null;
+let allowDisplayLoopback = false;
+let displayLoopbackTimer = null;
+
+function armDisplayLoopback(enabled) {
+  clearTimeout(displayLoopbackTimer);
+  displayLoopbackTimer = null;
+  allowDisplayLoopback = Boolean(enabled);
+  if (allowDisplayLoopback) {
+    displayLoopbackTimer = setTimeout(() => {
+      allowDisplayLoopback = false;
+    }, 10_000);
+    displayLoopbackTimer.unref?.();
+  }
+}
+
 app.whenReady().then(() => {
-  // The window only needs microphone access (for lecture capture) and sanitized
-  // clipboard writes (for renderer Copy fallbacks).
+  // The window only needs microphone access (for lecture capture), sanitized
+  // clipboard writes (for renderer Copy fallbacks), and display-capture only
+  // during our own audio-out loopback start request.
   const allowedPermissions = new Set(['media', 'clipboard-sanitized-write']);
   session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
+    if (permission === 'display-capture') return callback(allowDisplayLoopback);
     if (!allowedPermissions.has(permission)) callback(false);
     else if (permission === 'media' && process.platform === 'darwin') {
       systemPreferences.askForMediaAccess('microphone').then(callback, () => callback(false));
     } else callback(true);
   });
-  session.defaultSession.setPermissionCheckHandler((_wc, permission) => allowedPermissions.has(permission));
+  session.defaultSession.setPermissionCheckHandler((_wc, permission) => (
+    permission === 'display-capture' ? allowDisplayLoopback : allowedPermissions.has(permission)
+  ));
+  session.defaultSession.setDisplayMediaRequestHandler(async (_request, callback) => {
+    if (!allowDisplayLoopback) return callback(null);
+    armDisplayLoopback(false);
+    try {
+      // (No thumbnails: only the screen's audio is kept.)
+      const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
+      if (!sources.length) return callback(null);
+      callback({ video: sources[0], audio: 'loopback' });
+    } catch {
+      callback(null);
+    }
+  });
+
+  audioLoopback = createAudioLoopback({
+    onData: (pcm) => send('audio:loopback-data', pcm),
+    onError: (message) => send('audio:loopback-error', message),
+  });
+  ipcMain.handle('audio:outputs', () => audioLoopback.listOutputs());
+  ipcMain.handle('audio:start-loopback', async (_event, { deviceId = '' } = {}) => {
+    const res = await audioLoopback.start(String(deviceId || ''));
+    // (A start that a newer one replaced leaves that one's state alone.)
+    if (!res?.cancelled) armDisplayLoopback(res?.ok && res.mode === 'display');
+    return res;
+  });
+  ipcMain.handle('audio:stop-loopback', (_event, { session } = {}) => {
+    // Only the capture the page means: a late stop for an older one leaves a newer one running.
+    if (audioLoopback.stop(Number.isInteger(session) ? session : undefined)) armDisplayLoopback(false);
+    return { ok: true };
+  });
 
   ipcMain.handle('whisper:status', () => status);
   ipcMain.handle('whisper:transcribe', (_event, request) => transcribe(request));
@@ -1835,7 +1908,7 @@ app.whenReady().then(() => {
     try {
       const res = await createRemoteStore(srv.url, { token: srv.token, pin: srv.pin }).respondJoinRequest(reqId, action);
       if (action === 'approve' && res?.request?.shareId) {
-        await library.ensureClassSharedByShareId(res.request.shareId).catch(() => {});
+        await library.ensureClassSharedByShareId(res.request.shareId, { serverUrl: srv.url }).catch(() => {});
       }
       return { ok: true, ...res };
     } catch (err) {
@@ -1933,6 +2006,8 @@ app.whenReady().then(() => {
       forgetFriendsIfAccountChanged(next.state === 'signed-in' || next.state === 'new-password' ? next.user?.id : '');
       // Signed in (even offline): find the account's other computers, and its lectures.
       if (next.state === 'signed-in' || next.state === 'new-password') {
+        storageServer?.updateConfig({ ...hostOwner(), claimedBy: next.user.id });
+        friendServer?.updateConfig({ ...hostOwner(), claimedBy: next.user.id });
         library.start(next.user.id);
         devices.start(next.user.id);
         maybeAutoConnectClaimedServer();
@@ -1970,6 +2045,8 @@ app.whenReady().then(() => {
 app.on('window-all-closed', () => app.quit());
 app.on('will-quit', () => {
   for (const abort of notesRequests.values()) abort.abort();
+  armDisplayLoopback(false);
+  audioLoopback?.stop();
   ai?.stopAll();
   account?.stop();
   devices?.stop();

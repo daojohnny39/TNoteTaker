@@ -1428,16 +1428,7 @@ function createLibrary({
     if (changed && user === forUser && index) emit();
   }
 
-  async function shareClass(id, options = {}) {
-    const key = String(id || '').toLowerCase();
-    const cls = index?.classes[key];
-    if (!cls || !user) return { ok: false, message: 'Sign in and choose a class first.' };
-    const me = authorInfo();
-    const hostInfo = typeof getHostInfo === 'function' ? getHostInfo() : null;
-    const storage = typeof getStorage === 'function' ? getStorage() : null;
-    if (options.hidden !== undefined) cls.hidden = Boolean(options.hidden);
-    if (!cls.shareId) cls.shareId = cls.publishedDir ? cls.id : crypto.randomUUID();
-    cls.classMetaDirty = true;
+  function attachShareDestination(cls, me, hostInfo, storage) {
     if (!cls.shareOwnerId) {
       cls.shareOwnerId = me.id;
       cls.shareOwnerName = me.name;
@@ -1454,6 +1445,19 @@ function createLibrary({
       cls.shareToken = '';
       cls.sharePin = '';
     }
+  }
+
+  async function shareClass(id, options = {}) {
+    const key = String(id || '').toLowerCase();
+    const cls = index?.classes[key];
+    if (!cls || !user) return { ok: false, message: 'Sign in and choose a class first.' };
+    const me = authorInfo();
+    const hostInfo = typeof getHostInfo === 'function' ? getHostInfo() : null;
+    const storage = typeof getStorage === 'function' ? getStorage() : null;
+    if (options.hidden !== undefined) cls.hidden = Boolean(options.hidden);
+    if (!cls.shareId) cls.shareId = cls.publishedDir ? cls.id : crypto.randomUUID();
+    cls.classMetaDirty = true;
+    attachShareDestination(cls, me, hostInfo, storage);
     writeIndex();
     emit();
     await syncOneSharedClass(cls, user).catch(() => {});
@@ -1763,14 +1767,29 @@ function createLibrary({
     later(0, { list: true });
   }
 
-  async function ensureClassSharedByShareId(shareId) {
+  // A friend was let into a class on `serverUrl`. A class that was only listed there
+  // (never shared) starts living on that server now, so its lectures go there. One
+  // that already lives somewhere keeps its place.
+  async function ensureClassSharedByShareId(shareId, { serverUrl = '' } = {}) {
     if (!index || !user) return false;
     const cls = Object.values(index.classes).find((c) => c.shareId === shareId || c.id === shareId);
     if (!cls) return false;
-    if (!cls.shareId) {
-      cls.shareId = shareId;
-      cls.shareOwnerId = user;
-      cls.shareOwnerName = authorInfo().name;
+    if (!cls.shareUrl) {
+      const me = authorInfo();
+      const hostInfo = typeof getHostInfo === 'function' ? getHostInfo() : null;
+      const storage = typeof getStorage === 'function' ? getStorage() : null;
+      const there = { ...cls, shareId: cls.shareId || shareId };
+      attachShareDestination(there, me, hostInfo, storage);
+      const origin = (u) => String(u || '').replace(/\/+$/, '').toLowerCase();
+      if (there.shareUrl && (!serverUrl || origin(there.shareUrl) === origin(serverUrl))) {
+        Object.assign(cls, there, { classMetaDirty: true });
+      } else if (!cls.shareId) {
+        // Listed on the account's own server: it lives there, as before.
+        cls.shareId = shareId;
+        cls.shareOwnerId = cls.shareOwnerId || me.id;
+        cls.shareOwnerName = cls.shareOwnerName || me.name;
+        cls.classMetaDirty = true;
+      }
       writeIndex();
       emit();
     }
