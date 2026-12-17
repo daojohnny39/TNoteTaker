@@ -71,8 +71,10 @@ const UPDATE_CHECK_EVERY = 60_000;
 const FOCUS_CHECK_GAP = 15_000;
 // Window background before the page paints; matches --bg in styles.css.
 const WINDOW_BACKGROUND = { light: '#f5f4f0', dark: '#121211' };
-// Height of the top bar (.topbar in styles.css). On macOS the window has no
-// title bar, and the traffic lights sit in the top bar instead.
+// Minimize, maximize and close on Windows and Linux; matches --text in styles.css.
+const WINDOW_SYMBOLS = { light: '#1b1a18', dark: '#edebe6' };
+// Height of the top bar (.topbar in styles.css). The window has no title bar:
+// its own buttons sit in the top bar instead.
 const TOP_BAR_HEIGHT = 52;
 const THEMES = ['system', 'light', 'dark'];
 const MAX_SAVE_CHARS = 50_000_000;
@@ -323,13 +325,33 @@ function loadPrefs() {
   }
 }
 
-const windowBackground = () => WINDOW_BACKGROUND[nativeTheme.shouldUseDarkColors ? 'dark' : 'light'];
+const windowTheme = () => (nativeTheme.shouldUseDarkColors ? 'dark' : 'light');
+const windowBackground = () => WINDOW_BACKGROUND[windowTheme()];
+
+// Windows and Linux draw minimize, maximize and close at the right end of the
+// top bar. Their backing is see-through (alpha 00), so whatever the page shows
+// there, like the screen dimmed behind Settings, shows through. Linux still
+// shades the buttons' hover from its color. Page zoom (Ctrl+= and Ctrl+-)
+// scales the top bar, so their strip follows to stay exactly as tall.
+const windowControls = () => ({
+  height: Math.round(TOP_BAR_HEIGHT * (win && !win.isDestroyed() ? win.webContents.getZoomFactor() : 1)),
+  color: `${windowBackground()}00`,
+  symbolColor: WINDOW_SYMBOLS[windowTheme()],
+});
 
 // The theme goes through nativeTheme, so the page's prefers-color-scheme, the
 // window background and native dialogs all agree.
 function applyTheme() {
   nativeTheme.themeSource = prefs.theme;
-  if (win && !win.isDestroyed()) win.setBackgroundColor(windowBackground());
+  paintWindow();
+}
+
+// The window's own colors, again whenever the theme changes: also when the
+// system's does under "Match system".
+function paintWindow() {
+  if (!win || win.isDestroyed()) return;
+  win.setBackgroundColor(windowBackground());
+  if (process.platform !== 'darwin') win.setTitleBarOverlay(windowControls());
 }
 
 function writePrefsFile() {
@@ -980,15 +1002,18 @@ function createWindow() {
     minHeight: 420,
     title: 'TNoteTaker',
     backgroundColor: windowBackground(),
-    autoHideMenuBar: true,
-    ...(process.platform === 'darwin' && {
-      titleBarStyle: 'hidden',
-      // Centers the traffic lights in the top bar, and gives the page
-      // env(titlebar-area-x): where the lights end.
-      titleBarOverlay: { height: TOP_BAR_HEIGHT },
-      // 20 px in from the left, like the top bar's content on Windows.
-      trafficLightPosition: { x: 20, y: 19 },
-    }),
+    // No title bar (and so no menu bar; its shortcuts still work): the top bar
+    // moves the window, and the window's own buttons sit in it. The overlay
+    // gives the page env(titlebar-area-*), the part of the top bar they leave.
+    titleBarStyle: 'hidden',
+    ...(process.platform === 'darwin'
+      ? {
+        // Centers the traffic lights in the top bar.
+        titleBarOverlay: { height: TOP_BAR_HEIGHT },
+        // 20 px in from the left, like the top bar's content on Windows.
+        trafficLightPosition: { x: 20, y: 19 },
+      }
+      : { titleBarOverlay: windowControls() }),
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -997,6 +1022,9 @@ function createWindow() {
       autoplayPolicy: 'no-user-gesture-required',
     },
   });
+  // The page's zoom is remembered across launches; once it's back, the window
+  // buttons match the top bar's size (windowControls).
+  win.webContents.on('did-finish-load', paintWindow);
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (event) => event.preventDefault());
   // A page that crashes or gets killed leaves a blank window with nothing to
@@ -1086,6 +1114,7 @@ app.whenReady().then(() => {
   ipcMain.handle('whisper:transcribe', (_event, request) => transcribe(request));
   ipcMain.handle('voice:print', (_event, pcm) => voicePrint(pcm));
   ipcMain.handle('app:startup-file', () => readStartupFile());
+  ipcMain.on('app:zoomed', () => paintWindow());
   ipcMain.handle('app:copy-text', async (_event, text) => {
     const str = String(text ?? '');
     if (!str) return { ok: false, message: 'Nothing to copy' };
@@ -1729,6 +1758,7 @@ app.whenReady().then(() => {
 
   prefs = loadPrefs();
   applyTheme();
+  nativeTheme.on('updated', paintWindow);
   const userData = app.getPath('userData');
   devices = createDevices({
     dataDir: userData,

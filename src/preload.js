@@ -9,6 +9,8 @@ contextBridge.exposeInMainWorld('tnt', {
   voicePrint: (pcm) => ipcRenderer.invoke('voice:print', pcm),
   getStartupFile: () => ipcRenderer.invoke('app:startup-file'),
   copyText: (text) => ipcRenderer.invoke('app:copy-text', text),
+  // The page's zoom changed (the window's buttons follow the top bar's size).
+  zoomed: () => ipcRenderer.send('app:zoomed'),
   getUpdateStatus: () => ipcRenderer.invoke('update:status'),
   onUpdateStatus: (callback) => ipcRenderer.on('update:status', (_event, update) => callback(update)),
   checkForUpdates: () => ipcRenderer.invoke('update:check'),

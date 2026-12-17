@@ -550,9 +550,6 @@ body[data-view="lecture"] .dock { view-transition-name: dock; }
 .class-btn:active { transform: scale(0.96); }
 .class-btn[data-kind="add"] { margin-right: 4px; padding: 0 12px 0 10px; border: 1px solid var(--line-strong); border-radius: 9px; color: var(--text); }
 .class-btn[data-kind="add"] .i { width: 15px; height: 15px; stroke-width: 2; }
-@media (max-width: 640px) {
-  .class-btn[data-kind="change"] .class-btn-label { display: none; }
-}
 .back-btn:hover { background: var(--sunken); color: var(--text); }
 .back-btn:hover .i { transform: translateX(-2px); }
 .back-btn:active { transform: scale(0.95); }
@@ -589,7 +586,7 @@ html.to-home::view-transition-new(root) { animation-name: screen-in-back; }
   z-index: 9;
   width: 300px;
   max-width: calc(100vw - 16px);
-  max-height: calc(100vh - 16px);
+  max-height: calc(100vh - 16px - var(--window-buttons-h));
   overflow-y: auto;
   padding: 6px;
   border: 1px solid var(--line);
@@ -686,11 +683,12 @@ html.to-home::view-transition-new(root) { animation-name: screen-in-back; }
 .modal-scrim { position: fixed; inset: 0; z-index: 12; background: var(--scrim); animation: fade-in 200ms; }
 .class-dialog {
   position: fixed;
-  inset: 0;
+  /* Centered below the window's buttons (see --window-buttons-h). */
+  inset: var(--window-buttons-h) 0 0;
   z-index: 13;
   width: min(480px, calc(100vw - 32px));
   height: fit-content;
-  max-height: calc(100vh - 32px);
+  max-height: calc(100vh - 32px - var(--window-buttons-h));
   margin: auto;
   overflow-y: auto;
   padding: 24px;
@@ -924,7 +922,7 @@ html.to-home::view-transition-new(root) { animation-name: screen-in-back; }
   display: flex;
   flex-direction: column;
   width: min(660px, calc(100vw - 32px));
-  max-height: min(820px, calc(100vh - 32px));
+  max-height: min(820px, calc(100vh - 32px - var(--window-buttons-h)));
   overflow: hidden;
   padding-bottom: 18px;
 }

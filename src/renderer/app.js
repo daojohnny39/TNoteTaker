@@ -2963,8 +2963,19 @@ function renderSwitch() {
 }
 
 const isMac = /Mac/.test(navigator.platform);
-// The macOS window has no title bar; styles.css makes the top bar drag the window.
+// macOS keeps the window's buttons at the top left, so Settings and dialogs can
+// cover the top bar there (styles.css, --window-buttons-h).
 document.documentElement.classList.toggle('mac', isMac);
+// Page zoom changes the top bar's size on screen; on Windows and Linux the
+// window's buttons are resized to match (main.js, windowControls).
+if (!isMac) {
+  let ratio = devicePixelRatio;
+  addEventListener('resize', () => {
+    if (devicePixelRatio === ratio) return;
+    ratio = devicePixelRatio;
+    window.tnt.zoomed();
+  });
+}
 settingsBtn.title = `Settings (${isMac ? '⌘,' : 'Ctrl+,'})`;
 settingsBtn.addEventListener('click', () => (settingsOpen() ? closeSettings() : openSettings()));
 branchBadge.addEventListener('click', () => {
@@ -6272,10 +6283,13 @@ function placePopover(popover, anchor) {
   const fits = (x) => x >= margin && x + width <= window.innerWidth - margin;
   const [first, second] = box.left + box.width / 2 < window.innerWidth / 2 ? [box.left, box.right - width] : [box.right - width, box.left];
   let left = fits(first) ? first : fits(second) ? second : window.innerWidth - width - margin;
+  // Never up under the window's own buttons (Windows and Linux: see --window-buttons-h).
+  const wco = navigator.windowControlsOverlay;
+  const minTop = margin + (!isMac && wco?.visible ? wco.getTitlebarAreaRect().height : 0);
   let top = box.bottom + 6;
-  if (top + height > window.innerHeight - margin && box.top - 6 - height >= margin) top = box.top - 6 - height;
+  if (top + height > window.innerHeight - margin && box.top - 6 - height >= minTop) top = box.top - 6 - height;
   popover.style.left = `${Math.max(margin, left)}px`;
-  popover.style.top = `${Math.max(margin, Math.min(top, window.innerHeight - height - margin))}px`;
+  popover.style.top = `${Math.max(minTop, Math.min(top, window.innerHeight - height - margin))}px`;
 }
 
 function closeMenus({ focus = true } = {}) {

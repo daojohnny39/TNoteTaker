@@ -152,14 +152,17 @@ button { font: inherit; color: inherit; }
 
 .topbar {
   flex: none;
+  container: topbar / inline-size;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
   height: 52px; /* keep in sync with TOP_BAR_HEIGHT in main.js */
-  /* On macOS, env(titlebar-area-x) is where the traffic lights end. It's 0 in
-     full screen, where macOS hides them, and unset on Windows. */
-  padding: 0 12px 0 max(12px, env(titlebar-area-x, 0px));
+  /* The window's own buttons sit in the top bar; env(titlebar-area-x/width) is
+     the stretch they leave free. macOS puts the traffic lights at the left end
+     (none in full screen), Windows and Linux put minimize, maximize and close at
+     the right end. Unset in a plain browser: the whole width. */
+  padding: 0 max(12px, calc(100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw))) 0 max(12px, env(titlebar-area-x, 0px));
   border-bottom: 1px solid var(--line);
 }
 
@@ -222,16 +225,53 @@ button { font: inherit; color: inherit; }
 .branch-badge:active { transform: scale(0.96); }
 
 .toolbar { display: flex; align-items: center; gap: 2px; }
+/* Icons and the toolbar keep their size; the titles give way instead. */
+.toolbar,
+.topbar .icon-btn { flex: none; }
+/* A narrow top bar (on Windows and Linux the window's buttons take its right
+   end) keeps room for the lecture's title: the transcriptions button, then the
+   class button keep only their icons, then the back button too, and the branch
+   badge goes (Settings, Updates still names the branch). Only a small window
+   zoomed in gets below 400px: then Other transcriptions goes, the title and
+   the class button go too when Update crowds them, and below 280px always. */
+@container topbar (max-width: 940px) {
+  #alt-btn .class-btn-label { display: none; }
+}
+@container topbar (max-width: 720px) {
+  #class-btn .class-btn-label { display: none; }
+}
+@container topbar (max-width: 480px) {
+  .back-label,
+  .branch-badge { display: none; }
+  .topbar .back-btn { flex: none; padding-right: 6px; }
+}
+@container topbar (max-width: 400px) {
+  #alt-btn { display: none; }
+  .topbar:has(#update-btn:not([hidden])) :is(.session, .class-btn) { display: none; }
+}
+@container topbar (max-width: 280px) {
+  .topbar .session,
+  .topbar .class-btn { display: none; }
+}
 .divider { width: 1px; height: 18px; margin: 0 8px; background: var(--line); }
 
-/* macOS has no title bar, so the top bar (and the Settings header over it) moves
-   the window. Buttons stay clickable, and so does the scrim, which closes Settings. */
-.mac .topbar,
+/* The window has no title bar, so the top bar moves it (and on macOS, so does the
+   Settings header over it). Buttons and the rename box stay clickable, and so
+   does the scrim, which closes Settings. */
+.topbar,
 .mac .settings-head { -webkit-app-region: drag; user-select: none; }
-.mac .topbar button,
+.topbar button,
+.topbar input,
 .mac .settings-head button,
-.mac .scrim.open,
+.scrim.open,
 .mac .settings.open { -webkit-app-region: no-drag; }
+
+/* Windows and Linux keep minimize, maximize and close at the top bar's right
+   end, where Settings' own close button would go. So there, Settings, dialogs
+   and menus open below the top bar (this far down). 0 on macOS, whose buttons
+   are at the left, and in a plain browser. */
+:root { --window-buttons-h: 0px; }
+:root:not(.mac) { --window-buttons-h: env(titlebar-area-height, 0px); }
 
 /* ---------------------------------------------------------------------------
    Buttons */
@@ -1268,10 +1308,20 @@ body.dragging .drop-box { transform: none; }
   transition: opacity 180ms, visibility 0s 180ms;
 }
 .scrim.open { opacity: 1; visibility: visible; transition: opacity 240ms; }
+/* The dimmed top bar above Settings (Windows and Linux) still moves the window. */
+.scrim.open::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 0;
+  left: 0;
+  height: var(--window-buttons-h);
+  -webkit-app-region: drag;
+}
 
 .settings {
   position: fixed;
-  top: 0;
+  top: var(--window-buttons-h);
   right: 0;
   bottom: 0;
   z-index: 11;
@@ -1552,12 +1602,15 @@ p.help:empty { display: none; }
   display: grid;
   place-items: center;
   overflow-y: auto;
-  padding: 64px 20px 40px;
+  /* The top 52px don't scroll (a border is outside the scrolled area), so
+     nothing scrolls under the strip below, which can't be clicked. */
+  border-top: 52px solid var(--bg);
+  padding: 12px 20px 40px;
   background: var(--bg);
   animation: fade-in 200ms var(--ease-out);
 }
-/* The macOS window has no title bar: the top strip drags it. */
-.mac .gate::before {
+/* The window has no title bar: the top strip drags it. */
+.gate::before {
   content: "";
   position: fixed;
   top: 0;
