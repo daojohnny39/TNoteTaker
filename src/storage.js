@@ -1744,13 +1744,17 @@ function createStorageServer(options = {}) {
         for (const id of standIns) {
           if (state.users[id]?.role === 'owner') delete state.users[id];
         }
-        if (!state.users[owner]) {
+        if (state.users[owner]?.role !== 'owner') {
+          // (A friend here before: as the owner it signs in with the owner key, not as a friend.)
           state.users[owner] = {
             userId: owner,
             displayName: state.ownerName || 'Owner',
             role: 'owner',
-            createdAt: new Date().toISOString(),
+            createdAt: state.users[owner]?.createdAt || new Date().toISOString(),
           };
+          for (const [hash, sess] of Object.entries(state.sessions)) {
+            if (sess?.userId === owner) delete state.sessions[hash];
+          }
         }
       }
       if (typeof next.ownerKey === 'string' && next.ownerKey) state.ownerKey = next.ownerKey;

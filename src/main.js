@@ -531,6 +531,8 @@ async function syncStorageHost() {
         sharePolicy: prefs.storageSharePolicy,
         allowedShareIds,
       });
+      // Saved state names who owned it last; it's the signed-in account's now.
+      storageServer.updateConfig(hostOwner());
       const addr = await storageServer.listen(prefs.storageHostPort, '0.0.0.0');
       storageHostState = {
         enabled: true,
@@ -607,6 +609,8 @@ async function syncFriendHost() {
         requireJoinApproval: true,
         allowedShareIds,
       });
+      // Saved state names who owned it last; it's the signed-in account's now.
+      friendServer.updateConfig(hostOwner());
       let addr;
       try {
         addr = await friendServer.listen(prefs.friendHostPort, '0.0.0.0');

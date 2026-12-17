@@ -1672,6 +1672,9 @@ p.help:empty { display: none; }
   .transcript { padding-right: 16px; padding-left: 16px; }
   .dock-status { max-width: 220px; }
   .dock-select { max-width: 96px; }
+  /* Just the headphones (its tooltip says what it does): the words don't fit. */
+  .dock-out-label { display: none; }
+  .dock-out-toggle { padding: 0 6px; }
   .file-name { display: none; }
   .seek { width: 90px; flex-basis: 90px; }
 }

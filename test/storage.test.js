@@ -1010,10 +1010,11 @@ test('a sign-in sees the server’s certificate even after a resumed connection 
 test('a built-in server follows the signed-in account, and only a stand-in id hands its classes over', async () => {
   const dir = tempDir();
   // Started before anyone signed in: the computer's stand-in id owns it.
-  const server = createStorageServer({
-    rootDir: dir, tls: TLS, httpsOnly: true, claimedBy: 'stand-in-0001', ownerKey: 'k', secret: 's',
+  const make = (claimedBy) => createStorageServer({
+    rootDir: dir, tls: TLS, httpsOnly: true, claimedBy, ownerKey: 'k', secret: 's',
     sharePolicy: 'shared-classes', allowFriendSharedClasses: true, requireJoinApproval: true,
   });
+  let server = make('stand-in-0001');
   try {
     const addr = await server.listen(0, '127.0.0.1');
     const url = `https://127.0.0.1:${addr.port}`;
@@ -1047,10 +1048,23 @@ test('a built-in server follows the signed-in account, and only a stand-in id ha
     const aliceStore = createRemoteStore(url, { token: await alice.signIn(anon), pin: PIN });
     assert.deepEqual((await aliceStore.classDirectory()).classes.map((c) => c.name), ['Bob only']);
 
-    // Alice signs in again: her classes are back for her friends.
+    // Alice signs in again: her classes are back for her friends. She was Bob's friend
+    // here, so her friend record (and its session) gives way to the owner's.
     server.updateConfig({ claimedBy: 'u-alice', adoptFrom: ['stand-in-0001'] });
+    assert.equal(server.state().users['u-alice'].role, 'owner');
+    assert.equal(Object.values(server.state().sessions).some((sess) => sess.userId === 'u-alice'), false);
+    await assert.rejects(() => aliceStore.classDirectory(), (err) => err.status === 401);
     await owner.syncFriends([carol.entry]);
+    assert.equal(server.state().users['u-alice'].role, 'owner');
     assert.deepEqual((await carolStore.classDirectory()).classes.map((c) => c.name).sort(), ['Alice only', 'Made before sign-in']);
+
+    // Turned on again later: saved state names Alice until the app says Bob signed in.
+    await server.close();
+    server = make('u-bob');
+    assert.equal(server.state().claimedBy, 'u-alice');
+    server.updateConfig({ claimedBy: 'u-bob', adoptFrom: ['stand-in-0001'] });
+    assert.equal(server.state().claimedBy, 'u-bob');
+    assert.equal(server.state().classes['alice-class'].ownerId, 'u-alice');
   } finally {
     await server.close();
     fs.rmSync(dir, { recursive: true, force: true });

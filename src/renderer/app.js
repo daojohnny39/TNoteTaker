@@ -168,6 +168,7 @@ class AudioInput {
     this.loopbackStream = null;
     this.loopbackActive = false;
     this.loopbackSession = null; // the main process's capture, so only this one is stopped
+    this.loopbackLost = null; // back to the microphone alone when audio out goes away
     this.micRequest = 0; // bumped by stop() and each open, so a late microphone is let go
   }
 
@@ -243,6 +244,7 @@ class AudioInput {
       this.limiter = null;
       onLoopbackWarning?.(message);
     };
+    this.loopbackLost = micOnly;
 
     let started = null;
     try {
@@ -321,6 +323,7 @@ class AudioInput {
       this.loopbackStream = null;
     }
     this.loopbackActive = false;
+    this.loopbackLost = null;
     if (this.loopbackSession !== null) {
       window.tnt.stopAudioLoopback(this.loopbackSession).catch(() => {});
       this.loopbackSession = null;
@@ -7292,8 +7295,9 @@ window.tnt.onSignal(applySignal);
 window.tnt.onLibrary(applyLibrary);
 window.tnt.onStorageHostStatus(renderStorageHostStatus);
 window.tnt.onAudioLoopbackData((chunk) => audio.pushLoopbackPcm(chunk));
+// The capture process stopped (Linux): the microphone goes on alone.
 window.tnt.onAudioLoopbackError((msg) => {
-  if (mode === 'mic' && !inputPaused && msg) showNotice(`${msg} Recording microphone only.`, 'info');
+  if (mode === 'mic' && !inputPaused && msg && audio.loopbackActive) audio.loopbackLost?.(`${msg} Recording microphone only.`);
 });
 window.tnt.onPrefs?.((next) => {
   if (!next || typeof next !== 'object') return;
