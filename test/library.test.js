@@ -1699,8 +1699,9 @@ test('friends connect end-to-end across server-to-peer, peer-to-server, and peer
     pbLib.addClass({ id: pbClassId, name: 'Biology', color: 'moss' });
     await settleAll();
 
-    // Sign-in completes -> updateConfig updates Peer A's claimedBy to PEER_A.
-    peerAHost.updateConfig({ claimedBy: PEER_A });
+    // Sign-in completes -> updateConfig updates Peer A's claimedBy to PEER_A (main.js
+    // names the computer's stand-in id as the one to take over from).
+    peerAHost.updateConfig({ claimedBy: PEER_A, adoptFrom: ['placeholder-client-id'] });
 
     // Helper performing full browse -> requestJoin -> approve -> ensureClassSharedByShareId -> joinSharedClass.
     async function connectFriendToClass(joinerLib, ownerAdmin, ownerLib, targetUrl, targetPin, joinerId, joinerDev, className) {

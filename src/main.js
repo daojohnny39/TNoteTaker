@@ -413,7 +413,7 @@ function activeHostRoot() {
 // started before sign-in was given, whose classes that account takes over.
 function hostOwner() {
   const uid = account?.status()?.user?.id;
-  return { claimedBy: uid || '', adoptFrom: [prefs?.serverClientId].filter(Boolean) };
+  return { claimedBy: uid || '', ownerName: uid ? resolveAuthorName() : '', adoptFrom: [prefs?.serverClientId].filter(Boolean) };
 }
 
 function currentOwnerId() {

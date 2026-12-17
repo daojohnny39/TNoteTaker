@@ -1731,7 +1731,15 @@ function createStorageServer(options = {}) {
         const standIns = new Set((Array.isArray(next.adoptFrom) ? next.adoptFrom : [])
           .map((v) => String(v || '').toLowerCase())
           .filter((v) => v && v !== owner));
+        const before = state.claimedBy;
         state.claimedBy = owner;
+        if (typeof next.ownerName === 'string' && next.ownerName.trim()) state.ownerName = next.ownerName.trim().slice(0, 60);
+        if (before && before !== owner && !standIns.has(before)) {
+          // Another account owned it: its friends aren't this one's. They're out, sessions
+          // and all, until this account's app sends its own friends.
+          for (const [id, u] of Object.entries(state.users)) if (u?.role === 'member') delete state.users[id];
+          state.sessions = {};
+        }
         // (As when a server is claimed after a reset.)
         for (const [shareId, cls] of Object.entries(state.classes || {})) {
           const was = String(cls?.ownerId || '').toLowerCase();
@@ -1755,6 +1763,8 @@ function createStorageServer(options = {}) {
           for (const [hash, sess] of Object.entries(state.sessions)) {
             if (sess?.userId === owner) delete state.sessions[hash];
           }
+        } else if (state.ownerName) {
+          state.users[owner].displayName = state.ownerName;
         }
       }
       if (typeof next.ownerKey === 'string' && next.ownerKey) state.ownerKey = next.ownerKey;
