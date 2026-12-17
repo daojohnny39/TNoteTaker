@@ -700,8 +700,14 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
     TNT_BAD_EMAIL: 'That doesn’t look like an email address.',
     TNT_OWN_EMAIL: 'That’s your own email.',
     TNT_TOO_MANY_REQUESTS: 'You have 100 friend requests waiting. Cancel some first.',
+    TNT_TOO_MANY_JOIN_REQUESTS: 'You’ve asked to join 100 classes that haven’t answered yet.',
     TNT_EMAIL_NOT_CONFIRMED: 'Confirm your email address first (check your inbox).',
     TNT_NOT_SIGNED_IN: 'Sign in first.',
+    TNT_CLASS_UNAVAILABLE: 'That class isn’t open to join any more.',
+    TNT_NOT_FRIENDS: 'You aren’t friends any more.',
+    TNT_CLASS_JOINED: 'That’s a class you joined. Only its owner can let people in.',
+    TNT_TOO_MANY_CLASSES: 'They have too many classes to join another.',
+    TNT_CLASS_ON_SERVER: 'That class is shared on a storage server. Send its invite code instead.',
   };
   function friendError(error) {
     const code = Object.keys(FRIEND_ERRORS).find((c) => String(error?.message || '').includes(c));
@@ -728,6 +734,8 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
         serverUrl: String(r.server_url || ''),
         serverPin: String(r.server_pin || ''),
         since: r.since,
+        // They show you their classes (friend_classes()).
+        showsClasses: r.show_classes === true,
       })),
       incoming: rows.filter((r) => r.kind === 'incoming').map((r) => ({ id: r.request_id, email: String(r.email || ''), displayName: String(r.display_name || '') })),
       outgoing: rows.filter((r) => r.kind === 'outgoing').map((r) => ({ id: r.request_id, email: String(r.email || '') })),
@@ -753,6 +761,65 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
   // Takes the server out of the profile only if it's still `url` (checked in one step).
   const clearProfileServer = (url) => friendCall('clear_profile_server', { old_url: String(url || '') });
 
+  // --- friends' classes, and asking to join them ---------------------------------
+
+  // Whether your friends see your classes, as the account has it.
+  async function myProfile() {
+    if (!client || !user) return { ok: false, message: 'Sign in first.' };
+    const { data, error } = await client.from('profiles').select('show_classes').eq('user_id', user.id).maybeSingle();
+    if (error) return { ok: false, message: friendError(error) };
+    return { ok: true, showClasses: data?.show_classes === true };
+  }
+
+  const setShowClasses = (show) => friendCall('set_show_classes', { show: Boolean(show) });
+
+  // A friend's classes you can see, and where you stand with each ('member',
+  // 'requested' or '').
+  async function friendClasses(friendId) {
+    if (!client || !user) return { ok: false, classes: [], message: 'Sign in first.' };
+    const { data, error } = await client.rpc('friend_classes', { friend: friendId });
+    if (error) return { ok: false, classes: [], message: friendError(error) };
+    return {
+      ok: true,
+      classes: (Array.isArray(data) ? data : []).map((r) => ({
+        classId: String(r.class_id || ''),
+        name: String(r.name || ''),
+        color: String(r.color || ''),
+        status: ['member', 'requested'].includes(r.status) ? r.status : '',
+      })),
+    };
+  }
+
+  async function requestJoinClass(classId) {
+    if (!client || !user) return { ok: false, message: 'Sign in first.' };
+    const { data, error } = await client.rpc('request_join_class', { target: classId });
+    if (error) return { ok: false, message: friendError(error) };
+    return { ok: true, status: data === 'member' ? 'member' : 'requested' };
+  }
+
+  // Requests to join your classes ('incoming') and yours ('outgoing').
+  async function joinRequests() {
+    if (!client || !user) return { ok: false, requests: [], message: 'Sign in first.' };
+    const { data, error } = await client.rpc('my_join_requests');
+    if (error) return { ok: false, requests: [], message: friendError(error) };
+    return {
+      ok: true,
+      requests: (Array.isArray(data) ? data : []).map((r) => ({
+        id: String(r.id || ''),
+        direction: r.direction === 'incoming' ? 'incoming' : 'outgoing',
+        classId: String(r.class_id || ''),
+        className: String(r.class_name || ''),
+        userId: String(r.user_id || ''),
+        email: String(r.email || ''),
+        displayName: String(r.display_name || ''),
+      })),
+    };
+  }
+
+  // Yes or no to a friend's request to join one of your classes.
+  const answerJoinRequest = (id, accept) => friendCall('answer_join_request', { request: id, accept: Boolean(accept) });
+  const cancelJoinRequest = (id) => friendCall('cancel_join_request', { request: id });
+
   return {
     client,
     deviceKey,
@@ -764,6 +831,13 @@ function createAccount({ dataDir, configFile, safeStorage, openExternal, focusAp
     setProfile,
     setProfileName,
     clearProfileServer,
+    myProfile,
+    setShowClasses,
+    friendClasses,
+    requestJoinClass,
+    joinRequests,
+    answerJoinRequest,
+    cancelJoinRequest,
     claimedServer,
     // The writer keys, newest first.
     writerKeys: () => (writerKey ? [writerKey, ...oldWriterKeys.filter((k) => k !== writerKey)].slice(0, 5) : []),

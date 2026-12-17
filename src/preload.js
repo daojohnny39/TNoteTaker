@@ -75,7 +75,8 @@ contextBridge.exposeInMainWorld('tnt', {
   shareClass: (id) => ipcRenderer.invoke('library:share-class', id),
   classInvite: (id) => ipcRenderer.invoke('library:class-invite', id),
   joinClass: (invite) => ipcRenderer.invoke('library:join-class', invite),
-  unlinkClass: (id) => ipcRenderer.invoke('library:unlink-class', id),
+  // `force`: forget a class on a server from another computer (library.js unlinkSharedClass).
+  unlinkClass: (id, force = false) => ipcRenderer.invoke('library:unlink-class', { id, force }),
   setPrimaryTranscription: (id, siblings) => ipcRenderer.invoke('library:set-primary', { id, siblings }),
   // Long-term NAS / remote storage host settings.
   pickStorageFolder: () => ipcRenderer.invoke('storage:pick-folder'),
@@ -92,15 +93,17 @@ contextBridge.exposeInMainWorld('tnt', {
   connectOwnedServer: (url) => ipcRenderer.invoke('storage:account-auth', url),
   getRemoteServerConfig: () => ipcRenderer.invoke('storage:server-config'),
   updateRemoteServerConfig: (patch) => ipcRenderer.invoke('storage:update-server-config', patch),
-  // Friends, by sign-up email, and joining their classes.
+  // Friends, by sign-up email, and joining their classes (all through the account).
   friendsStatus: () => ipcRenderer.invoke('friends:status'),
   requestFriend: (email) => ipcRenderer.invoke('friends:request', email),
   respondFriend: (id, accept) => ipcRenderer.invoke('friends:respond', { id, accept }),
   cancelFriendRequest: (id) => ipcRenderer.invoke('friends:cancel', id),
   removeFriend: (userId) => ipcRenderer.invoke('friends:remove', userId),
+  setShowClasses: (show) => ipcRenderer.invoke('friends:set-show-classes', show),
   friendClasses: (userId) => ipcRenderer.invoke('friends:classes', userId),
-  requestJoinFriendClass: (userId, shareId) => ipcRenderer.invoke('friends:request-join', { userId, shareId }),
-  respondJoinFriendClass: (reqId, action, serverUrl) => ipcRenderer.invoke('friends:respond-join', { reqId, action, serverUrl }),
+  requestJoinFriendClass: (classId) => ipcRenderer.invoke('friends:request-join', { classId }),
+  cancelJoinFriendClass: (classId) => ipcRenderer.invoke('friends:cancel-join', { classId }),
+  respondJoinFriendClass: (reqId, action) => ipcRenderer.invoke('friends:respond-join', { reqId, action }),
   // The window is closing: saved before it goes, so this one waits for the answer.
   closingLectures: (request) => ipcRenderer.sendSync('library:closing', request),
 });

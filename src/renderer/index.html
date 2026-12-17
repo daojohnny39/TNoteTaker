@@ -612,12 +612,12 @@
         <span class="help">Friends add you by the email you signed up with. Only people you accept can see your classes.</span>
       </div>
 
-      <label class="friends-card friends-host-card" id="friend-host-card" hidden>
+      <label class="friends-card friends-host-card" id="friend-show-card">
         <div class="friends-host-copy">
-          <span class="field-label">Share classes from this computer</span>
-          <span class="help">Your friends can see the classes you share and ask to join, without a server. Your lectures stay private.</span>
+          <span class="field-label">Show your classes to friends</span>
+          <span class="help">Friends see your class names and can ask to join. Your lectures stay private until you let someone in.</span>
         </div>
-        <input type="checkbox" id="friend-host-toggle" class="switch" role="switch">
+        <input type="checkbox" id="friend-show-toggle" class="switch" role="switch">
       </label>
 
       <form class="friends-add-form" id="friend-add-form" novalidate>
@@ -641,12 +641,13 @@
 
       <div id="join-incoming-wrap" hidden>
         <h3 class="friends-subhead">Class join requests</h3>
+        <p class="help">Approving lets them see the lectures in that class, and add their own.</p>
         <ul class="friends-list" id="join-incoming-list"></ul>
       </div>
 
       <div id="friends-approved-wrap">
         <h3 class="friends-subhead">Friends</h3>
-        <p class="help" id="friends-empty-help">Add a friend by their email to see their shared classes and ask to join.</p>
+        <p class="help" id="friends-empty-help">Add a friend by their email to see their classes and ask to join.</p>
         <ul class="friends-list" id="friends-list"></ul>
       </div>
 
@@ -655,7 +656,7 @@
           <h3 class="friends-subhead" id="friend-classes-heading">Classes</h3>
           <button class="link-btn" id="friend-classes-close" type="button">Hide</button>
         </div>
-        <p class="help">Only visible classes are shown. Lecture notes stay private until you join.</p>
+        <p class="help">Hidden classes aren’t listed. Lectures stay private until they let you in.</p>
         <ul class="friends-list" id="friend-classes-list"></ul>
       </div>
     </div>
