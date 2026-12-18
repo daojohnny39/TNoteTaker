@@ -317,6 +317,42 @@ test('an agy the student installed comes first and may update itself; the downlo
   });
 });
 
+test('refresh picks up an agy installed after the app started', async () => {
+  const dir = tempDir('late-install');
+  const bin = tempDir('late-bin');
+  const own = tempDir('late-own');
+  let available = false;
+  const program = {
+    bin: null,
+    home: path.join(dir, 'home'),
+    workDir: path.join(dir, 'work'),
+    env: {},
+    downloadSize: 1234,
+    download: async () => assert.fail('should not download once agy is installed'),
+    locate: () => (available ? { bin: process.execPath, env: {}, update: ['update'] } : { bin: null, env: {}, update: null }),
+    status: ['-e', 'process.exit(0)'],
+    signIn: () => ['-e', 'process.exit(0)'],
+    signInMethods: ['plan'],
+    signOut: ['-e', 'process.exit(0)'],
+    complete: () => ['-e', 'process.exit(0)'],
+    parseStatus: (out) => (out.code === 0 ? { signedIn: true, account: '', plan: '', via: '' } : { signedIn: false }),
+    parseResult: () => ({ text: '', model: '' }),
+  };
+  const ai = createAi({ dataDir: dir, openExternal: async () => {}, programs: { antigravity: program } });
+  try {
+    await ai.refresh('antigravity');
+    assert.equal(ai.status().antigravity.state, 'missing');
+    available = true;
+    await ai.refresh('antigravity');
+    assert.equal(ai.status().antigravity.state, 'signed-in');
+    assert.equal(program.bin, process.execPath);
+  } finally {
+    ai.stopAll();
+    fs.rmSync(bin, { recursive: true, force: true });
+    fs.rmSync(own, { recursive: true, force: true });
+  }
+});
+
 // A stand-in agy that isn't on the computer until `download` puts it there.
 function missingAgy(dir, { download, signedIn = false }) {
   const program = {

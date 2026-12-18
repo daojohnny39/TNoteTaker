@@ -400,3 +400,68 @@ test('Antigravity falls back to agy usage when an older CLI rejects login --stat
   aiSignedOut.stopAll();
   bundledSignedOut.stopAll();
 });
+
+test('cancelling during agy update stops it, and a failed retry after update settles cleanly', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tnt-ai-retry-'));
+  const oldErr = 'console.error("Error: unexpected argument \\"login\\"."); process.exit(1);';
+  let signInCalls = 0;
+  const retryFails = {
+    bin: process.execPath,
+    home: path.join(dir, 'home'),
+    workDir: path.join(dir, 'work'),
+    env: {},
+    status: ['-e', oldErr],
+    statusFallback: ['-e', 'console.error("Error: Please sign in"); process.exit(1);'],
+    signIn: () => {
+      signInCalls++;
+      // First attempt rejects `login`; second attempt fails to spawn so retry.done rejects.
+      if (signInCalls === 1) return ['-e', oldErr];
+      retryFails.bin = path.join(dir, 'no-such-agy');
+      return ['login'];
+    },
+    signInMethods: ['plan'],
+    signOut: ['-e', 'process.exit(0)'],
+    complete: () => ['-e', 'process.exit(0)'],
+    update: ['-e', 'process.exit(0)'],
+    parseStatus: (out) => parseAntigravityStatus(out),
+    parseResult: () => ({ text: '', model: '' }),
+  };
+  const aiRetry = createAi({ dataDir: dir, openExternal: async () => {}, programs: { antigravity: retryFails } });
+  await aiRetry.refresh('antigravity');
+  aiRetry.signIn('antigravity');
+  for (let i = 0; i < 80 && ['signing-in', 'checking'].includes(aiRetry.status().antigravity.state); i++) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.notEqual(aiRetry.status().antigravity.state, 'signing-in');
+  assert.match(aiRetry.status().antigravity.message, /Couldn't start sign-in/);
+  aiRetry.stopAll();
+
+  const flag = path.join(dir, 'update-started');
+  const slowUpdate = {
+    bin: process.execPath,
+    home: path.join(dir, 'home2'),
+    workDir: path.join(dir, 'work2'),
+    env: {},
+    status: ['-e', oldErr],
+    statusFallback: ['-e', 'console.error("Error: Please sign in"); process.exit(1);'],
+    signIn: () => ['-e', oldErr],
+    signInMethods: ['plan'],
+    signOut: ['-e', 'process.exit(0)'],
+    complete: () => ['-e', 'process.exit(0)'],
+    update: ['-e', `require('fs').writeFileSync(${JSON.stringify(flag)}, '1'); setInterval(() => {}, 1000);`],
+    parseStatus: (out) => parseAntigravityStatus(out),
+    parseResult: () => ({ text: '', model: '' }),
+  };
+  const aiCancel = createAi({ dataDir: dir, openExternal: async () => {}, programs: { antigravity: slowUpdate } });
+  await aiCancel.refresh('antigravity');
+  aiCancel.signIn('antigravity');
+  for (let i = 0; i < 80 && !fs.existsSync(flag); i++) await new Promise((r) => setTimeout(r, 25));
+  assert.ok(fs.existsSync(flag));
+  aiCancel.cancelSignIn('antigravity');
+  for (let i = 0; i < 80 && ['signing-in', 'checking'].includes(aiCancel.status().antigravity.state); i++) {
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert.equal(aiCancel.status().antigravity.state, 'signed-out');
+  assert.equal(aiCancel.status().antigravity.message, '');
+  aiCancel.stopAll();
+});

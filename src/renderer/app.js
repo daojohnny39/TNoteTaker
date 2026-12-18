@@ -4379,7 +4379,7 @@ function notesAccount() {
 const notesActive = () => prefs.notesEnabled !== false && signedIn() && Boolean(notesAccount());
 function notesOffReason() {
   if (prefs.notesEnabled === false) return 'Notes are turned off in Settings.';
-  if (aiAccounts && !notesAccount()) return 'Sign in to Claude or ChatGPT in Settings to have notes drawn.';
+  if (aiAccounts && !notesAccount()) return 'Sign in to Claude, ChatGPT, or Antigravity in Settings to have notes drawn.';
   return '';
 }
 
@@ -4399,7 +4399,7 @@ const board = new Notes.Board({
   onPlayAt: (seconds) => playFrom(seconds),
   getDay: () => lectureDay(),
   requestEdit: (request) => {
-    if (!notesAccount()) return Promise.reject(new Error('sign in to Claude or ChatGPT in Settings first.'));
+    if (!notesAccount()) return Promise.reject(new Error('sign in to Claude, ChatGPT, or Antigravity in Settings first.'));
     return askNotesModel(request);
   },
   toast: (message, options) => toast(message, { duration: 6000, ...options }),

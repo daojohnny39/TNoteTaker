@@ -597,7 +597,7 @@ async function writeNotes({ id, prompt } = {}) {
   if (!Number.isSafeInteger(id) || notesRequests.has(id)) throw new Error('Bad notes request.');
   if (typeof prompt !== 'string' || !prompt || prompt.length > MAX_NOTES_PROMPT) throw new Error('Bad notes request.');
   const provider = ai.notesAccount(prefs.notesProvider);
-  if (!provider) throw new Error('Sign in to Claude or ChatGPT in Settings to have notes written.');
+  if (!provider) throw new Error('Sign in to Claude, ChatGPT, or Antigravity in Settings to have notes written.');
   const abort = new AbortController();
   notesRequests.set(id, abort);
   try {

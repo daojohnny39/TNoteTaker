@@ -350,6 +350,7 @@ function programFor(id, dataDir, { binDir } = {}) {
   }
   return {
     ...locateAntigravity(binDir),
+    locate: () => locateAntigravity(binDir),
     // Downloads agy when there's none yet. Resolves with the fields that change.
     download: agy.buildFor() ? async (options) => locateAntigravity(binDir, { bundled: await agy.ensure({ binDir, ...options }) }) : null,
     downloadSize: agy.buildFor()?.size || 0,
@@ -541,6 +542,7 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {}, bi
   async function refresh(id) {
     const program = check(id);
     if (stopped || ['downloading', 'signing-in', 'signing-out'].includes(accounts[id].state)) return snapshot();
+    if (!program.bin && program.locate) Object.assign(program, program.locate());
     if (!program.bin) {
       // One that downloads at sign-in isn't a problem yet; its card says so.
       set(id, { state: 'missing', message: program.download ? '' : missingMessage(id) });
@@ -591,6 +593,7 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {}, bi
     const program = check(id);
     if (!program.signInMethods.includes(method)) throw new Error(`Unknown way to sign in: ${method}`);
     if (stopped || ['downloading', 'signing-in', 'signing-out'].includes(accounts[id].state)) return snapshot();
+    if (!program.bin && program.locate) Object.assign(program, program.locate());
     if (!program.bin) return program.download ? download(id, method) : refresh(id);
 
     accountChanging(id);
@@ -613,39 +616,61 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {}, bi
       running.add(started.proc);
       return started;
     };
+    const finishAttempt = async (started) => {
+      try {
+        return { out: await started.done, err: null };
+      } catch (err) {
+        return { out: null, err };
+      } finally {
+        running.delete(started.proc);
+      }
+    };
+    const errMessage = (err) => (err.timedOut ? 'Sign-in timed out. Try again.' : `Couldn't start sign-in: ${err.message}`);
     const run = startAttempt();
     signIns[id] = attempt;
     set(id, { state: 'signing-in', message: '', canOpenPage: false, needsCode: false, test: { state: 'idle' } });
 
-    run.done
-      .then(
-        async (out) => {
-          if (attempt.cancelled || out.code === 0) return '';
-          if (id === 'antigravity' && isUnsupportedAgyLogin(out)) {
-            if (program.update) {
-              const updated = await runToEnd(id, program.update, { timeout: SIGN_IN_TIMEOUT }).catch(() => null);
-              if (!attempt.cancelled && updated?.code === 0) {
-                const retry = startAttempt();
-                const retried = await retry.done.finally(() => running.delete(retry.proc));
-                if (attempt.cancelled || retried.code === 0) return '';
-                return lastLine(`${retried.stdout}\n${retried.stderr}`) || `Sign-in stopped (exit code ${retried.code}).`;
-              }
+    (async () => {
+      const { out, err } = await finishAttempt(run);
+      let message = '';
+      if (attempt.cancelled || stopped) {
+        message = '';
+      } else if (err) {
+        message = errMessage(err);
+      } else if (out.code !== 0) {
+        if (id === 'antigravity' && isUnsupportedAgyLogin(out)) {
+          let retried = false;
+          if (program.update) {
+            const updater = launch(program, program.update, { timeout: SIGN_IN_TIMEOUT });
+            attempt.proc = updater.proc;
+            running.add(updater.proc);
+            const updated = await finishAttempt(updater);
+            if (attempt.cancelled || stopped) {
+              retried = true;
+            } else if (!updated.err && updated.out.code === 0) {
+              const retry = startAttempt();
+              const next = await finishAttempt(retry);
+              retried = true;
+              if (attempt.cancelled || stopped) message = '';
+              else if (next.err) message = errMessage(next.err);
+              else if (next.out.code !== 0) message = lastLine(`${next.out.stdout}\n${next.out.stderr}`) || `Sign-in stopped (exit code ${next.out.code}).`;
             }
-            return program.update
+          }
+          if (!retried) {
+            message = program.update
               ? 'Antigravity CLI needs an update for sign-in here (v1.5.28+). Run “agy update” in Terminal, or sign in interactively by running “agy”.'
               : 'The Antigravity CLI that came with TNoteTaker can’t sign in here. Update TNoteTaker (Settings → Updates).';
           }
-          return lastLine(`${out.stdout}\n${out.stderr}`) || `Sign-in stopped (exit code ${out.code}).`;
-        },
-        (err) => (err.timedOut ? 'Sign-in timed out. Try again.' : `Couldn't start sign-in: ${err.message}`),
-      )
-      .then(async (message) => {
-        running.delete(run.proc);
-        if (signIns[id] === attempt) delete signIns[id];
-        set(id, { state: 'checking', canOpenPage: false, needsCode: false });
-        await refresh(id);
-        if (message && accounts[id].state !== 'signed-in') set(id, { message });
-      });
+        } else {
+          message = lastLine(`${out.stdout}\n${out.stderr}`) || `Sign-in stopped (exit code ${out.code}).`;
+        }
+      }
+      if (signIns[id] === attempt) delete signIns[id];
+      if (stopped) return;
+      set(id, { state: 'checking', canOpenPage: false, needsCode: false });
+      await refresh(id);
+      if (message && accounts[id].state !== 'signed-in') set(id, { message });
+    })();
     return snapshot();
   }
 
