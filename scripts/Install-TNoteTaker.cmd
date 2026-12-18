@@ -1147,10 +1147,13 @@ function Set-Branch([string]$clone, [string]$login) {
 # whatever is already there.
 function Copy-EarlierDownloads([string]$clone) {
   # Copies and downloads cut short by an earlier run; nothing picks them up again.
+  # Not the Antigravity CLI's: the app may be downloading it right now, and
+  # src/agy.js clears its own once the process that started one has ended.
   foreach ($folder in 'models', 'bin') {
     $dir = Join-Path $clone $folder
     if (Test-Path -LiteralPath $dir) {
-      Get-ChildItem -LiteralPath $dir -Filter '*.part' -Force | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+      Get-ChildItem -LiteralPath $dir -Filter '*.part' -Force | Where-Object { $_.Name -notlike 'antigravity-*' } |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
     }
   }
   foreach ($other in $script:OtherClones) {

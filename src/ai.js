@@ -1,23 +1,27 @@
 'use strict';
 
 // AI accounts: notes are written by a small, fast model on the student's own
-// Claude or ChatGPT plan.
+// Claude, ChatGPT or Google (Antigravity) plan.
 //
-// TNoteTaker doesn't talk to either service itself. It runs the official programs,
-// unmodified, from their npm packages: Claude Code (@anthropic-ai/claude-code) and
-// Codex (@openai/codex). They come with `npm install`, so nobody installs them
-// separately. Signing in goes through each program's own login page in the browser,
-// and each program keeps its own credentials (Claude Code uses the Keychain on a Mac).
+// TNoteTaker doesn't talk to any of them itself. It runs the official programs,
+// unmodified: Claude Code (@anthropic-ai/claude-code) and Codex (@openai/codex) from
+// their npm packages, and Google's Antigravity CLI (agy), which src/agy.js downloads
+// from Google. They come with `npm install`, so nobody installs them separately.
+// Signing in goes through each program's own login page in the browser, and each
+// program keeps its own credentials (Claude Code uses the Keychain on a Mac).
 // TNoteTaker never reads or stores them.
 //
-// Each program gets its own folder in the app's data folder, apart from any copy the
-// student installed, so their settings, hooks and instruction files stay out of notes.
+// Claude Code and Codex get their own folder in the app's data folder, apart from any
+// copy the student installed, so their settings, hooks and instruction files stay out
+// of notes. agy keeps the student's own home folder (its sign-in needs it) and gets
+// its settings for each request on the command line instead. So a student who has
+// their own agy keeps using it: two versions of agy would share one home folder.
 
-const { spawn, spawnSync } = require('node:child_process');
+const { spawn } = require('node:child_process');
 const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { StringDecoder } = require('node:string_decoder');
+const agy = require('./agy');
 
 const PROVIDERS = {
   claude: { name: 'Claude', model: 'claude-haiku-5-5', modelName: 'Claude Haiku 5.5', folder: 'claude-code' },
@@ -59,24 +63,12 @@ const CODEX_TARGETS = {
 
 const packageDir = (name) => path.dirname(require.resolve(`${name}/package.json`));
 
-// True for an Intel (x64) copy of the app running under Rosetta 2 on Apple silicon.
-let rosetta = null;
-function underRosetta() {
-  if (rosetta === null) {
-    rosetta =
-      process.platform === 'darwin' &&
-      process.arch === 'x64' &&
-      spawnSync('sysctl', ['-n', 'sysctl.proc_translated'], { encoding: 'utf8' }).stdout?.trim() === '1';
-  }
-  return rosetta;
-}
-
 // The native binary from @anthropic-ai/claude-code's platform package, or the copy its
 // install script puts at bin/claude.exe (that name on every OS). Under Rosetta it has to
 // be the arm64 build, as Claude Code's install script picks: the x64 build needs AVX,
 // which Rosetta doesn't emulate.
 function findClaude() {
-  const platform = underRosetta() ? 'darwin-arm64' : `${process.platform}-${process.arch}`;
+  const platform = agy.underRosetta() ? 'darwin-arm64' : `${process.platform}-${process.arch}`;
   const exe = process.platform === 'win32' ? 'claude.exe' : 'claude';
   const keys = process.platform === 'linux' ? [platform, `${platform}-musl`] : [platform];
   for (const key of keys) {
@@ -99,11 +91,13 @@ function findClaude() {
 
 // Why a provider's program wasn't found.
 function missingMessage(id) {
-  if (id === 'claude' && underRosetta()) {
+  if (id === 'claude' && agy.underRosetta()) {
     return 'Claude needs the Apple silicon build of this app, and this copy runs under Rosetta. Quit TNoteTaker and install Node.js for Apple silicon. Then, in the clone, delete node_modules and run npm install, and npm run mac-app if you open the app from Applications.';
   }
   if (id === 'antigravity') {
-    return 'Antigravity CLI (agy) isn’t installed. Install it from https://antigravity.google and make sure agy is on PATH.';
+    return agy.buildFor()
+      ? 'The Antigravity CLI isn’t downloaded yet. Click Sign in on the Antigravity card in Settings to download it.'
+      : `Google has no Antigravity CLI for this computer (${agy.platformKey()}). Install agy from https://antigravity.google if you can, and make sure it’s on PATH.`;
   }
   return `${PROVIDERS[id].name} support isn't installed. Run npm install.`;
 }
@@ -120,32 +114,13 @@ function findCodex() {
   }
 }
 
-function findAntigravity() {
-  const exe = process.platform === 'win32' ? 'agy.exe' : 'agy';
-  const candidates = (process.env.PATH || '')
-    .split(path.delimiter)
-    .filter(Boolean)
-    .map((dir) => path.join(dir, exe));
-  if (process.platform === 'win32') {
-    if (process.env.LOCALAPPDATA) candidates.push(path.join(process.env.LOCALAPPDATA, 'Programs', 'antigravity-cli', exe));
-    candidates.push(path.join(os.homedir(), '.local', 'bin', exe));
-  } else {
-    candidates.push(
-      path.join(os.homedir(), '.local', 'bin', exe),
-      path.join(os.homedir(), '.antigravity', 'bin', exe),
-      `/opt/homebrew/bin/${exe}`,
-      `/usr/local/bin/${exe}`,
-    );
-  }
-  for (const bin of candidates) {
-    try {
-      if (fs.statSync(bin).isFile()) return bin;
-    } catch {
-      // Not here.
-    }
-  }
-  return null;
+// agy: one the student installed, or else the copy TNoteTaker downloaded (src/agy.js).
+function findAntigravity({ binDir } = {}) {
+  return locateAntigravity(binDir).bin;
 }
+
+// An agy the student installed (src/agy.js).
+const findInstalledAntigravity = () => agy.findInstalled();
 
 // --- Reading the programs' output (no Electron here, so tests can cover it) ---
 
@@ -323,7 +298,8 @@ const tomlString = (text) => JSON.stringify(text);
 // --- Running the programs ---
 
 // One provider's program: where it lives, its folder, and the arguments for each job.
-function programFor(id, dataDir) {
+// `binDir` is where agy downloads go (src/agy.js; tests only).
+function programFor(id, dataDir, { binDir } = {}) {
   const home = path.join(dataDir, PROVIDERS[id].folder);
   const workDir = path.join(dataDir, 'work');
   if (id === 'claude') {
@@ -373,15 +349,15 @@ function programFor(id, dataDir) {
     };
   }
   return {
-    bin: findAntigravity(),
+    ...locateAntigravity(binDir),
+    locate: () => locateAntigravity(binDir),
+    // Downloads agy when there's none yet. Resolves with the fields that change.
+    download: agy.buildFor() ? async (options) => locateAntigravity(binDir, { bundled: await agy.ensure({ binDir, ...options }) }) : null,
+    downloadSize: agy.buildFor()?.size || 0,
     home,
     workDir,
-    // Keep the user's real HOME so keyring auth and browser launch work; --settings and
-    // --disable-slash-commands isolate each notes request.
-    env: {},
     status: ['login', '--status'],
     statusFallback: ['usage'],
-    update: ['update'],
     signIn: () => ['login'],
     signInMethods: ['plan'],
     signOut: ['logout'],
@@ -399,6 +375,16 @@ function programFor(id, dataDir) {
     parseStatus: (out) => parseAntigravityStatus(out),
     parseResult: (out) => parseAntigravityEvents(out.stdout),
   };
+}
+
+// Which agy runs, and how. Keep the user's real HOME so keyring auth and browser launch
+// work; --settings and --disable-slash-commands isolate each notes request. One the
+// student installed comes first (see the top of this file); it may update itself, and
+// the app updates it when it's too old to sign in here. The copy TNoteTaker downloaded
+// stays the version src/agy.js pins.
+function locateAntigravity(binDir, { installed = findInstalledAntigravity(), bundled = installed ? null : agy.findBundled(binDir) } = {}) {
+  if (installed) return { bin: installed, env: {}, update: ['update'] };
+  return { bin: bundled, env: bundled ? agy.ENV : {}, update: null };
 }
 
 // Starts a program. `done` resolves with its exit code and output once it exits, or
@@ -484,17 +470,20 @@ function launch(program, args, { input = '', timeout, onOutput, onLine } = {}) {
 // account.state is one of:
 //   checking      reading the sign-in status
 //   signed-out    not signed in
+//   downloading   getting the program before signing in (account.download: { received, total })
 //   signing-in    the login page is open in the browser (account.canOpenPage, account.needsCode)
 //   signed-in     ready (account.account, account.plan, account.via)
 //   signing-out   signing out
-//   missing       the program isn't installed (npm install didn't finish)
+//   missing       the program isn't installed (npm install didn't finish). If
+//                 account.downloadSize isn't 0 (Antigravity), Sign in downloads it first.
 //   error         the status couldn't be read (account.message)
 // account.test is { state: 'idle' | 'running' | 'ok' | 'error', text, ms, model, message }.
-// `programs` swaps in stand-ins for the real programs (tests only).
-function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) {
+// `programs` swaps in stand-ins for the real programs, and `binDir` is where agy
+// downloads go (tests only).
+function createAi({ dataDir, openExternal, onChange, programs: standIns = {}, binDir }) {
   const accounts = {};
   const programs = {};
-  const signIns = {}; // id → { proc, url, cancelled }
+  const signIns = {}; // id → { proc, url, cancelled }, or { download, cancelled } while downloading
   // Bumped by each status check, sign-in and sign-out, so an older check can't
   // overwrite what a newer one found.
   const epochs = Object.fromEntries(IDS.map((id) => [id, 0]));
@@ -506,17 +495,28 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) 
 
   for (const id of IDS) {
     const { name, modelName } = PROVIDERS[id];
-    programs[id] = standIns[id] ?? programFor(id, dataDir);
+    programs[id] = standIns[id] ?? programFor(id, dataDir, { binDir });
     accounts[id] = {
       id, name, modelName, state: 'checking', account: '', plan: '', via: '', message: '',
       canOpenPage: false, needsCode: false, test: { state: 'idle' },
+      downloadSize: programs[id].download ? programs[id].downloadSize || 0 : 0, download: null,
       // Other ways to sign in, for the card's "Or sign in with" line.
       otherSignIns: id === 'claude' ? Object.entries(CLAUDE_SIGN_INS).filter(([, m]) => m.label).map(([method, m]) => ({ method, label: m.label })) : [],
     };
   }
 
   const snapshot = () =>
-    Object.fromEntries(IDS.map((id) => [id, { ...accounts[id], test: { ...accounts[id].test }, otherSignIns: accounts[id].otherSignIns.map((m) => ({ ...m })) }]));
+    Object.fromEntries(
+      IDS.map((id) => [
+        id,
+        {
+          ...accounts[id],
+          test: { ...accounts[id].test },
+          download: accounts[id].download && { ...accounts[id].download },
+          otherSignIns: accounts[id].otherSignIns.map((m) => ({ ...m })),
+        },
+      ]),
+    );
   const set = (id, patch) => {
     accounts[id] = { ...accounts[id], ...patch };
     onChange?.(snapshot());
@@ -541,9 +541,11 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) 
 
   async function refresh(id) {
     const program = check(id);
-    if (stopped || ['signing-in', 'signing-out'].includes(accounts[id].state)) return snapshot();
+    if (stopped || ['downloading', 'signing-in', 'signing-out'].includes(accounts[id].state)) return snapshot();
+    if (!program.bin && program.locate) Object.assign(program, program.locate());
     if (!program.bin) {
-      set(id, { state: 'missing', message: missingMessage(id) });
+      // One that downloads at sign-in isn't a problem yet; its card says so.
+      set(id, { state: 'missing', message: program.download ? '' : missingMessage(id) });
       return snapshot();
     }
     const epoch = ++epochs[id];
@@ -590,8 +592,9 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) 
   function signIn(id, method = 'plan') {
     const program = check(id);
     if (!program.signInMethods.includes(method)) throw new Error(`Unknown way to sign in: ${method}`);
-    if (stopped || accounts[id].state === 'signing-in' || accounts[id].state === 'signing-out') return snapshot();
-    if (!program.bin) return refresh(id);
+    if (stopped || ['downloading', 'signing-in', 'signing-out'].includes(accounts[id].state)) return snapshot();
+    if (!program.bin && program.locate) Object.assign(program, program.locate());
+    if (!program.bin) return program.download ? download(id, method) : refresh(id);
 
     accountChanging(id);
     const attempt = { proc: null, url: null, cancelled: false };
@@ -613,36 +616,94 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) 
       running.add(started.proc);
       return started;
     };
+    const finishAttempt = async (started) => {
+      try {
+        return { out: await started.done, err: null };
+      } catch (err) {
+        return { out: null, err };
+      } finally {
+        running.delete(started.proc);
+      }
+    };
+    const errMessage = (err) => (err.timedOut ? 'Sign-in timed out. Try again.' : `Couldn't start sign-in: ${err.message}`);
     const run = startAttempt();
     signIns[id] = attempt;
     set(id, { state: 'signing-in', message: '', canOpenPage: false, needsCode: false, test: { state: 'idle' } });
 
-    run.done
-      .then(
-        async (out) => {
-          if (attempt.cancelled || out.code === 0) return '';
-          if (id === 'antigravity' && isUnsupportedAgyLogin(out)) {
-            if (program.update) {
-              const updated = await runToEnd(id, program.update, { timeout: SIGN_IN_TIMEOUT }).catch(() => null);
-              if (!attempt.cancelled && updated?.code === 0) {
-                const retry = startAttempt();
-                const retried = await retry.done.finally(() => running.delete(retry.proc));
-                if (attempt.cancelled || retried.code === 0) return '';
-                return lastLine(`${retried.stdout}\n${retried.stderr}`) || `Sign-in stopped (exit code ${retried.code}).`;
-              }
+    (async () => {
+      const { out, err } = await finishAttempt(run);
+      let message = '';
+      if (attempt.cancelled || stopped) {
+        message = '';
+      } else if (err) {
+        message = errMessage(err);
+      } else if (out.code !== 0) {
+        if (id === 'antigravity' && isUnsupportedAgyLogin(out)) {
+          let retried = false;
+          if (program.update) {
+            const updater = launch(program, program.update, { timeout: SIGN_IN_TIMEOUT });
+            attempt.proc = updater.proc;
+            running.add(updater.proc);
+            const updated = await finishAttempt(updater);
+            if (attempt.cancelled || stopped) {
+              retried = true;
+            } else if (!updated.err && updated.out.code === 0) {
+              const retry = startAttempt();
+              const next = await finishAttempt(retry);
+              retried = true;
+              if (attempt.cancelled || stopped) message = '';
+              else if (next.err) message = errMessage(next.err);
+              else if (next.out.code !== 0) message = lastLine(`${next.out.stdout}\n${next.out.stderr}`) || `Sign-in stopped (exit code ${next.out.code}).`;
             }
-            return 'Antigravity CLI needs an update for sign-in here (v1.5.28+). Run “agy update” in Terminal, or sign in interactively by running “agy”.';
           }
-          return lastLine(`${out.stdout}\n${out.stderr}`) || `Sign-in stopped (exit code ${out.code}).`;
+          if (!retried) {
+            message = program.update
+              ? 'Antigravity CLI needs an update for sign-in here (v1.5.28+). Run “agy update” in Terminal, or sign in interactively by running “agy”.'
+              : 'The Antigravity CLI that came with TNoteTaker can’t sign in here. Update TNoteTaker (Settings → Updates).';
+          }
+        } else {
+          message = lastLine(`${out.stdout}\n${out.stderr}`) || `Sign-in stopped (exit code ${out.code}).`;
+        }
+      }
+      if (signIns[id] === attempt) delete signIns[id];
+      if (stopped) return;
+      set(id, { state: 'checking', canOpenPage: false, needsCode: false });
+      await refresh(id);
+      if (message && accounts[id].state !== 'signed-in') set(id, { message });
+    })();
+    return snapshot();
+  }
+
+  // Downloads the program (agy), then signs in with it unless it's signed in already
+  // (it shares the student's own agy's sign-in).
+  function download(id, method) {
+    const program = programs[id];
+    const attempt = { download: new AbortController(), cancelled: false };
+    signIns[id] = attempt;
+    epochs[id]++;
+    set(id, { state: 'downloading', message: '', download: { received: 0, total: program.downloadSize || 0 }, test: { state: 'idle' } });
+    let shown = 0;
+    const onProgress = ({ received, total }) => {
+      if (Date.now() - shown < 250 || signIns[id] !== attempt) return;
+      shown = Date.now();
+      set(id, { download: { received, total: total || program.downloadSize || 0 } });
+    };
+    program
+      .download({ signal: attempt.download.signal, onProgress })
+      .then(
+        (found) => {
+          Object.assign(program, found);
+          return '';
         },
-        (err) => (err.timedOut ? 'Sign-in timed out. Try again.' : `Couldn't start sign-in: ${err.message}`),
+        (err) => (attempt.cancelled || stopped ? '' : `Couldn’t download the ${PROVIDERS[id].name} CLI: ${err.message}`),
       )
       .then(async (message) => {
-        running.delete(run.proc);
         if (signIns[id] === attempt) delete signIns[id];
-        set(id, { state: 'checking', canOpenPage: false, needsCode: false });
+        if (stopped) return;
+        set(id, { state: 'checking', download: null });
         await refresh(id);
-        if (message && accounts[id].state !== 'signed-in') set(id, { message });
+        if (message) set(id, { message });
+        else if (!attempt.cancelled && accounts[id].state === 'signed-out') signIn(id, method);
       });
     return snapshot();
   }
@@ -652,7 +713,8 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) 
     const attempt = signIns[id];
     if (attempt) {
       attempt.cancelled = true;
-      attempt.proc.kill();
+      if (attempt.download) attempt.download.abort();
+      else attempt.proc.kill();
     }
     return snapshot();
   }
@@ -674,7 +736,7 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) 
     check(id);
     const attempt = signIns[id];
     const clean = typeof code === 'string' ? code.trim() : '';
-    if (!attempt || (id !== 'claude' && id !== 'antigravity')) return { ok: false, message: 'Nothing is waiting for a code.' };
+    if (!attempt?.proc || (id !== 'claude' && id !== 'antigravity')) return { ok: false, message: 'Nothing is waiting for a code.' };
     if (!clean || clean.length > MAX_CODE_LENGTH || /\s/.test(clean)) return { ok: false, message: 'That doesn’t look like a sign-in code.' };
     attempt.proc.stdin.write(`${clean}\n`);
     return { ok: true };
@@ -792,6 +854,7 @@ function createAi({ dataDir, openExternal, onChange, programs: standIns = {} }) 
     stopped = true;
     for (const proc of running) proc.kill();
     running.clear();
+    for (const attempt of Object.values(signIns)) attempt.download?.abort();
   }
 
   return { status: snapshot, refresh, refreshAll, signIn, cancelSignIn, openSignInPage, submitCode, signOut, complete, notesAccount, test, stopAll };

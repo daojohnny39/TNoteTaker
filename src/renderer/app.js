@@ -2963,8 +2963,19 @@ function renderSwitch() {
 }
 
 const isMac = /Mac/.test(navigator.platform);
-// The macOS window has no title bar; styles.css makes the top bar drag the window.
+// macOS keeps the window's buttons at the top left, so Settings and dialogs can
+// cover the top bar there (styles.css, --window-buttons-h).
 document.documentElement.classList.toggle('mac', isMac);
+// Page zoom changes the top bar's size on screen; on Windows and Linux the
+// window's buttons are resized to match (main.js, windowControls).
+if (!isMac) {
+  let ratio = devicePixelRatio;
+  addEventListener('resize', () => {
+    if (devicePixelRatio === ratio) return;
+    ratio = devicePixelRatio;
+    window.tnt.zoomed();
+  });
+}
 settingsBtn.title = `Settings (${isMac ? '⌘,' : 'Ctrl+,'})`;
 settingsBtn.addEventListener('click', () => (settingsOpen() ? closeSettings() : openSettings()));
 branchBadge.addEventListener('click', () => {
@@ -3661,8 +3672,8 @@ function accountCard({ id, otherSignIns }) {
 
   card.main.addEventListener('click', () => {
     const { state } = card.account || {};
-    if (state === 'signed-out') accountAction(() => window.tnt.signIn(id));
-    else if (state === 'signing-in') accountAction(() => window.tnt.cancelSignIn(id));
+    if (state === 'signed-out' || downloadsAtSignIn(card.account)) accountAction(() => window.tnt.signIn(id));
+    else if (state === 'signing-in' || state === 'downloading') accountAction(() => window.tnt.cancelSignIn(id));
     else if (state === 'signed-in') accountAction(() => window.tnt.signOut(id));
     else if (state === 'error') accountAction(() => window.tnt.refreshAi());
   });
@@ -3691,10 +3702,18 @@ async function accountAction(request) {
   }
 }
 
+// Antigravity's program isn't on this computer yet: Sign in downloads it first (ai.js).
+const downloadsAtSignIn = (account) => account?.state === 'missing' && account.downloadSize > 0;
+
 function accountLine(account) {
   const { state, modelName } = account;
   if (state === 'checking') return 'Checking…';
-  if (state === 'signed-out') return `Not signed in. Notes would use ${modelName}.`;
+  if (state === 'signed-out' || downloadsAtSignIn(account)) return `Not signed in. Notes would use ${modelName}.`;
+  if (state === 'downloading') {
+    const { received, total } = account.download || {};
+    const size = total ? ` ${LibraryCore.formatBytes(received)} of ${LibraryCore.formatBytes(total)}` : '';
+    return `Downloading the ${account.name} CLI…${size}`;
+  }
   if (state === 'signing-in') return 'Finish signing in on the page that opened in your browser.';
   if (state === 'signing-out') return 'Signing out…';
   if (state === 'signed-in') {
@@ -3709,6 +3728,9 @@ function accountLine(account) {
 function accountNote(account) {
   const { message, test, modelName } = account;
   if (message) return { text: message, kind: 'warn' };
+  if (downloadsAtSignIn(account)) {
+    return { text: `Signing in downloads Google’s ${account.name} CLI first (about ${LibraryCore.formatBytes(account.downloadSize)}).`, kind: '' };
+  }
   if (test.state === 'running') return { text: `Asking ${modelName}…`, kind: '' };
   if (test.state === 'ok') return { text: `${modelName} answered in ${(test.ms / 1000).toFixed(1)} s: “${test.text}”`, kind: 'ok' };
   if (test.state === 'error') return { text: `Test failed: ${test.message}`, kind: 'warn' };
@@ -3717,6 +3739,7 @@ function accountNote(account) {
 
 const MAIN_BUTTON = {
   'signed-out': { label: 'Sign in', primary: true },
+  downloading: { label: 'Cancel' },
   'signing-in': { label: 'Cancel' },
   'signed-in': { label: 'Sign out' },
   error: { label: 'Try again' },
@@ -3731,7 +3754,7 @@ function renderAccount(account) {
   card.name.textContent = account.name;
   card.line.textContent = accountLine(account);
 
-  const main = MAIN_BUTTON[account.state];
+  const main = MAIN_BUTTON[downloadsAtSignIn(account) ? 'signed-out' : account.state];
   card.main.hidden = !main;
   if (main) {
     card.main.textContent = main.label;
@@ -4356,7 +4379,7 @@ function notesAccount() {
 const notesActive = () => prefs.notesEnabled !== false && signedIn() && Boolean(notesAccount());
 function notesOffReason() {
   if (prefs.notesEnabled === false) return 'Notes are turned off in Settings.';
-  if (aiAccounts && !notesAccount()) return 'Sign in to Claude or ChatGPT in Settings to have notes drawn.';
+  if (aiAccounts && !notesAccount()) return 'Sign in to Claude, ChatGPT, or Antigravity in Settings to have notes drawn.';
   return '';
 }
 
@@ -4376,7 +4399,7 @@ const board = new Notes.Board({
   onPlayAt: (seconds) => playFrom(seconds),
   getDay: () => lectureDay(),
   requestEdit: (request) => {
-    if (!notesAccount()) return Promise.reject(new Error('sign in to Claude or ChatGPT in Settings first.'));
+    if (!notesAccount()) return Promise.reject(new Error('sign in to Claude, ChatGPT, or Antigravity in Settings first.'));
     return askNotesModel(request);
   },
   toast: (message, options) => toast(message, { duration: 6000, ...options }),
@@ -6272,10 +6295,13 @@ function placePopover(popover, anchor) {
   const fits = (x) => x >= margin && x + width <= window.innerWidth - margin;
   const [first, second] = box.left + box.width / 2 < window.innerWidth / 2 ? [box.left, box.right - width] : [box.right - width, box.left];
   let left = fits(first) ? first : fits(second) ? second : window.innerWidth - width - margin;
+  // Never up under the window's own buttons (Windows and Linux: see --window-buttons-h).
+  const wco = navigator.windowControlsOverlay;
+  const minTop = margin + (!isMac && wco?.visible ? wco.getTitlebarAreaRect().height : 0);
   let top = box.bottom + 6;
-  if (top + height > window.innerHeight - margin && box.top - 6 - height >= margin) top = box.top - 6 - height;
+  if (top + height > window.innerHeight - margin && box.top - 6 - height >= minTop) top = box.top - 6 - height;
   popover.style.left = `${Math.max(margin, left)}px`;
-  popover.style.top = `${Math.max(margin, Math.min(top, window.innerHeight - height - margin))}px`;
+  popover.style.top = `${Math.max(minTop, Math.min(top, window.innerHeight - height - margin))}px`;
 }
 
 function closeMenus({ focus = true } = {}) {
